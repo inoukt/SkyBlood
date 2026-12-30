@@ -193,7 +193,8 @@ int32_t sb_win_paint_image(const uint8_t *path_ptr, uint64_t path_len, int32_t c
     int did_co = SUCCEEDED(hr_co);
 
     int iw = 0, ih = 0;
-    int pad = 2;
+    /* Keep painted strokes safely inside right/bottom edges away from canvas resize handles. */
+    int pad = (cw >= 120 && ch >= 120) ? 16 : 2;
     uint8_t *rgb = load_image_rgb_fit(wpath, cw - pad * 2, ch - pad * 2, &iw, &ih);
     if (!rgb || iw < 8 || ih < 8) {
         free(rgb);

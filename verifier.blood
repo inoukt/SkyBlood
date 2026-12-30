@@ -1275,6 +1275,16 @@ fn rect_contains(r: SnapRect, x: i64, y: i64, margin: i64) -> bool {
     x >= (r.left - margin) && x <= (r.right + margin) && y >= (r.top - margin) && y <= (r.bottom + margin)
 }
 
+// Keep drawing strokes safely INSIDE Content: rect — especially 16px inside right/bottom edges
+// where canvas resize handles live (e.g. MS Paint).
+fn rect_contains_canvas_safe(r: SnapRect, x: i64, y: i64) -> bool {
+    let w = r.right - r.left
+    let h = r.bottom - r.top
+    let lt_pad = if w >= 120i64 && h >= 120i64 { 4i64 } else { 0i64 }
+    let rb_pad = if w >= 120i64 && h >= 120i64 { 16i64 } else { 0i64 }
+    x >= (r.left + lt_pad) && x <= (r.right - rb_pad) && y >= (r.top + lt_pad) && y <= (r.bottom - rb_pad)
+}
+
 pub fn resolve_element_label(snapshot: str, id: i64) -> str {
     if snapshot.trim().is_empty() || id < 1i64 {
         return ""
@@ -1700,13 +1710,13 @@ pub fn verify_plan(cmds: [Cmd], snapshot: str) -> VerifyReport {
             Cmd.Drag { x1, y1, x2, y2 } => {
                 match snap.content_rect {
                     .Some(cr) => {
-                        if !rect_contains(cr, x1, y1, 8i64) || !rect_contains(cr, x2, y2, 8i64) {
-                            issues.push("drag $x1 $y1 $x2 $y2 extends outside Content rect=(${cr.left},${cr.top})-(${cr.right},${cr.bottom})")
+                        if !rect_contains_canvas_safe(cr, x1, y1) || !rect_contains_canvas_safe(cr, x2, y2) {
+                            issues.push("drag $x1 $y1 $x2 $y2 is outside safe Content area (keep 16px from right/bottom resize handles) rect=(${cr.left},${cr.top})-(${cr.right},${cr.bottom})")
                         }
                     },
                     .None => match snap.window_rect {
                         .Some(wr) => {
-                            if !rect_contains(wr, x1, y1, 12i64) || !rect_contains(wr, x2, y2, 12i64) {
+                            if !rect_contains(wr, x1, y1, 0i64) || !rect_contains(wr, x2, y2, 0i64) {
                                 issues.push("drag $x1 $y1 $x2 $y2 extends outside Window rect=(${wr.left},${wr.top})-(${wr.right},${wr.bottom})")
                             }
                         },
@@ -1715,83 +1725,113 @@ pub fn verify_plan(cmds: [Cmd], snapshot: str) -> VerifyReport {
                 }
             },
             Cmd.Path { pts } => {
-                let bound: Option<SnapRect> = match snap.content_rect {
-                    .Some(cr) => .Some(cr),
-                    .None => snap.window_rect,
-                }
-                match bound {
-                    .Some(r) => {
+                match snap.content_rect {
+                    .Some(cr) => {
                         let pi = 0u64
                         let out_of = false
                         while (pi + 1u64) < pts.len() {
-                            if !rect_contains(r, pts[pi], pts[pi + 1u64], 8i64) {
+                            if !rect_contains_canvas_safe(cr, pts[pi], pts[pi + 1u64]) {
                                 out_of = true
                                 break
                             }
                             pi = pi + 2u64
                         }
                         if out_of {
-                            issues.push("path curve extends outside bounds rect=(${r.left},${r.top})-(${r.right},${r.bottom})")
+                            issues.push("path curve touches or exits safe Content edges (keep 16px from right/bottom resize handles) rect=(${cr.left},${cr.top})-(${cr.right},${cr.bottom})")
                         }
                     },
-                    .None => {},
+                    .None => match snap.window_rect {
+                        .Some(wr) => {
+                            let pi = 0u64
+                            let out_of = false
+                            while (pi + 1u64) < pts.len() {
+                                if !rect_contains(wr, pts[pi], pts[pi + 1u64], 0i64) {
+                                    out_of = true
+                                    break
+                                }
+                                pi = pi + 2u64
+                            }
+                            if out_of {
+                                issues.push("path curve extends outside Window rect=(${wr.left},${wr.top})-(${wr.right},${wr.bottom})")
+                            }
+                        },
+                        .None => {},
+                    },
                 }
             },
             Cmd.Circle { cx, cy, rx, ry } => {
-                let bound: Option<SnapRect> = match snap.content_rect {
-                    .Some(cr) => .Some(cr),
-                    .None => snap.window_rect,
-                }
-                match bound {
-                    .Some(r) => {
-                        if !rect_contains(r, cx - rx, cy - ry, 10i64) || !rect_contains(r, cx + rx, cy + ry, 10i64) {
-                            issues.push("circle $cx $cy $rx $ry extends outside bounds rect=(${r.left},${r.top})-(${r.right},${r.bottom})")
+                match snap.content_rect {
+                    .Some(cr) => {
+                        if !rect_contains_canvas_safe(cr, cx - rx, cy - ry) || !rect_contains_canvas_safe(cr, cx + rx, cy + ry) {
+                            issues.push("circle $cx $cy $rx $ry touches or exits safe Content edges (keep 16px from right/bottom resize handles) rect=(${cr.left},${cr.top})-(${cr.right},${cr.bottom})")
                         }
                     },
-                    .None => {},
+                    .None => match snap.window_rect {
+                        .Some(wr) => {
+                            if !rect_contains(wr, cx - rx, cy - ry, 0i64) || !rect_contains(wr, cx + rx, cy + ry, 0i64) {
+                                issues.push("circle $cx $cy $rx $ry extends outside Window rect=(${wr.left},${wr.top})-(${wr.right},${wr.bottom})")
+                            }
+                        },
+                        .None => {},
+                    },
                 }
             },
             Cmd.Arc { cx, cy, rx, ry, .. } => {
-                let bound: Option<SnapRect> = match snap.content_rect {
-                    .Some(cr) => .Some(cr),
-                    .None => snap.window_rect,
-                }
-                match bound {
-                    .Some(r) => {
-                        if !rect_contains(r, cx, cy, 16i64) || rx > (r.right - r.left) || ry > (r.bottom - r.top) {
-                            issues.push("arc $cx $cy $rx $ry extends outside bounds rect=(${r.left},${r.top})-(${r.right},${r.bottom})")
+                match snap.content_rect {
+                    .Some(cr) => {
+                        if !rect_contains_canvas_safe(cr, cx - rx, cy - ry) || !rect_contains_canvas_safe(cr, cx + rx, cy + ry) {
+                            issues.push("arc $cx $cy $rx $ry touches or exits safe Content edges (keep 16px from right/bottom resize handles) rect=(${cr.left},${cr.top})-(${cr.right},${cr.bottom})")
                         }
                     },
-                    .None => {},
+                    .None => match snap.window_rect {
+                        .Some(wr) => {
+                            if !rect_contains(wr, cx, cy, 0i64) || rx > (wr.right - wr.left) || ry > (wr.bottom - wr.top) {
+                                issues.push("arc $cx $cy $rx $ry extends outside Window rect=(${wr.left},${wr.top})-(${wr.right},${wr.bottom})")
+                            }
+                        },
+                        .None => {},
+                    },
                 }
             },
             Cmd.Poly { pts } => {
-                let bound: Option<SnapRect> = match snap.content_rect {
-                    .Some(cr) => .Some(cr),
-                    .None => snap.window_rect,
-                }
-                match bound {
-                    .Some(r) => {
+                match snap.content_rect {
+                    .Some(cr) => {
                         let pi = 0u64
                         let out_of = false
                         while (pi + 1u64) < pts.len() {
-                            if !rect_contains(r, pts[pi], pts[pi + 1u64], 8i64) {
+                            if !rect_contains_canvas_safe(cr, pts[pi], pts[pi + 1u64]) {
                                 out_of = true
                                 break
                             }
                             pi = pi + 2u64
                         }
                         if out_of {
-                            issues.push("poly extends outside bounds rect=(${r.left},${r.top})-(${r.right},${r.bottom})")
+                            issues.push("poly touches or exits safe Content edges (keep 16px from right/bottom resize handles) rect=(${cr.left},${cr.top})-(${cr.right},${cr.bottom})")
                         }
                     },
-                    .None => {},
+                    .None => match snap.window_rect {
+                        .Some(wr) => {
+                            let pi = 0u64
+                            let out_of = false
+                            while (pi + 1u64) < pts.len() {
+                                if !rect_contains(wr, pts[pi], pts[pi + 1u64], 0i64) {
+                                    out_of = true
+                                    break
+                                }
+                                pi = pi + 2u64
+                            }
+                            if out_of {
+                                issues.push("poly extends outside Window rect=(${wr.left},${wr.top})-(${wr.right},${wr.bottom})")
+                            }
+                        },
+                        .None => {},
+                    },
                 }
             },
             Cmd.Click { x, y } => {
                 match snap.window_rect {
                     .Some(wr) => {
-                        if !rect_contains(wr, x, y, 12i64) {
+                        if !rect_contains(wr, x, y, 0i64) {
                             issues.push("click $x $y is outside Window rect=(${wr.left},${wr.top})-(${wr.right},${wr.bottom})")
                         }
                     },

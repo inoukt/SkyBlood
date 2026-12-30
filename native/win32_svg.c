@@ -331,16 +331,22 @@ typedef struct {
 } SvgMap;
 
 static int map_x(const SvgMap *m, double x) {
+    int cw = m->cr - m->cl;
+    int lt_pad = (cw >= 120) ? 4 : 2;
+    int rb_pad = (cw >= 120) ? 16 : 2;
     int v = (int)llround(m->ox + x * m->scale);
-    if (v < m->cl + 2) v = m->cl + 2;
-    if (v > m->cr - 2) v = m->cr - 2;
+    if (v < m->cl + lt_pad) v = m->cl + lt_pad;
+    if (v > m->cr - rb_pad) v = m->cr - rb_pad;
     return v;
 }
 
 static int map_y(const SvgMap *m, double y) {
+    int ch = m->cb - m->ct;
+    int lt_pad = (ch >= 120) ? 4 : 2;
+    int rb_pad = (ch >= 120) ? 16 : 2;
     int v = (int)llround(m->oy + y * m->scale);
-    if (v < m->ct + 2) v = m->ct + 2;
-    if (v > m->cb - 2) v = m->cb - 2;
+    if (v < m->ct + lt_pad) v = m->ct + lt_pad;
+    if (v > m->cb - rb_pad) v = m->cb - rb_pad;
     return v;
 }
 
@@ -716,7 +722,8 @@ int32_t sb_win_draw_svg_ex(const uint8_t *svg_ptr, uint64_t svg_len, int32_t cl,
         }
     }
 
-    int pad = 2;
+    /* Keep SVG strokes safely inside right/bottom edges to avoid canvas resize handles (e.g. MS Paint). */
+    int pad = (cr - cl >= 120 && cb - ct >= 120) ? 16 : 2;
     double avail_w = (double)(cr - cl - 2 * pad);
     double avail_h = (double)(cb - ct - 2 * pad);
     double sc_x = avail_w / vw;

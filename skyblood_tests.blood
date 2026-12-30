@@ -246,6 +246,14 @@ test "verifier catches missing control labels, bad #id, disabled controls, and o
 
     let sc = parse_line("scroll #2 down 5")?
     assert sc is .Some(Cmd.ScrollElement { id: 2i64, dir: ScrollDir.Down, amount: 5i64 })
+
+    // Resize-handle hotzone protection: right/bottom 16px inside Content: rect must be flagged!
+    let edge_bad: Vec<Cmd> = Vec.new()
+    edge_bad.push(Cmd.Drag { x1: 200i64, y1: 400i64, x2: 710i64, y2: 650i64 }) // 2px from right edge (712)
+    edge_bad.push(Cmd.Drag { x1: 200i64, y1: 400i64, x2: 500i64, y2: 870i64 }) // 7px from bottom edge (877)
+    edge_bad.push(Cmd.Arc { cx: 650i64, cy: 500i64, rx: 60i64, ry: 40i64, a1: 0i64, a2: 360i64 }) // extends to 710
+    let edge_rep = verify_plan(edge_bad.view_of(), snap)
+    assert edge_rep.issues.len() == 3u64
 }
 
 test "app hint matching filters organically by extracted app key" {

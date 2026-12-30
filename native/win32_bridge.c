@@ -564,11 +564,44 @@ int32_t sb_win_move(int32_t x, int32_t y) {
     return SetCursorPos(x, y) ? 0 : -1;
 }
 
+extern int32_t sb_win_soft_stop(void);
+
+/* Last detected drawable Content: rect from sb_win_ui_snapshot — used to keep drags/strokes
+   away from right/bottom canvas resize handles (e.g. MS Paint) without affecting toolbar clicks. */
+static RECT g_last_content_rect = {0, 0, 0, 0};
+static HWND g_last_content_hwnd = NULL;
+static int  g_last_content_valid = 0;
+
+static void clamp_canvas_point(int32_t *x, int32_t *y) {
+    if (!g_last_content_valid || !g_last_content_hwnd || !x || !y) return;
+    HWND fg = GetForegroundWindow();
+    if (fg != g_last_content_hwnd) return;
+    int cl = g_last_content_rect.left;
+    int ct = g_last_content_rect.top;
+    int cr = g_last_content_rect.right;
+    int cb = g_last_content_rect.bottom;
+    int cw = cr - cl;
+    int ch = cb - ct;
+    if (cw < 120 || ch < 120) return;
+    /* Only clamp points touching the canvas or its right/bottom resize-handle hotzone. */
+    if (*x >= cl - 4 && *x <= cr + 18 && *y >= ct - 4 && *y <= cb + 18) {
+        int lt_pad = 4;
+        int rb_pad = 16;
+        if (*x < cl + lt_pad) *x = cl + lt_pad;
+        if (*x > cr - rb_pad) *x = cr - rb_pad;
+        if (*y < ct + lt_pad) *y = ct + lt_pad;
+        if (*y > cb - rb_pad) *y = cb - rb_pad;
+    }
+}
+
 int32_t sb_win_drag(int32_t x1, int32_t y1, int32_t x2, int32_t y2, int32_t steps) {
     if (steps < 4) steps = 4;
     if (steps > 80) steps = 80;
-    if (sb_win_esc_down()) return -99;
+    if (sb_win_esc_down() || sb_win_soft_stop()) return -99;
     ensure_target_focused();
+    HWND drag_hwnd = GetForegroundWindow();
+    clamp_canvas_point(&x1, &y1);
+    clamp_canvas_point(&x2, &y2);
     if (!SetCursorPos(x1, y1)) return -1;
     sb_cursor_set_dragging(1);
     sb_cursor_pulse();
@@ -584,8 +617,12 @@ int32_t sb_win_drag(int32_t x1, int32_t y1, int32_t x2, int32_t y2, int32_t step
 
     int rc = 0;
     for (int i = 1; i <= steps; i++) {
-        if (sb_win_esc_down()) {
+        if (sb_win_esc_down() || sb_win_soft_stop()) {
             rc = -99;
+            break;
+        }
+        if (drag_hwnd && GetForegroundWindow() != drag_hwnd) {
+            rc = -98;
             break;
         }
         int cx = x1 + (int)((int64_t)(x2 - x1) * i / steps);
@@ -639,7 +676,9 @@ int32_t sb_win_path_str(const uint8_t *ptr, uint64_t len) {
     if (npts < 2) return -3;
 
     ensure_target_focused();
-    if (sb_win_esc_down()) return -99;
+    if (sb_win_esc_down() || sb_win_soft_stop()) return -99;
+    HWND drag_hwnd = GetForegroundWindow();
+    for (int k = 0; k < npts; k++) clamp_canvas_point(&xs[k], &ys[k]);
     if (!SetCursorPos(xs[0], ys[0])) return -4;
     sb_cursor_set_dragging(1);
     sb_cursor_pulse();
@@ -667,13 +706,17 @@ int32_t sb_win_path_str(const uint8_t *ptr, uint64_t len) {
         double x3 = (double)xs[i3], y3 = (double)ys[i3];
 
         for (int s = 1; s <= sub; s++) {
-            if (sb_win_esc_down()) { rc = -99; break; }
+            if (sb_win_esc_down() || sb_win_soft_stop()) { rc = -99; break; }
+            if (drag_hwnd && GetForegroundWindow() != drag_hwnd) { rc = -98; break; }
             double t = (double)s / (double)sub;
             double t2 = t * t;
             double t3 = t2 * t;
             double cx = 0.5 * ((2.0 * x1) + (-x0 + x2) * t + (2.0 * x0 - 5.0 * x1 + 4.0 * x2 - x3) * t2 + (-x0 + 3.0 * x1 - 3.0 * x2 + x3) * t3);
             double cy = 0.5 * ((2.0 * y1) + (-y0 + y2) * t + (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t2 + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3);
-            SetCursorPos((int)(cx + 0.5), (int)(cy + 0.5));
+            int32_t px = (int32_t)(cx + 0.5);
+            int32_t py = (int32_t)(cy + 0.5);
+            clamp_canvas_point(&px, &py);
+            SetCursorPos(px, py);
             Sleep(3);
         }
         if (rc != 0) break;
@@ -711,7 +754,9 @@ int32_t sb_win_arc(int32_t cx, int32_t cy, int32_t rx, int32_t ry, int32_t a1_de
     int y0 = cy + (int)llround((double)ry * sin(rad0));
 
     ensure_target_focused();
-    if (sb_win_esc_down()) return -99;
+    if (sb_win_esc_down() || sb_win_soft_stop()) return -99;
+    HWND drag_hwnd = GetForegroundWindow();
+    clamp_canvas_point(&x0, &y0);
     if (!SetCursorPos(x0, y0)) return -1;
     sb_cursor_set_dragging(1);
     sb_cursor_pulse();
@@ -728,10 +773,12 @@ int32_t sb_win_arc(int32_t cx, int32_t cy, int32_t rx, int32_t ry, int32_t a1_de
 
     int rc = 0;
     for (int i = 1; i <= steps; i++) {
-        if (sb_win_esc_down()) { rc = -99; break; }
+        if (sb_win_esc_down() || sb_win_soft_stop()) { rc = -99; break; }
+        if (drag_hwnd && GetForegroundWindow() != drag_hwnd) { rc = -98; break; }
         double ang = ((double)a1_deg + span * ((double)i / (double)steps)) * d2r;
-        int px = cx + (int)llround((double)rx * cos(ang));
-        int py = cy + (int)llround((double)ry * sin(ang));
+        int32_t px = cx + (int32_t)llround((double)rx * cos(ang));
+        int32_t py = cy + (int32_t)llround((double)ry * sin(ang));
+        clamp_canvas_point(&px, &py);
         SetCursorPos(px, py);
         Sleep(3);
     }
@@ -781,7 +828,9 @@ int32_t sb_win_poly_str(const uint8_t *ptr, uint64_t len) {
     if (npts < 3) return -3;
 
     ensure_target_focused();
-    if (sb_win_esc_down()) return -99;
+    if (sb_win_esc_down() || sb_win_soft_stop()) return -99;
+    HWND drag_hwnd = GetForegroundWindow();
+    for (int k = 0; k < npts; k++) clamp_canvas_point(&xs[k], &ys[k]);
     if (!SetCursorPos(xs[0], ys[0])) return -4;
     sb_cursor_set_dragging(1);
     sb_cursor_pulse();
@@ -802,7 +851,8 @@ int32_t sb_win_poly_str(const uint8_t *ptr, uint64_t len) {
         int x1 = xs[seg], y1 = ys[seg];
         int x2 = xs[(seg + 1) % npts], y2 = ys[(seg + 1) % npts];
         for (int s = 1; s <= sub; s++) {
-            if (sb_win_esc_down()) { rc = -99; break; }
+            if (sb_win_esc_down() || sb_win_soft_stop()) { rc = -99; break; }
+            if (drag_hwnd && GetForegroundWindow() != drag_hwnd) { rc = -98; break; }
             int cx = x1 + (int)((int64_t)(x2 - x1) * s / sub);
             int cy = y1 + (int)((int64_t)(y2 - y1) * s / sub);
             SetCursorPos(cx, cy);
@@ -825,6 +875,7 @@ int32_t sb_win_poly_str(const uint8_t *ptr, uint64_t len) {
 }
 
 int32_t sb_win_click(int32_t x, int32_t y, int32_t button, int32_t count) {
+    if (sb_win_esc_down() || sb_win_soft_stop()) return -99;
     ensure_target_focused();
     if (!SetCursorPos(x, y)) return -1;
     Sleep(18);
@@ -2596,9 +2647,13 @@ uint64_t sb_win_ui_snapshot(uint8_t *buf, uint64_t cap) {
                             }
                         }
                     }
+                    g_last_content_valid = 0;
                     if (best_i >= 0) {
                         RECT inner = {0, 0, 0, 0};
                         if (detect_inner_content_rect(reg_rects[best_i], &inner)) {
+                            g_last_content_rect = inner;
+                            g_last_content_hwnd = hwnd;
+                            g_last_content_valid = 1;
                             int iw = inner.right - inner.left;
                             int ih = inner.bottom - inner.top;
                             int icx = (inner.left + inner.right) / 2;
