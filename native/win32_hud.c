@@ -27,15 +27,21 @@
 #define HUD_CMD_SOFT_STOP    2
 #define HUD_CMD_HARD_KILL    3
 #define HUD_CMD_MOUSE_STOP   4
+#define HUD_CMD_AUTO_PAUSE   5
+
+#ifndef SKYBLOOD_TAG
+#define SKYBLOOD_TAG ((ULONG_PTR)0x534B5942UL)
+#endif
 
 /* Shared atomic control state (owned here, read by win32_bridge.c / win32_gui.c / win32_svg.c) */
 extern volatile LONG g_sb_stop_flag;
 extern volatile LONG g_sb_pause_flag;
 
-volatile LONG g_sb_soft_stop_flag = 0;
-volatile LONG g_sb_stop_reason    = 0; /* 0=none, 1=K kill, 2=Q soft-stop, 3=mouse 100px, 4=Esc/Stop */
-volatile LONG g_sb_persistent     = 0; /* 0=off, 1=on */
-volatile LONG g_sb_persist_pass   = 0; /* 1-based pass counter while persistent loop runs */
+volatile LONG g_sb_soft_stop_flag    = 0;
+volatile LONG g_sb_stop_reason       = 0; /* 0=none, 1=K kill, 2=Q soft-stop, 3=mouse, 4=Esc/Stop */
+volatile LONG g_sb_auto_pause_reason = 0; /* 0=manual, 1=user click, 2=user key, 3=switched window */
+volatile LONG g_sb_persistent        = 0; /* 0=off, 1=on */
+volatile LONG g_sb_persist_pass      = 0; /* 1-based pass counter while persistent loop runs */
 
 #define HUD_W 636
 #define HUD_H 44
@@ -43,6 +49,7 @@ volatile LONG g_sb_persist_pass   = 0; /* 1-based pass counter while persistent 
 static HWND     g_owner_hwnd   = NULL;
 static HWND     g_input_hwnd   = NULL;
 static HHOOK    g_kb_hook      = NULL;
+static HHOOK    g_mouse_hook   = NULL;
 static volatile LONG g_hooks_armed = 0;
 static int      g_swallow_vk   = 0;
 
@@ -74,6 +81,21 @@ void sb_hud_set_owner(HWND owner, HWND input_edit) {
 void sb_hud_reset_turn_flags(void) {
     InterlockedExchange(&g_sb_soft_stop_flag, 0);
     InterlockedExchange(&g_sb_stop_reason, 0);
+    InterlockedExchange(&g_sb_auto_pause_reason, 0);
+}
+
+int32_t sb_hud_is_armed(void) {
+    return (InterlockedCompareExchange(&g_hooks_armed, 0, 0) != 0) ? 1 : 0;
+}
+
+void sb_hud_trigger_auto_pause(int32_t reason) {
+    if (InterlockedCompareExchange(&g_sb_stop_flag, 0, 0) != 0) return;
+    if (InterlockedCompareExchange(&g_sb_pause_flag, 1, 0) == 0) {
+        InterlockedExchange(&g_sb_auto_pause_reason, (LONG)reason);
+        if (g_owner_hwnd) {
+            PostMessageW(g_owner_hwnd, WM_SB_HUD_CMD, HUD_CMD_AUTO_PAUSE, (LPARAM)reason);
+        }
+    }
 }
 
 int32_t sb_win_soft_stop(void) {
@@ -107,6 +129,38 @@ static int user_typing_in_skyblood(void) {
     return 0;
 }
 
+static int is_modifier_or_ignore_vk(int vk) {
+    return (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT ||
+            vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+            vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU ||
+            vk == VK_LWIN || vk == VK_RWIN || vk == VK_ESCAPE ||
+            vk == VK_CAPITAL || vk == VK_NUMLOCK || vk == VK_SCROLL);
+}
+
+static int point_in_owner_window(POINT pt) {
+    if (!g_owner_hwnd || !IsWindowVisible(g_owner_hwnd)) return 0;
+    RECT rc;
+    if (GetWindowRect(g_owner_hwnd, &rc)) {
+        return (pt.x >= rc.left && pt.x <= rc.right && pt.y >= rc.top && pt.y <= rc.bottom);
+    }
+    return 0;
+}
+
+static LRESULT CALLBACK sb_ll_mouse_proc(int code, WPARAM wp, LPARAM lp) {
+    if (code == HC_ACTION && InterlockedCompareExchange(&g_hooks_armed, 0, 0) != 0) {
+        /* Strictly IGNORE mouse moves/hover — only yield on intentional left/right click! */
+        if (wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN) {
+            const MSLLHOOKSTRUCT *ms = (const MSLLHOOKSTRUCT *)lp;
+            if (ms && !(ms->flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) &&
+                ms->dwExtraInfo != SKYBLOOD_TAG &&
+                !point_in_owner_window(ms->pt)) {
+                sb_hud_trigger_auto_pause(1);
+            }
+        }
+    }
+    return CallNextHookEx(g_mouse_hook, code, wp, lp);
+}
+
 static LRESULT CALLBACK sb_ll_kb_proc(int code, WPARAM wp, LPARAM lp) {
     if (code == HC_ACTION && InterlockedCompareExchange(&g_hooks_armed, 0, 0) != 0) {
         const KBDLLHOOKSTRUCT *kb = (const KBDLLHOOKSTRUCT *)lp;
@@ -125,7 +179,13 @@ static LRESULT CALLBACK sb_ll_kb_proc(int code, WPARAM wp, LPARAM lp) {
                 if (!mod_down) {
                     if (vk == VK_SPACE) {
                         g_swallow_vk = vk;
-                        if (g_owner_hwnd) PostMessageW(g_owner_hwnd, WM_SB_HUD_CMD, HUD_CMD_TOGGLE_PAUSE, 0);
+                        if (g_owner_hwnd) {
+                            PostMessageW(g_owner_hwnd, WM_SB_HUD_CMD, HUD_CMD_TOGGLE_PAUSE, 0);
+                        } else {
+                            LONG cur = InterlockedCompareExchange(&g_sb_pause_flag, 0, 0);
+                            InterlockedExchange(&g_sb_pause_flag, cur ? 0 : 1);
+                            if (cur) InterlockedExchange(&g_sb_auto_pause_reason, 0);
+                        }
                         return 1;
                     }
                     if (vk == 'Q') {
@@ -143,6 +203,10 @@ static LRESULT CALLBACK sb_ll_kb_proc(int code, WPARAM wp, LPARAM lp) {
                         return 1;
                     }
                 }
+                /* Any other intentional key press yields immediately (never swallowed!). */
+                if (!is_modifier_or_ignore_vk(vk)) {
+                    sb_hud_trigger_auto_pause(2);
+                }
             }
         }
     }
@@ -152,6 +216,7 @@ static LRESULT CALLBACK sb_ll_kb_proc(int code, WPARAM wp, LPARAM lp) {
 static void install_hooks(void) {
     HINSTANCE hi = GetModuleHandleW(NULL);
     if (!g_kb_hook) g_kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, sb_ll_kb_proc, hi, 0);
+    if (!g_mouse_hook) g_mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, sb_ll_mouse_proc, hi, 0);
     g_swallow_vk = 0;
     InterlockedExchange(&g_hooks_armed, 1);
 }
@@ -160,6 +225,7 @@ static void uninstall_hooks(void) {
     InterlockedExchange(&g_hooks_armed, 0);
     g_swallow_vk = 0;
     if (g_kb_hook) { UnhookWindowsHookEx(g_kb_hook); g_kb_hook = NULL; }
+    if (g_mouse_hook) { UnhookWindowsHookEx(g_mouse_hook); g_mouse_hook = NULL; }
 }
 
 static LRESULT CALLBACK hud_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -413,7 +479,11 @@ static void render_hud_frame(void) {
         if (soft_stop) {
             swprintf_s(left_txt, 96, L"STOPPING AFTER MOVE...");
         } else if (paused) {
-            swprintf_s(left_txt, 96, L"PAUSED  %u:%02u", (unsigned)(sec / 60), (unsigned)(sec % 60));
+            LONG ar = InterlockedCompareExchange(&g_sb_auto_pause_reason, 0, 0);
+            if (ar == 1) swprintf_s(left_txt, 96, L"PAUSED (CLICK)  %u:%02u", (unsigned)(sec / 60), (unsigned)(sec % 60));
+            else if (ar == 2) swprintf_s(left_txt, 96, L"PAUSED (KEY)  %u:%02u", (unsigned)(sec / 60), (unsigned)(sec % 60));
+            else if (ar == 3) swprintf_s(left_txt, 96, L"PAUSED (WINDOW)  %u:%02u", (unsigned)(sec / 60), (unsigned)(sec % 60));
+            else swprintf_s(left_txt, 96, L"PAUSED  %u:%02u", (unsigned)(sec / 60), (unsigned)(sec % 60));
         } else if (persist) {
             if (pass_no > 0)
                 swprintf_s(left_txt, 96, L"\x221E PERSIST #%d  %u:%02u", pass_no, (unsigned)(sec / 60), (unsigned)(sec % 60));

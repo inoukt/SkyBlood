@@ -414,7 +414,7 @@ fn run_gui(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, use
         s.target = target
     }
 
-    if Win32Bridge.gui_open(1040i32, 690i32) != 0i32 {
+    if Win32Bridge.gui_open(1060i32, 720i32) != 0i32 {
         print_out("Failed to open SkyBlood GUI window.\n")
         close_session(move s)
         return 1u8
@@ -467,7 +467,7 @@ fn run_gui(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, use
         gui_append_log("  [SETUP] First-run checks passed!\n")
         mark_first_run_done(s)
     }
-    gui_append_log("  note: Click Doctor for full CLI paths, Inspect for live UI tree, or Pin to stay on top during runs.\n")
+    gui_append_log("  note: Open Tools for Doctor / Inspect / Hints / Demo / Capture, or Pin to stay on top during runs.\n")
     gui_set_status("Warming planner worker...")
     let warmed = warm_session(mut s)
     if warmed {

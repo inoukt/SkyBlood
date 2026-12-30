@@ -53,6 +53,7 @@
 #define ID_PERSIST       125
 #define ID_NOLOGIN       126
 #define ID_MODEL         127
+#define ID_TOOLS         128
 
 #define MENU_BACKEND_BASE 2000
 #define MENU_MODE_BASE    2100
@@ -61,6 +62,7 @@
 #define MENU_VTTS_BASE    2400
 #define MENU_VISION_BASE  2500
 #define MENU_MODEL_BASE   2700
+#define MENU_TOOLS_BASE   2800
 #define MENU_TRAY_SHOW    2600
 #define MENU_TRAY_MINI    2601
 #define MENU_TRAY_MIC     2602
@@ -127,6 +129,8 @@ static int g_voice_spec_opened = 0;
 #define HUD_CMD_SOFT_STOP       2
 #define HUD_CMD_HARD_KILL       3
 #define HUD_CMD_MOUSE_STOP      4
+#define HUD_CMD_AUTO_PAUSE      5
+extern volatile LONG g_sb_auto_pause_reason;
 
 extern int  sb_qr_encode(const char *text, uint8_t out_modules[41 * 41]);
 extern void sb_sound_play(int kind);
@@ -208,12 +212,9 @@ static HWND g_log = NULL;
 static HWND g_input = NULL;
 static HWND g_send = NULL;
 static HWND g_stop = NULL;
-static HWND g_doctor = NULL;
-static HWND g_demo = NULL;
-static HWND g_inspect = NULL;
-static HWND g_hints = NULL;
-static HWND g_capture = NULL;
+static HWND g_tools = NULL;
 static HWND g_clear = NULL;
+static RECT g_rc_toolbar = {0, 0, 0, 0};
 static HWND g_pin = NULL;
 static HWND g_mini = NULL;
 static HWND g_mini_close = NULL;
@@ -439,6 +440,7 @@ int sb_gui_is_paused(void) {
 
 void sb_gui_resume_pause(void) {
     if (InterlockedCompareExchange(&g_sb_pause_flag, 0, 0) == 0) return;
+    InterlockedExchange(&g_sb_auto_pause_reason, 0);
     InterlockedExchange(&g_pause_action, 1);
     InterlockedExchange(&g_sb_pause_flag, 0);
     if (g_pause_evt) SetEvent(g_pause_evt);
@@ -539,7 +541,7 @@ static void resize_mini_capsule(int want_tall) {
     int mw = wr.right - wr.left;
     if (mw < 420) mw = 620;
     int old_h = wr.bottom - wr.top;
-    int new_h = t ? 96 : 72;
+    int new_h = t ? 94 : 68;
     int ny = wr.top + (old_h - new_h);
     if (ny < 8) ny = 8;
     g_mini_tall = t;
@@ -571,40 +573,37 @@ static void layout_controls(int cw, int ch) {
     if (!g_hwnd || cw <= 0 || ch <= 0) return;
 
     if (g_mini_mode) {
-        /* Cute frameless floating capsule (796 x 72 idle, 796 x 96 with live/done strip) */
-        int top_row_h = 72;
+        /* Clean floating capsule (760 x 68 idle, 760 x 94 with live/done strip) */
+        int top_row_h = 68;
         int bh = 34;
         int by = (top_row_h - bh) / 2;
-        int gap = 6;
+        int gap = 7;
 
         int close_w = 28;
         int exp_w = 32;
-        int stop_w = 52;
-        int run_w = 58;
-        int phone_w = 54;
+        int stop_w = 54;
+        int run_w = 62;
         int mic_w = 50;
-        int pers_w = 32;
-        int mdl_w = 64;
+        int pers_w = 34;
+        int mdl_w = 72;
         int rx = cw - 14;
 
         rx -= close_w; MoveWindow(g_mini_close,   rx, by, close_w, bh, TRUE); rx -= gap;
         rx -= exp_w;   MoveWindow(g_mini,         rx, by, exp_w,   bh, TRUE); rx -= gap;
         rx -= stop_w;  MoveWindow(g_stop,         rx, by, stop_w,  bh, TRUE); rx -= gap;
         rx -= run_w;   MoveWindow(g_send,         rx, by, run_w,   bh, TRUE); rx -= gap;
-        rx -= phone_w; MoveWindow(g_phone,        rx, by, phone_w, bh, TRUE); rx -= gap;
         rx -= mic_w;   MoveWindow(g_voice_toggle, rx, by, mic_w,   bh, TRUE); rx -= gap;
         rx -= pers_w;  MoveWindow(g_persist,      rx, by, pers_w,  bh, TRUE); rx -= gap;
         rx -= mdl_w;   MoveWindow(g_model,        rx, by, mdl_w,   bh, TRUE); rx -= gap + 2;
         ShowWindow(g_send, SW_SHOW);
         ShowWindow(g_stop, SW_SHOW);
-        ShowWindow(g_phone, SW_SHOW);
         ShowWindow(g_persist, SW_SHOW);
         ShowWindow(g_model, SW_SHOW);
 
         /* Rounded inner input pill in the top row of the capsule */
         int comp_l = g_voice_on ? 86 : 54;
         int comp_r = rx;
-        if (comp_r < comp_l + 100) comp_r = comp_l + 100;
+        if (comp_r < comp_l + 120) comp_r = comp_l + 120;
         g_rc_composer.left = comp_l;
         g_rc_composer.top = (top_row_h - 38) / 2;
         g_rc_composer.right = comp_r;
@@ -618,44 +617,49 @@ static void layout_controls(int cw, int ch) {
         return;
     }
 
-    int pad = 16;
-    int hdr_h = 56;
+    int pad = 18;
+    int hdr_h = 58;
     int pill_h = 30;
     int pill_y = (hdr_h - pill_h) / 2 + 1;
     int gap = 8;
 
-    /* Right-aligned selector pills + Mini + Pin in the header bar */
-    int mini_w = 56;
-    int pin_w = 58;
-    int tgt_w = 96;
-    int mod_w = 88;
-    int mdl_w = 122;
+    /* Right-aligned core selector pills + Pin/Mini in the header bar */
+    int mini_w = 54;
+    int pin_w = 54;
+    int tgt_w = 92;
+    int mod_w = 86;
+    int mdl_w = 136;
     int bck_w = 78;
     int rx = cw - pad;
     rx -= mini_w; MoveWindow(g_mini,    rx, pill_y, mini_w, pill_h, TRUE); rx -= gap;
-    rx -= pin_w;  MoveWindow(g_pin,     rx, pill_y, pin_w,  pill_h, TRUE); rx -= gap;
+    rx -= pin_w;  MoveWindow(g_pin,     rx, pill_y, pin_w,  pill_h, TRUE); rx -= gap + 8;
     rx -= tgt_w;  MoveWindow(g_native,  rx, pill_y, tgt_w,  pill_h, TRUE); rx -= gap;
     rx -= mod_w;  MoveWindow(g_mode,    rx, pill_y, mod_w,  pill_h, TRUE); rx -= gap;
     rx -= mdl_w;  MoveWindow(g_model,   rx, pill_y, mdl_w,  pill_h, TRUE); rx -= gap;
     rx -= bck_w;  MoveWindow(g_backend, rx, pill_y, bck_w,  pill_h, TRUE);
 
-    /* Action toolbar row */
-    int tb_y = hdr_h + 10;
+    /* Clean, spacious control bar: active toggles on left, Tools menu + Clear on right */
+    int bar_y = hdr_h + 12;
+    int bar_h = 42;
+    g_rc_toolbar.left = pad;
+    g_rc_toolbar.top = bar_y;
+    g_rc_toolbar.right = cw - pad;
+    g_rc_toolbar.bottom = bar_y + bar_h;
+
     int tb_h = 28;
-    int tx = pad;
-    MoveWindow(g_doctor,  tx, tb_y, 70, tb_h, TRUE); tx += 70 + gap;
-    MoveWindow(g_inspect, tx, tb_y, 74, tb_h, TRUE); tx += 74 + gap;
-    MoveWindow(g_hints,   tx, tb_y, 62, tb_h, TRUE); tx += 62 + gap;
-    MoveWindow(g_demo,    tx, tb_y, 62, tb_h, TRUE); tx += 62 + gap;
-    MoveWindow(g_capture, tx, tb_y, 74, tb_h, TRUE); tx += 74 + gap;
-    MoveWindow(g_clear,   tx, tb_y, 58, tb_h, TRUE); tx += 58 + gap;
-    MoveWindow(g_phone,   tx, tb_y, 76, tb_h, TRUE); tx += 76 + gap;
-    MoveWindow(g_vision,  tx, tb_y, 102, tb_h, TRUE); tx += 102 + gap;
-    MoveWindow(g_persist, tx, tb_y, 114, tb_h, TRUE); tx += 114 + gap;
-    MoveWindow(g_nologin, tx, tb_y, 108, tb_h, TRUE);
+    int tb_y = bar_y + (bar_h - tb_h) / 2;
+    int tx = g_rc_toolbar.left + 10;
+    MoveWindow(g_vision,  tx, tb_y, 108, tb_h, TRUE); tx += 108 + gap;
+    MoveWindow(g_persist, tx, tb_y, 118, tb_h, TRUE); tx += 118 + gap;
+    MoveWindow(g_nologin, tx, tb_y, 112, tb_h, TRUE); tx += 112 + gap;
+    MoveWindow(g_phone,   tx, tb_y, 82,  tb_h, TRUE);
+
+    int tr = g_rc_toolbar.right - 10;
+    tr -= 64; MoveWindow(g_clear, tr, tb_y, 64, tb_h, TRUE); tr -= gap;
+    tr -= 88; MoveWindow(g_tools, tr, tb_y, 88, tb_h, TRUE);
 
     /* Footer strip */
-    int footer_h = 28;
+    int footer_h = 30;
     g_rc_footer.left = 0;
     g_rc_footer.top = ch - footer_h;
     g_rc_footer.right = cw;
@@ -664,8 +668,8 @@ static void layout_controls(int cw, int ch) {
     /* Composer row */
     int comp_h = 46;
     int comp_y = g_rc_footer.top - comp_h - 10;
-    int stop_w = 78;
-    int send_w = 96;
+    int stop_w = 82;
+    int send_w = 98;
     int right_w = send_w + gap + stop_w + gap;
     int comp_w = cw - pad * 2 - right_w;
     if (comp_w < 160) comp_w = 160;
@@ -681,26 +685,26 @@ static void layout_controls(int cw, int ch) {
     MoveWindow(g_send,  g_rc_composer.right + gap, comp_y, send_w, comp_h, TRUE);
     MoveWindow(g_stop,  g_rc_composer.right + gap + send_w + gap, comp_y, stop_w, comp_h, TRUE);
 
-    /* Dedicated Voice Mode section card right above composer */
-    int voice_h = 44;
+    /* Slim Voice Mode strip right above composer */
+    int voice_h = 40;
     int voice_y = comp_y - voice_h - 10;
     g_rc_voice_card.left = pad;
     g_rc_voice_card.top = voice_y;
     g_rc_voice_card.right = cw - pad;
     g_rc_voice_card.bottom = voice_y + voice_h;
 
-    int vbh = 28;
+    int vbh = 26;
     int vby = voice_y + (voice_h - vbh) / 2;
     int vtts_w = 96;
     int vtrg_w = 122;
-    int vmic_w = 114;
-    int vrx = g_rc_voice_card.right - 12;
+    int vmic_w = 112;
+    int vrx = g_rc_voice_card.right - 10;
     vrx -= vtts_w; MoveWindow(g_voice_tts,     vrx, vby, vtts_w, vbh, TRUE); vrx -= gap;
     vrx -= vtrg_w; MoveWindow(g_voice_trigger, vrx, vby, vtrg_w, vbh, TRUE); vrx -= gap;
     vrx -= vmic_w; MoveWindow(g_voice_toggle,  vrx, vby, vmic_w, vbh, TRUE);
 
     /* Framed RichEdit console card */
-    int log_y = tb_y + tb_h + 10;
+    int log_y = bar_y + bar_h + 12;
     int log_bottom = voice_y - 10;
     if (log_bottom < log_y + 80) log_bottom = log_y + 80;
     g_rc_log_card.left = pad;
@@ -891,7 +895,7 @@ static void apply_mini_mode(int enable) {
 
     HWND full_only[] = {
         g_backend, g_mode, g_native, g_pin,
-        g_doctor, g_inspect, g_hints, g_demo, g_capture, g_clear, g_vision, g_nologin,
+        g_tools, g_clear, g_phone, g_vision, g_nologin,
         g_log, g_voice_trigger, g_voice_tts
     };
 
@@ -907,10 +911,10 @@ static void apply_mini_mode(int enable) {
         LONG_PTR ex = GetWindowLongPtrW(g_hwnd, GWL_EXSTYLE);
         SetWindowLongPtrW(g_hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED | WS_EX_TOPMOST);
 
-        int mw = 796;
+        int mw = 760;
         BOOL is_busy = (InterlockedCompareExchange(&g_busy, 0, 0) != 0);
         g_mini_tall = (is_busy || g_voice_on || g_done_state != 0) ? 1 : 0;
-        int mh = g_mini_tall ? 96 : 72;
+        int mh = g_mini_tall ? 94 : 68;
         RECT wa;
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
         int mx = wa.left + ((wa.right - wa.left) - mw) / 2;
@@ -1504,7 +1508,7 @@ static void paint_mini_capsule(HDC hdc, int cw, int ch) {
     DeleteObject(br_bg);
     DeleteObject(pen_rim);
 
-    int top_row_h = 72;
+    int top_row_h = 68;
     /* Cute brand icon + live status dot */
     if (g_icon_hdr) {
         DrawIconEx(hdc, 18, (top_row_h - 26) / 2, g_icon_hdr, 26, 26, 0, NULL, DI_NORMAL);
@@ -1537,12 +1541,12 @@ static void paint_mini_capsule(HDC hdc, int cw, int ch) {
     if (ch >= 88 && (is_busy || is_reason || g_voice_on || g_done_state != 0)) {
         HPEN dpen = CreatePen(PS_SOLID, 1, RGB(30, 40, 62));
         op = SelectObject(hdc, dpen);
-        MoveToEx(hdc, 24, 66, NULL);
-        LineTo(hdc, cw - 24, 66);
+        MoveToEx(hdc, 24, 64, NULL);
+        LineTo(hdc, cw - 24, 64);
         SelectObject(hdc, op);
         DeleteObject(dpen);
 
-        int sy = 79;
+        int sy = 78;
         COLORREF scol = is_reason ? COL_AMBER
                       : (is_busy ? COL_ACCENT_HOV
                       : (g_done_state == 1 ? COL_EMERALD
@@ -1556,7 +1560,7 @@ static void paint_mini_capsule(HDC hdc, int cw, int ch) {
         SetTextColor(hdc, scol);
         int right_limit = cw - 24;
         if (g_has_tok_badge && g_tok_badge[0]) {
-            RECT r_tb = { cw - 196, 70, cw - 18, ch - 6 };
+            RECT r_tb = { cw - 196, 68, cw - 18, ch - 5 };
             HBRUSH br_tb = CreateSolidBrush(RGB(22, 32, 52));
             HPEN pen_tb = CreatePen(PS_SOLID, 1, RGB(52, 76, 118));
             HGDIOBJ ob2 = SelectObject(hdc, br_tb);
@@ -1597,7 +1601,7 @@ static void paint_window_chrome(HWND hwnd, HDC hdc, int cw, int ch) {
     FillRect(hdc, &full, g_bg_brush);
 
     /* Header surface */
-    RECT hdr = { 0, 0, cw, 56 };
+    RECT hdr = { 0, 0, cw, 58 };
     FillRect(hdc, &hdr, g_header_brush);
 
     /* Subtle 2px top accent bar (sky-blue -> crimson blade) */
@@ -1614,8 +1618,8 @@ static void paint_window_chrome(HWND hwnd, HDC hdc, int cw, int ch) {
     /* Header bottom 1px divider */
     HPEN div_pen = CreatePen(PS_SOLID, 1, COL_BORDER_SOFT);
     HGDIOBJ old_pen = SelectObject(hdc, div_pen);
-    MoveToEx(hdc, 0, 56, NULL);
-    LineTo(hdc, cw, 56);
+    MoveToEx(hdc, 0, 58, NULL);
+    LineTo(hdc, cw, 58);
     SelectObject(hdc, old_pen);
     DeleteObject(div_pen);
 
@@ -1682,13 +1686,16 @@ static void paint_window_chrome(HWND hwnd, HDC hdc, int cw, int ch) {
         DrawTextW(hdc, dlbl, -1, &r_done, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
-    /* Right-aligned shortcut hint in toolbar row (never overlaps Persist pill) */
-    if (cw >= 980) {
-        RECT r_hint = { 786, 66, cw - 16, 94 };
-        SelectObject(hdc, g_font_small);
-        SetTextColor(hdc, COL_TEXT_MUTED);
-        DrawTextW(hdc, L"Space Pause  \x00B7  Q Stop  \x00B7  K Kill", -1, &r_hint, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    }
+    /* Subtle rounded control bar container (no overlapping text!) */
+    HBRUSH br_tb = CreateSolidBrush(RGB(14, 20, 32));
+    HPEN pen_tb = CreatePen(PS_SOLID, 1, COL_BORDER_SOFT);
+    ob = SelectObject(hdc, br_tb);
+    op = SelectObject(hdc, pen_tb);
+    RoundRect(hdc, g_rc_toolbar.left, g_rc_toolbar.top, g_rc_toolbar.right, g_rc_toolbar.bottom, 10, 10);
+    SelectObject(hdc, ob);
+    SelectObject(hdc, op);
+    DeleteObject(br_tb);
+    DeleteObject(pen_tb);
 
     /* Framed console card */
     HBRUSH br_card = CreateSolidBrush(COL_CARD);
@@ -1742,7 +1749,7 @@ static void paint_window_chrome(HWND hwnd, HDC hdc, int cw, int ch) {
         if (g_voice_on) {
             vsub = g_voice_live_text[0] ? g_voice_live_text : L"Speak now  \x00B7  yell \"STOP!\" or \"WAIT!\" anytime to halt";
         }
-        DrawTextW(hdc, vsub, -1, &r_vsub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        DrawTextW(hdc, vsub, -1, &r_vsub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
     /* Rounded composer card with focus ring */
@@ -1778,7 +1785,7 @@ static void paint_window_chrome(HWND hwnd, HDC hdc, int cw, int ch) {
     if (is_reason_ft) draw_reasoning_spark(hdc, 22, fcy, 6, COL_AMBER);
     else draw_filled_circle(hdc, 22, fcy, 4, dot_col);
 
-    RECT r_st = { 36, g_rc_footer.top, cw - 190, g_rc_footer.bottom };
+    RECT r_st = { 36, g_rc_footer.top, cw - 330, g_rc_footer.bottom };
     SelectObject(hdc, (is_reason_ft || g_done_state) ? g_font_bold : g_font_small);
     if (is_reason_ft) SetTextColor(hdc, COL_AMBER);
     else if (g_done_state == 1) SetTextColor(hdc, COL_EMERALD);
@@ -1788,9 +1795,9 @@ static void paint_window_chrome(HWND hwnd, HDC hdc, int cw, int ch) {
     const wchar_t *ft_msg = is_reason_ft ? (g_reasoning_msg[0] ? g_reasoning_msg : L"High Reasoning active...") : (g_done_state ? g_done_msg : g_status_text);
     DrawTextW(hdc, ft_msg, -1, &r_st, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    RECT r_keys = { cw - 184, g_rc_footer.top, cw - 16, g_rc_footer.bottom };
+    RECT r_keys = { cw - 324, g_rc_footer.top, cw - 18, g_rc_footer.bottom };
     SetTextColor(hdc, RGB(94, 110, 136));
-    DrawTextW(hdc, L"Ctrl+L Clear  \x00B7  \x2191\x2193 History", -1, &r_keys, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(hdc, L"Space Pause  \x00B7  Q Stop  \x00B7  K Kill  \x00B7  Ctrl+L Clear", -1, &r_keys, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 }
 
 static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1798,8 +1805,8 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         case WM_GETMINMAXINFO: {
             if (!g_mini_mode) {
                 MINMAXINFO *mmi = (MINMAXINFO *)lp;
-                mmi->ptMinTrackSize.x = 780;
-                mmi->ptMinTrackSize.y = 520;
+                mmi->ptMinTrackSize.x = 840;
+                mmi->ptMinTrackSize.y = 560;
             }
             return 0;
         }
@@ -1920,6 +1927,11 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                     has_dot = p_on;
                     dot_col = COL_EMERALD;
                     wcscpy_s(label, 64, g_mini_mode ? L"\x221E" : (p_on ? L"\x221E Persist: ON" : L"\x221E Persist: Off"));
+                } else if (cid == ID_TOOLS) {
+                    bg = pressed ? COL_BTN_DOWN : (hovered ? COL_BTN_HOV : COL_BTN_BG);
+                    border = hovered ? RGB(74, 96, 132) : COL_BORDER;
+                    fg = hovered ? COL_TEXT_HI : COL_TEXT_BODY;
+                    wcscpy_s(label, 64, L"Tools \x25BE");
                 } else if (cid == ID_NOLOGIN) {
                     int nl_on = (InterlockedCompareExchange(&g_prefer_no_login, 0, 0) != 0);
                     bg = nl_on ? (hovered ? RGB(20, 78, 66) : RGB(16, 60, 52))
@@ -2212,6 +2224,7 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                     LeaveCriticalSection(&g_cs);
                     sb_sound_play(SB_SND_MIC_ON);
                 } else {
+                    InterlockedExchange(&g_sb_auto_pause_reason, 0);
                     InterlockedExchange(&g_sb_pause_flag, 1);
                     EnterCriticalSection(&g_cs);
                     g_done_state = 2;
@@ -2223,6 +2236,21 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 sb_hud_tick();
                 if (g_send) InvalidateRect(g_send, NULL, FALSE);
                 InvalidateRect(hwnd, NULL, FALSE);
+            } else if (hcmd == HUD_CMD_AUTO_PAUSE) {
+                int reason = (int)lp;
+                const wchar_t *why = (reason == 1) ? L"you clicked"
+                                   : ((reason == 2) ? L"you typed"
+                                                    : L"you switched windows");
+                EnterCriticalSection(&g_cs);
+                g_done_state = 2;
+                swprintf_s(g_done_msg, 256, L"\x23F8 Paused — %s ([Space] Resume)", why);
+                wcscpy_s(g_status_text, 512, g_done_msg);
+                LeaveCriticalSection(&g_cs);
+                if (g_mini_mode) { resize_mini_capsule(1); update_mini_alpha(); }
+                sb_hud_tick();
+                if (g_send) InvalidateRect(g_send, NULL, FALSE);
+                InvalidateRect(hwnd, NULL, FALSE);
+                sb_sound_play(SB_SND_WAIT);
             } else if (hcmd == HUD_CMD_SOFT_STOP) {
                 InterlockedExchange(&g_sb_soft_stop_flag, 1);
                 if (InterlockedCompareExchange(&g_sb_pause_flag, 0, 0) != 0) {
@@ -2504,6 +2532,15 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 }
                 return 0;
             }
+            if (id >= MENU_TOOLS_BASE && id < MENU_TOOLS_BASE + 5) {
+                int ti = id - MENU_TOOLS_BASE;
+                if (ti == 0) push_event(EVT_DOCTOR);
+                else if (ti == 1) push_event(EVT_INSPECT);
+                else if (ti == 2) push_event(EVT_HINTS);
+                else if (ti == 3) push_event(EVT_DEMO);
+                else if (ti == 4) push_event(EVT_CAPTURE);
+                return 0;
+            }
             if (id == MENU_TRAY_SHOW) {
                 ShowWindow(hwnd, SW_RESTORE);
                 ShowWindow(hwnd, SW_SHOW);
@@ -2696,11 +2733,16 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 return 0;
             }
             if (id == ID_SEND && code == BN_CLICKED) capture_and_submit_input();
-            else if (id == ID_DOCTOR && code == BN_CLICKED) push_event(EVT_DOCTOR);
-            else if (id == ID_INSPECT && code == BN_CLICKED) push_event(EVT_INSPECT);
-            else if (id == ID_HINTS && code == BN_CLICKED) push_event(EVT_HINTS);
-            else if (id == ID_DEMO && code == BN_CLICKED) push_event(EVT_DEMO);
-            else if (id == ID_CAPTURE && code == BN_CLICKED) push_event(EVT_CAPTURE);
+            else if (id == ID_TOOLS && code == BN_CLICKED) {
+                static const wchar_t *kToolsMenu[] = {
+                    L"Doctor  (Check CLIs & Environment)",
+                    L"Inspect  (Live UI Automation Tree)",
+                    L"Cached App Hints",
+                    L"Run Offline Demo",
+                    L"Capture Desktop Screenshot"
+                };
+                show_selector_menu(g_tools, kToolsMenu, 5, -1, MENU_TOOLS_BASE);
+            }
             else if (id == ID_CLEAR && code == BN_CLICKED) push_event(EVT_CLEAR);
             return 0;
         }
@@ -3020,11 +3062,7 @@ static DWORD WINAPI gui_thread_main(LPVOID param) {
     g_mini_close    = make_btn(g_hwnd, hinst, L"\x00D7", ID_MINI_CLOSE);
     ShowWindow(g_mini_close, SW_HIDE);
 
-    g_doctor        = make_btn(g_hwnd, hinst, L"Doctor", ID_DOCTOR);
-    g_inspect       = make_btn(g_hwnd, hinst, L"Inspect", ID_INSPECT);
-    g_hints         = make_btn(g_hwnd, hinst, L"Hints", ID_HINTS);
-    g_demo          = make_btn(g_hwnd, hinst, L"Demo", ID_DEMO);
-    g_capture       = make_btn(g_hwnd, hinst, L"Capture", ID_CAPTURE);
+    g_tools         = make_btn(g_hwnd, hinst, L"Tools \x25BE", ID_TOOLS);
     g_clear         = make_btn(g_hwnd, hinst, L"Clear", ID_CLEAR);
     g_phone         = make_btn(g_hwnd, hinst, L"Phone", ID_PHONE);
     g_vision        = make_btn(g_hwnd, hinst, L"Vision: Off", ID_VISION);

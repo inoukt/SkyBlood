@@ -302,13 +302,37 @@ static int force_foreground(HWND hwnd) {
     return 0;
 }
 
+extern int32_t sb_win_soft_stop(void);
+extern int32_t sb_hud_is_armed(void);
+extern void    sb_hud_trigger_auto_pause(int32_t reason);
+extern int32_t sb_gui_check_pause(void);
+static int same_process_hwnd(HWND a, HWND b);
+
 static void ensure_target_focused(void) {
+    if (sb_gui_check_pause() < 0) return;
     HWND fg = GetForegroundWindow();
     if (!fg || is_skyblood_window(fg)) {
         HWND target = active_target_hwnd();
         if (target && !is_skyblood_window(target)) {
             force_foreground(target);
             Sleep(40);
+        }
+        return;
+    }
+    /* Respect manual window switch: if user deliberately switched to a different app while running,
+       auto-pause and wait for [Space] Resume instead of yanking focus away from them! */
+    if (sb_hud_is_armed() &&
+        g_last_target_hwnd && IsWindow(g_last_target_hwnd) &&
+        !is_skyblood_window(g_last_target_hwnd) &&
+        fg != g_last_target_hwnd && !same_process_hwnd(fg, g_last_target_hwnd) &&
+        is_real_app_window(fg)) {
+        sb_hud_trigger_auto_pause(3);
+        int prc = sb_gui_check_pause();
+        if (prc >= 0 && !sb_win_esc_down() && !sb_win_soft_stop()) {
+            if (IsWindow(g_last_target_hwnd) && !is_skyblood_window(g_last_target_hwnd)) {
+                force_foreground(g_last_target_hwnd);
+                Sleep(40);
+            }
         }
     }
 }
@@ -430,6 +454,8 @@ uint64_t sb_win_list_windows(uint8_t *buf, uint64_t cap) {
 int32_t sb_win_open_app(const uint8_t *name_ptr, uint64_t name_len) {
     wchar_t wname[512];
     if (utf8_to_wide_buf(name_ptr, (size_t)name_len, wname, 512) <= 0) return -1;
+    /* Clear previous target so intentionally opening a new app never triggers focus-switch auto-pause. */
+    g_last_target_hwnd = NULL;
 
     /* Support launching a folder path directly (e.g. "explorer D:\..." or "D:\..."). */
     const wchar_t *exp_arg = NULL;
@@ -599,6 +625,7 @@ int32_t sb_win_drag(int32_t x1, int32_t y1, int32_t x2, int32_t y2, int32_t step
     if (steps > 80) steps = 80;
     if (sb_win_esc_down() || sb_win_soft_stop()) return -99;
     ensure_target_focused();
+    if (sb_gui_check_pause() < 0) return -99;
     HWND drag_hwnd = GetForegroundWindow();
     clamp_canvas_point(&x1, &y1);
     clamp_canvas_point(&x2, &y2);
@@ -619,6 +646,10 @@ int32_t sb_win_drag(int32_t x1, int32_t y1, int32_t x2, int32_t y2, int32_t step
     for (int i = 1; i <= steps; i++) {
         if (sb_win_esc_down() || sb_win_soft_stop()) {
             rc = -99;
+            break;
+        }
+        if (InterlockedCompareExchange(&g_sb_pause_flag, 0, 0) != 0) {
+            rc = -98;
             break;
         }
         if (drag_hwnd && GetForegroundWindow() != drag_hwnd) {
@@ -707,6 +738,7 @@ int32_t sb_win_path_str(const uint8_t *ptr, uint64_t len) {
 
         for (int s = 1; s <= sub; s++) {
             if (sb_win_esc_down() || sb_win_soft_stop()) { rc = -99; break; }
+            if (InterlockedCompareExchange(&g_sb_pause_flag, 0, 0) != 0) { rc = -98; break; }
             if (drag_hwnd && GetForegroundWindow() != drag_hwnd) { rc = -98; break; }
             double t = (double)s / (double)sub;
             double t2 = t * t;
@@ -774,6 +806,7 @@ int32_t sb_win_arc(int32_t cx, int32_t cy, int32_t rx, int32_t ry, int32_t a1_de
     int rc = 0;
     for (int i = 1; i <= steps; i++) {
         if (sb_win_esc_down() || sb_win_soft_stop()) { rc = -99; break; }
+        if (InterlockedCompareExchange(&g_sb_pause_flag, 0, 0) != 0) { rc = -98; break; }
         if (drag_hwnd && GetForegroundWindow() != drag_hwnd) { rc = -98; break; }
         double ang = ((double)a1_deg + span * ((double)i / (double)steps)) * d2r;
         int32_t px = cx + (int32_t)llround((double)rx * cos(ang));
@@ -852,6 +885,7 @@ int32_t sb_win_poly_str(const uint8_t *ptr, uint64_t len) {
         int x2 = xs[(seg + 1) % npts], y2 = ys[(seg + 1) % npts];
         for (int s = 1; s <= sub; s++) {
             if (sb_win_esc_down() || sb_win_soft_stop()) { rc = -99; break; }
+            if (InterlockedCompareExchange(&g_sb_pause_flag, 0, 0) != 0) { rc = -98; break; }
             if (drag_hwnd && GetForegroundWindow() != drag_hwnd) { rc = -98; break; }
             int cx = x1 + (int)((int64_t)(x2 - x1) * s / sub);
             int cy = y1 + (int)((int64_t)(y2 - y1) * s / sub);
@@ -877,6 +911,7 @@ int32_t sb_win_poly_str(const uint8_t *ptr, uint64_t len) {
 int32_t sb_win_click(int32_t x, int32_t y, int32_t button, int32_t count) {
     if (sb_win_esc_down() || sb_win_soft_stop()) return -99;
     ensure_target_focused();
+    if (sb_gui_check_pause() < 0) return -99;
     if (!SetCursorPos(x, y)) return -1;
     Sleep(18);
     sb_cursor_pulse();
