@@ -14,6 +14,7 @@ extern int  sb_gui_is_paused(void);
 extern int  sb_gui_is_reasoning(void);
 extern int  sb_gui_is_voice_on(void);
 extern void sb_gui_toggle_remote_mic(void);
+extern void sb_gui_get_voice_status(int *out_level, char *out_text, size_t cap);
 extern int32_t sb_win_capture_bmp(const uint8_t *path_ptr, uint64_t path_len, int32_t max_edge);
 extern int  sb_gui_submit_remote(const char *utf8, size_t len);
 extern void sb_gui_trigger_remote_stop(void);
@@ -227,7 +228,8 @@ static const char kMobileHtml[] =
 "document.getElementById('st').textContent=d.paused?'Paused (redirect/resume)':(d.reasoning?'✦ High Reasoning...':(d.busy?'Working...':'Ready'));"
 "document.getElementById('dot').style.background=d.busy?'#60a5fa':(d.done_state===1?'#34d399':(d.done_state===2?'#fbbf24':(d.done_state===3?'#f87171':'#34d399')));"
 "const db=document.getElementById('dbox');if(d.done_state&&d.done_msg){db.style.display='block';db.textContent=d.done_msg;db.style.borderColor=d.done_state===1?'#34d399':(d.done_state===2?'#fbbf24':'#f87171');}else{db.style.display='none';}"
-"const pm=document.getElementById('pcmic');if(pm){pm.textContent=d.voice?'PC Mic: ON':'PC Mic';pm.style.borderColor=d.voice?'#f472b6':'#2c3b57';pm.style.background=d.voice?'#831843':'#1a2436';pm.style.color=d.voice?'#fff':'#cbd5e1';}"
+"const pm=document.getElementById('pcmic');if(pm){pm.textContent=d.voice?('PC Mic: ON'+(d.voice_lvl>0?' ('+d.voice_lvl+')':'')):'PC Mic';pm.style.borderColor=d.voice?'#f472b6':'#2c3b57';pm.style.background=d.voice?'#831843':'#1a2436';pm.style.color=d.voice?'#fff':'#cbd5e1';}"
+"const mh=document.getElementById('mhint');if(mh&&d.voice){mh.textContent=d.voice_txt?('Mic: '+d.voice_txt):('Listening on PC mic (level '+d.voice_lvl+')... speak now.');}"
 "const cb=document.getElementById('cbox');if(d.confirm){cb.style.display='block';document.getElementById('ctxt').textContent=d.confirm;}else{cb.style.display='none';}"
 "if(d.log)document.getElementById('log').textContent=d.log;}catch(e){}}"
 "poll();setInterval(poll,1200);"
@@ -313,9 +315,16 @@ static void handle_client(SOCKET c) {
         int paused = sb_gui_is_paused();
         int reasoning = sb_gui_is_reasoning();
         int voice = sb_gui_is_voice_on();
-        int w = snprintf(json, sizeof(json), "{\"busy\":%s,\"paused\":%s,\"reasoning\":%s,\"voice\":%s,\"done_state\":%d,\"done_msg\":\"",
-                         busy ? "true" : "false", paused ? "true" : "false", reasoning ? "true" : "false", voice ? "true" : "false", done_state);
+        int v_lvl = 0; char v_txt[256] = {0};
+        if (voice) sb_gui_get_voice_status(&v_lvl, v_txt, sizeof(v_txt));
+        int w = snprintf(json, sizeof(json), "{\"busy\":%s,\"paused\":%s,\"reasoning\":%s,\"voice\":%s,\"voice_lvl\":%d,\"done_state\":%d,\"voice_txt\":\"",
+                         busy ? "true" : "false", paused ? "true" : "false", reasoning ? "true" : "false", voice ? "true" : "false", v_lvl, done_state);
         if (w > 0) pos = ((size_t)w < sizeof(json)) ? (size_t)w : (sizeof(json) - 1);
+        json_append_escaped(json, sizeof(json), &pos, v_txt);
+        if (pos + 16 < sizeof(json)) {
+            w = snprintf(json + pos, sizeof(json) - pos, "\",\"done_msg\":\"");
+            if (w > 0) pos += ((size_t)w < sizeof(json) - pos) ? (size_t)w : (sizeof(json) - pos - 1);
+        }
         json_append_escaped(json, sizeof(json), &pos, done_msg);
         if (pos + 16 < sizeof(json)) {
             w = snprintf(json + pos, sizeof(json) - pos, "\",\"status\":\"");

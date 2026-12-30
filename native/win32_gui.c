@@ -4189,6 +4189,14 @@ void sb_gui_toggle_remote_mic(void) {
     if (g_hwnd) PostMessageW(g_hwnd, WM_COMMAND, MAKEWPARAM(MENU_TRAY_MIC, 0), 0);
 }
 
+void sb_gui_get_voice_status(int *out_level, char *out_text, size_t cap) {
+    if (out_level) *out_level = sb_voice_get_level();
+    if (out_text && cap > 0) {
+        out_text[0] = '\0';
+        WideCharToMultiByte(CP_UTF8, 0, g_voice_live_text, -1, out_text, (int)cap, NULL, NULL);
+    }
+}
+
 void sb_gui_answer_remote_confirm(int allow) {
     InterlockedExchange(&g_rem_confirm_ans, allow ? 1 : 0);
     if (g_rem_confirm_evt) SetEvent(g_rem_confirm_evt);
