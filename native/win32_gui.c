@@ -1548,10 +1548,10 @@ static DWORD WINAPI github_update_thread(LPVOID unused) {
         return 1;
     }
     static const char kDlPs[] =
-        "param([string]$Dir)\r\n"
+        "param([string]$Dir, [string]$Sha)\r\n"
         "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12\r\n"
         "$ErrorActionPreference = 'Stop'\r\n"
-        "$base = 'https://raw.githubusercontent.com/inoukt/SkyBlood/main'\r\n"
+        "$base = if ($Sha) { \"https://raw.githubusercontent.com/inoukt/SkyBlood/$Sha\" } else { 'https://raw.githubusercontent.com/inoukt/SkyBlood/main' }\r\n"
         "$exeNew = Join-Path $Dir 'skyblood.exe.new'\r\n"
         "Invoke-WebRequest -Uri \"$base/skyblood.exe\" -OutFile $exeNew -UseBasicParsing -TimeoutSec 60\r\n"
         "$fi = Get-Item $exeNew\r\n"
@@ -1573,7 +1573,7 @@ static DWORD WINAPI github_update_thread(LPVOID unused) {
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdOutput = wpipe;
     si.hStdError  = wpipe;
-    swprintf_s(cmd, 1024, L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%s\" -Dir \"%s\"", ps_path, exe_dir);
+    swprintf_s(cmd, 1024, L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%s\" -Dir \"%s\" -Sha \"%s\"", ps_path, exe_dir, wsha);
     ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, exe_dir, &si, &pi);
     CloseHandle(wpipe);
 
