@@ -2338,6 +2338,15 @@ pub fn run_turn_with(
         }
         let prompt_text = if extra_ctx.is_empty() { p.0 } else { "${p.0}$extra_ctx" }
         log_debug("PROMPT (hop ${hop + 1u64}, hr=$use_hr, ${prompt_text.len()}B)", prompt_text)
+        let live_bk = match resolve_backend(s.backend) {
+            BackendKind.Agy => "agy",
+            BackendKind.Codex => "codex",
+            BackendKind.Claude => "claude",
+            BackendKind.Demo => "demo",
+            BackendKind.Auto => "auto",
+        }
+        let live_mdl = if use_hr { "high-reasoning" } else if s.model.is_empty() { "CLI default" } else { s.model.clone() }
+        emit_gui(opts, "  \u{00B7} [MODEL] $live_bk / $live_mdl (hop ${hop + 1u64})\n")
 
         // Live text_delta Streaming Execution: when warm `agy` is active on a live target window,
         // parse, verify (0ms), safety-check, and execute each Safe command line AS IT STREAMS IN

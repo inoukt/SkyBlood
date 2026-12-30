@@ -957,13 +957,27 @@ static void handle_voice_final_phrase(HWND hwnd, const wchar_t *raw) {
     if (InterlockedCompareExchange(&g_busy, 0, 0) != 0) return;
     if (g_input) {
         if (g_voice_smart) {
+            char v_u8[512] = {0}, v_log[640] = {0};
+            WideCharToMultiByte(CP_UTF8, 0, cmd, -1, v_u8, (int)sizeof(v_u8) - 1, NULL, NULL);
+            if (wcsncmp(cmd, L"[VOICE_AUDIO] ", 14) == 0) {
+                snprintf(v_log, sizeof(v_log), "  [MIC · Gemini Audio] Sending spoken clip to Gemini for EN/FR decode...\n");
+            } else {
+                snprintf(v_log, sizeof(v_log), "  [MIC · Whisper] Decoded: \"%s\"\n", v_u8);
+            }
+            sb_gui_append_log((const uint8_t *)v_log, (uint64_t)strlen(v_log));
             /* Smart waveIn capture finished this utterance — disarm mic cleanly */
             set_voice_preview(0);
-        } else if (g_voice_trigger_idx == 0) {
-            /* Keep Push-to-Talk mic armed as an Urgent Stop Guard while this command runs,
-               then auto-disarm when WM_SB_DONE arrives! */
-            g_voice_ptt_guard = 1;
-            wcscpy_s(g_voice_live_text, 256, L"Stop-Guard armed — say STOP or WAIT anytime");
+        } else {
+            char v_u8[512] = {0}, v_log[640] = {0};
+            WideCharToMultiByte(CP_UTF8, 0, cmd, -1, v_u8, (int)sizeof(v_u8) - 1, NULL, NULL);
+            snprintf(v_log, sizeof(v_log), "  [MIC · SAPI] Decoded: \"%s\"\n", v_u8);
+            sb_gui_append_log((const uint8_t *)v_log, (uint64_t)strlen(v_log));
+            if (g_voice_trigger_idx == 0) {
+                /* Keep Push-to-Talk mic armed as an Urgent Stop Guard while this command runs,
+                   then auto-disarm when WM_SB_DONE arrives! */
+                g_voice_ptt_guard = 1;
+                wcscpy_s(g_voice_live_text, 256, L"Stop-Guard armed — say STOP or WAIT anytime");
+            }
         }
         SetWindowTextW(g_input, cmd);
         capture_and_submit_input();
