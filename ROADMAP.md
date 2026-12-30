@@ -55,3 +55,5 @@
     - Snapshot pre-turn file copies and canvas crop; show an instant subtle green/red diff flash of what changed and offer one-click **`Undo Last Run`** (`Ctrl+Alt+Z`) for fearless experimentation.
 11. **Hardware / Sensor Trigger Bridge (Serial / MIDI / Audio Gear)**
     - Tiny native listener for MIDI notes, COM/serial log lines, or audio thresholds so real-world hardware events (e.g. an ECU log fault code or studio footswitch) can trigger SkyBlood workflows or phone alerts.
+12. **1-Click Trusted HTTPS for Phone Remote (`cloudflared` Quick Tunnel)**
+    - Optional auto-spawned `cloudflared tunnel --url http://127.0.0.1:7878` (no Cloudflare account/login needed, auto-installable via `winget`) giving Phone Remote a real trusted `https://....trycloudflare.com` padlock URL — zero self-signed cert warning on iOS/Android, instant phone mic permission, and works over 5G away from home while still protected by the 128-bit pairing token.
