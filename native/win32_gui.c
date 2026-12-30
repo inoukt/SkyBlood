@@ -359,24 +359,30 @@ static const ModelItem kAgyModels[] = {
     { L"Claude Opus 5.5 (Hi)",    L"CO-Hi", "claude-opus-5-5-high" },
 };
 
-/* OpenAI Codex CLI (`codex`): CLI default + GPT-6 / GPT-5.6 slugs with optional :effort:tier */
+/* OpenAI Codex CLI (`codex`): CLI default + GPT-6 / GPT-5.6 slugs with :effort and optional :fast */
 static const ModelItem kCodexModels[] = {
     { L"Auto (CLI default)",        L"Auto",      "" },
-    { L"GPT-6 Luna (Low · Fast)",   L"6Lun-Fast", "gpt-6-luna:low:fast" },
     { L"GPT-6 Luna (Low)",          L"6Lun-Lo",   "gpt-6-luna:low" },
-    { L"GPT-6 Luna (Medium)",       L"6Lun-Med",  "gpt-6-luna:medium" },
+    { L"GPT-6 Luna (Low · Fast)",   L"6Lun-LoF",  "gpt-6-luna:low:fast" },
+    { L"GPT-6 Luna (Med)",          L"6Lun-Med",  "gpt-6-luna:medium" },
+    { L"GPT-6 Luna (Med · Fast)",   L"6Lun-MdF",  "gpt-6-luna:medium:fast" },
     { L"GPT-6 Luna (High)",         L"6Lun-Hi",   "gpt-6-luna:high" },
-    { L"GPT-6 Astra (Low · Fast)",  L"6Ast-Fast", "gpt-6-astra:low:fast" },
+    { L"GPT-6 Luna (High · Fast)",  L"6Lun-HiF",  "gpt-6-luna:high:fast" },
     { L"GPT-6 Astra (Low)",         L"6Ast-Lo",   "gpt-6-astra:low" },
-    { L"GPT-6 Astra (Medium)",      L"6Ast-Med",  "gpt-6-astra:medium" },
-    { L"GPT-6.3 Astra (Low · Fast)",L"6.3A-Fast", "gpt-6.3-astra:low:fast" },
+    { L"GPT-6 Astra (Low · Fast)",  L"6Ast-LoF",  "gpt-6-astra:low:fast" },
+    { L"GPT-6 Astra (Med)",         L"6Ast-Med",  "gpt-6-astra:medium" },
+    { L"GPT-6 Astra (Med · Fast)",  L"6Ast-MdF",  "gpt-6-astra:medium:fast" },
+    { L"GPT-6 Astra (High · Fast)", L"6Ast-HiF",  "gpt-6-astra:high:fast" },
     { L"GPT-6.3 Astra (Low)",       L"6.3A-Lo",   "gpt-6.3-astra:low" },
+    { L"GPT-6.3 Astra (Low · Fast)",L"6.3A-LoF",  "gpt-6.3-astra:low:fast" },
     { L"GPT-6.3 Astra (Med)",       L"6.3A-Med",  "gpt-6.3-astra:medium" },
+    { L"GPT-6.3 Astra (Med · Fast)",L"6.3A-MdF",  "gpt-6.3-astra:medium:fast" },
     { L"GPT-6.3 Astra (High)",      L"6.3A-Hi",   "gpt-6.3-astra:high" },
-    { L"GPT-6 Sol (Low · Fast)",    L"6Sol-Fast", "gpt-6-sol:low:fast" },
-    { L"GPT-6 Sol (Low)",           L"6Sol-Lo",   "gpt-6-sol:low" },
-    { L"GPT-6 Sol (Medium)",        L"6Sol-Med",  "gpt-6-sol:medium" },
-    { L"GPT-5.6 Luna (Low · Fast)", L"5.6L-Fast", "gpt-5.6-luna:low:fast" },
+    { L"GPT-6.3 Astra (High·Fast)", L"6.3A-HiF",  "gpt-6.3-astra:high:fast" },
+    { L"GPT-6 Sol (Low · Fast)",    L"6Sol-LoF",  "gpt-6-sol:low:fast" },
+    { L"GPT-6 Sol (Med · Fast)",    L"6Sol-MdF",  "gpt-6-sol:medium:fast" },
+    { L"GPT-6 Sol (High · Fast)",   L"6Sol-HiF",  "gpt-6-sol:high:fast" },
+    { L"GPT-5.6 Luna (Low · Fast)", L"5.6L-LoF",  "gpt-5.6-luna:low:fast" },
 };
 
 /* Claude Code CLI (`claude`): official CLI aliases */

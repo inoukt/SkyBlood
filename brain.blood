@@ -2200,8 +2200,15 @@ pub fn run_turn_with(
                     push_history(mut s, rec)
                     return rec
                 }
+                emit_gui(opts, "  * [SVG-FALLBACK] Paint SVG drawer returned rc=$rc — falling back to stroke sketch\n")
                 notes.push("SVG art mode returned code $rc; falling back to standard loop")
+            } else {
+                emit_gui(opts, "  * [SVG-FALLBACK] Reply had no complete <svg>...</svg> block (${svg_reply.raw_text.len()}B) — falling back to stroke sketch\n")
+                notes.push("SVG art mode returned no <svg> block; falling back")
             }
+        } else {
+            emit_gui(opts, "  * [SVG-FALLBACK] Model call failed (${clip_str(svg_reply.error, 110u64)}) — falling back to stroke sketch\n")
+            notes.push("SVG art mode call failed: ${svg_reply.error}")
         }
     }
 
