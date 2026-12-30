@@ -94,6 +94,16 @@ static DWORD   g_vcur_pulse_ms    = 0;
 static HWND    g_pip_hwnd         = NULL;
 static HWND    g_return_bar_hwnd  = NULL;
 
+/* Live PiP Portal UI state (size preset, opacity, collapsed tab mode) */
+#define GHOST_FB_W 720
+#define GHOST_FB_H 440
+#define GHOST_TAB_W 126
+#define GHOST_TAB_H 34
+static int     g_pip_size_idx     = 1;   /* 0=S (360x242), 1=M (500x332), 2=L (720x472) */
+static int     g_pip_alpha_pct    = 100; /* 30..100% */
+static int     g_pip_collapsed    = 0;
+static RECT    g_pip_saved_rect   = {0, 0, 0, 0};
+
 /* Cached Ghost UI snapshot elements for `#N` clicking */
 typedef struct {
     int32_t cx, cy;
@@ -262,8 +272,8 @@ static void ghost_capture_pip_frame(void) {
     BOOL ok = PrintWindow(hw, src_dc, PW_RENDERFULLCONTENT);
     if (!ok) ok = PrintWindow(hw, src_dc, 0);
 
-    int dw = GHOST_PIP_W - 2;
-    int dh = GHOST_PIP_H - GHOST_HDR_H - 2;
+    int dw = GHOST_FB_W;
+    int dh = GHOST_FB_H;
     HDC dst_dc = CreateCompatibleDC(screen);
     BITMAPINFO bi;
     memset(&bi, 0, sizeof(bi));
@@ -392,8 +402,87 @@ static void ensure_return_bar_on_ghost(void) {
     }
 }
 
-/* Map friendly app aliases -> launchable Windows executables inside Ghost Desktop */
-static void resolve_ghost_app_cmd(const wchar_t *name, wchar_t *out, size_t cap) {
+static int file_exists_w(const wchar_t *p) {
+    DWORD a = GetFileAttributesW(p);
+    return (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY));
+}
+
+static int find_ghost_browser_exe(wchar_t *out, size_t cap) {
+    static const wchar_t *kFixed[] = {
+        L"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+        L"C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+        L"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+        L"C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe"
+    };
+    for (int i = 0; i < 4; i++) {
+        if (file_exists_w(kFixed[i])) {
+            wcscpy_s(out, cap, kFixed[i]);
+            return 1;
+        }
+    }
+    wchar_t local[MAX_PATH] = {0};
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH) > 0) {
+        wchar_t cand[MAX_PATH];
+        swprintf_s(cand, MAX_PATH, L"%s\\Google\\Chrome\\Application\\chrome.exe", local);
+        if (file_exists_w(cand)) { wcscpy_s(out, cap, cand); return 1; }
+    }
+    return 0;
+}
+
+static int looks_like_url_or_web(const wchar_t *s) {
+    if (!s || !s[0]) return 0;
+    if (_wcsnicmp(s, L"http://", 7) == 0 || _wcsnicmp(s, L"https://", 8) == 0 || _wcsnicmp(s, L"www.", 4) == 0) return 1;
+    if (wcsstr(s, L".com") || wcsstr(s, L".app") || wcsstr(s, L".io") || wcsstr(s, L".org") || wcsstr(s, L".net") || wcsstr(s, L".dev") || wcsstr(s, L".video")) {
+        if (!wcsstr(s, L".exe") && !wcsstr(s, L".cmd") && !wcsstr(s, L".bat") && !wcsstr(s, L"\\")) return 1;
+    }
+    return 0;
+}
+
+/* Map friendly app aliases & web URLs -> launchable Windows executables inside Ghost Desktop.
+   Browsers launch with an isolated `--user-data-dir` so they NEVER hijack tabs on the main desktop! */
+static int resolve_ghost_app_cmd(const wchar_t *name, wchar_t *out, size_t cap) {
+    const wchar_t *url = NULL;
+    wchar_t url_buf[512] = {0};
+
+    if (_wcsicmp(name, L"excalidraw") == 0) {
+        url = L"https://excalidraw.com";
+    } else if (_wcsicmp(name, L"chrome") == 0 || _wcsicmp(name, L"google chrome") == 0 ||
+               _wcsicmp(name, L"edge") == 0 || _wcsicmp(name, L"microsoft edge") == 0 ||
+               _wcsicmp(name, L"browser") == 0) {
+        url = L"about:blank";
+    } else if (_wcsnicmp(name, L"chrome ", 7) == 0) {
+        url = name + 7;
+    } else if (_wcsnicmp(name, L"edge ", 5) == 0) {
+        url = name + 5;
+    } else if (_wcsnicmp(name, L"browser ", 8) == 0) {
+        url = name + 8;
+    } else if (looks_like_url_or_web(name)) {
+        if (_wcsnicmp(name, L"http://", 7) == 0 || _wcsnicmp(name, L"https://", 8) == 0) {
+            url = name;
+        } else {
+            swprintf_s(url_buf, 512, L"https://%s", name);
+            url = url_buf;
+        }
+    }
+
+    if (url) {
+        while (*url == L' ') url++;
+        wchar_t browser[MAX_PATH] = {0};
+        if (!find_ghost_browser_exe(browser, MAX_PATH)) return 0;
+        wchar_t exe_dir[MAX_PATH] = {0};
+        DWORD el = GetModuleFileNameW(NULL, exe_dir, MAX_PATH);
+        if (el > 0 && el < MAX_PATH) {
+            wchar_t *sl = wcsrchr(exe_dir, L'\\');
+            if (sl) *sl = L'\0';
+        } else {
+            wcscpy_s(exe_dir, MAX_PATH, L".");
+        }
+        swprintf_s(out, cap,
+            L"\"%s\" --user-data-dir=\"%s\\.ghost-browser\" --no-first-run --no-default-browser-check --window-size=1280,820 --new-window \"%s\"",
+            browser, exe_dir, url);
+        return 2; /* 2 = browser launch */
+    }
+
     if (_wcsicmp(name, L"paint") == 0 || _wcsicmp(name, L"mspaint") == 0 || _wcsicmp(name, L"ms paint") == 0) {
         wcscpy_s(out, cap, L"mspaint.exe");
     } else if (_wcsicmp(name, L"notepad") == 0 || _wcsicmp(name, L"bloc-notes") == 0) {
@@ -409,6 +498,7 @@ static void resolve_ghost_app_cmd(const wchar_t *name, wchar_t *out, size_t cap)
     } else {
         wcsncpy_s(out, cap, name, _TRUNCATE);
     }
+    return 1;
 }
 
 typedef struct {
@@ -572,9 +662,13 @@ static void handle_ghost_rpc(void) {
 
     switch (g_rpc.kind) {
         case GREQ_OPEN_APP: {
-            wchar_t wname[256], wcmd[512];
-            ghost_utf8_to_wide(g_rpc.str_in, wname, 256);
-            resolve_ghost_app_cmd(wname, wcmd, 512);
+            wchar_t wname[512], wcmd[1024];
+            ghost_utf8_to_wide(g_rpc.str_in, wname, 512);
+            int kind = resolve_ghost_app_cmd(wname, wcmd, 1024);
+            if (kind == 0) {
+                g_rpc.rc = -2;
+                break;
+            }
             STARTUPINFOW si;
             PROCESS_INFORMATION pi;
             memset(&si, 0, sizeof(si));
@@ -593,19 +687,31 @@ static void handle_ghost_rpc(void) {
                 CloseHandle(pi.hProcess);
             }
             HWND found_new = NULL;
-            for (int i = 0; i < 40 && !found_new; i++) {
+            int max_polls = (kind == 2) ? 65 : 40;
+            for (int i = 0; i < max_polls && !found_new; i++) {
                 Sleep(100);
                 GhostFindCtx fctx;
                 memset(&fctx, 0, sizeof(fctx));
                 fctx.want_pid = launched_pid;
                 EnumDesktopWindows(g_ghost_desk, enum_ghost_top_win, (LPARAM)&fctx);
                 found_new = fctx.best;
+                /* Chrome/Edge multi-process or existing Ghost browser instance fallback */
+                if (!found_new && kind == 2 && i >= 12) {
+                    memset(&fctx, 0, sizeof(fctx));
+                    wcscpy_s(fctx.query, 128, L"Chrome");
+                    EnumDesktopWindows(g_ghost_desk, enum_ghost_top_win, (LPARAM)&fctx);
+                    if (!fctx.best) {
+                        wcscpy_s(fctx.query, 128, L"Edge");
+                        EnumDesktopWindows(g_ghost_desk, enum_ghost_top_win, (LPARAM)&fctx);
+                    }
+                    found_new = fctx.best;
+                }
             }
             if (found_new) {
                 g_ghost_target = found_new;
                 ShowWindow(g_ghost_target, SW_SHOWNORMAL);
                 SetForegroundWindow(g_ghost_target);
-                Sleep(300);
+                Sleep((kind == 2) ? 700 : 300);
             } else {
                 ghost_pick_target();
             }
@@ -666,6 +772,13 @@ static void handle_ghost_rpc(void) {
                         (long)cr.left, (long)cr.top, (long)cr.right, (long)cr.bottom,
                         (long)(cr.right - cr.left), (long)(cr.bottom - cr.top),
                         (long)((cr.left + cr.right) / 2), (long)((cr.top + cr.bottom) / 2));
+                }
+            } else if (wcsstr(wt, L"Chrome") != NULL || wcsstr(wt, L"Edge") != NULL) {
+                long cl = wr.left + 8, ct = wr.top + 88, cr = wr.right - 8, cb = wr.bottom - 8;
+                if (cr - cl > 100 && cb - ct > 100) {
+                    pos += (size_t)snprintf(g_rpc.str_out + pos, sizeof(g_rpc.str_out) - pos,
+                        "Content: rect=(%ld,%ld)-(%ld,%ld) size=%ldx%ld center=(%ld,%ld)\n",
+                        cl, ct, cr, cb, cr - cl, cb - ct, (cl + cr) / 2, (ct + cb) / 2);
                 }
             }
             pos += (size_t)snprintf(g_rpc.str_out + pos, sizeof(g_rpc.str_out) - pos, "Controls:\n");
@@ -789,30 +902,160 @@ static int ghost_call_rpc(GhostReqKind kind) {
 
 /* ---------- Live Floating Glass Ghost Portal (PiP Window on Main Desktop) ---------- */
 
+static void pip_apply_alpha(HWND hwnd) {
+    if (!hwnd) return;
+    if (g_pip_alpha_pct < 30) g_pip_alpha_pct = 30;
+    if (g_pip_alpha_pct > 100) g_pip_alpha_pct = 100;
+    BYTE a = (BYTE)((g_pip_alpha_pct * 255) / 100);
+    SetLayeredWindowAttributes(hwnd, 0, a, LWA_ALPHA);
+}
+
+static void pip_enter_fullscreen(void) {
+    EnterCriticalSection(&g_rpc_cs);
+    ghost_call_rpc(GREQ_ENTER_PREP);
+    LeaveCriticalSection(&g_rpc_cs);
+    if (g_ghost_desk) SwitchDesktop(g_ghost_desk);
+}
+
+static void pip_toggle_collapse(HWND hwnd) {
+    if (!hwnd) return;
+    RECT wa;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    if (!g_pip_collapsed) {
+        GetWindowRect(hwnd, &g_pip_saved_rect);
+        g_pip_collapsed = 1;
+        int ty = g_pip_saved_rect.top;
+        if (ty < wa.top + 8) ty = wa.top + 8;
+        if (ty + GHOST_TAB_H > wa.bottom - 8) ty = wa.bottom - GHOST_TAB_H - 8;
+        int tx = wa.right - GHOST_TAB_W - 8;
+        SetWindowPos(hwnd, HWND_TOPMOST, tx, ty, GHOST_TAB_W, GHOST_TAB_H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    } else {
+        g_pip_collapsed = 0;
+        int fw = g_pip_saved_rect.right - g_pip_saved_rect.left;
+        int fh = g_pip_saved_rect.bottom - g_pip_saved_rect.top;
+        if (fw < 280 || fh < 190) { fw = 500; fh = 332; }
+        int fx = g_pip_saved_rect.left;
+        int fy = g_pip_saved_rect.top;
+        if (fx + fw > wa.right) fx = wa.right - fw - 14;
+        if (fy + fh > wa.bottom) fy = wa.bottom - fh - 14;
+        if (fx < wa.left) fx = wa.left + 8;
+        if (fy < wa.top) fy = wa.top + 8;
+        SetWindowPos(hwnd, HWND_TOPMOST, fx, fy, fw, fh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+static void pip_cycle_size(HWND hwnd) {
+    static const int kW[3] = { 360, 500, 720 };
+    static const int kH[3] = { 242, 332, 472 };
+    g_pip_size_idx = (g_pip_size_idx + 1) % 3;
+    int nw = kW[g_pip_size_idx];
+    int nh = kH[g_pip_size_idx];
+    RECT wr, wa;
+    GetWindowRect(hwnd, &wr);
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    /* Keep bottom-right corner anchored nicely when resizing */
+    int nx = wr.right - nw;
+    int ny = wr.bottom - nh;
+    if (nx < wa.left + 8) nx = wa.left + 8;
+    if (ny < wa.top + 8) ny = wa.top + 8;
+    if (nx + nw > wa.right - 8) nx = wa.right - nw - 8;
+    if (ny + nh > wa.bottom - 8) ny = wa.bottom - nh - 8;
+    SetWindowPos(hwnd, HWND_TOPMOST, nx, ny, nw, nh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+static void pip_cycle_alpha(HWND hwnd) {
+    if (g_pip_alpha_pct > 86) g_pip_alpha_pct = 82;
+    else if (g_pip_alpha_pct > 65) g_pip_alpha_pct = 60;
+    else if (g_pip_alpha_pct > 42) g_pip_alpha_pct = 38;
+    else g_pip_alpha_pct = 100;
+    pip_apply_alpha(hwnd);
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+static void draw_mini_pill(HDC hdc, RECT r, const wchar_t *txt, COLORREF bg, COLORREF bd, COLORREF fg) {
+    HBRUSH br = CreateSolidBrush(bg);
+    HPEN pen = CreatePen(PS_SOLID, 1, bd);
+    HGDIOBJ ob = SelectObject(hdc, br);
+    HGDIOBJ op = SelectObject(hdc, pen);
+    RoundRect(hdc, r.left, r.top, r.right, r.bottom, 7, 7);
+    SelectObject(hdc, ob);
+    SelectObject(hdc, op);
+    DeleteObject(br);
+    DeleteObject(pen);
+    SetTextColor(hdc, fg);
+    DrawTextW(hdc, txt, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
 static LRESULT CALLBACK pip_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_GETMINMAXINFO) {
+        MINMAXINFO *mmi = (MINMAXINFO *)lp;
+        if (!g_pip_collapsed) {
+            mmi->ptMinTrackSize.x = 280;
+            mmi->ptMinTrackSize.y = 190;
+            mmi->ptMaxTrackSize.x = 1200;
+            mmi->ptMaxTrackSize.y = 780;
+        }
+        return 0;
+    }
     if (msg == WM_NCHITTEST) {
+        RECT rc; GetClientRect(hwnd, &rc);
+        int cw = rc.right - rc.left, ch = rc.bottom - rc.top;
         POINT pt = { (int)(short)LOWORD(lp), (int)(short)HIWORD(lp) };
         ScreenToClient(hwnd, &pt);
-        if (pt.y < GHOST_HDR_H && pt.x < GHOST_PIP_W - 104) return HTCAPTION;
+        if (g_pip_collapsed) return HTCLIENT;
+        /* Bottom-right corner drag-resize handle (16x16) */
+        if (pt.x >= cw - 16 && pt.y >= ch - 16) return HTBOTTOMRIGHT;
+        /* Draggable title bar to the left of the 4 header pills (142px cluster) */
+        if (pt.y < GHOST_HDR_H && pt.x < cw - 144) return HTCAPTION;
         return HTCLIENT;
     }
+    if (msg == WM_SETCURSOR && LOWORD(lp) == HTCLIENT) {
+        SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_HAND));
+        return TRUE;
+    }
+    if (msg == WM_MOUSEWHEEL) {
+        int delta = GET_WHEEL_DELTA_WPARAM(wp);
+        g_pip_alpha_pct += (delta > 0) ? 10 : -10;
+        pip_apply_alpha(hwnd);
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    }
     if (msg == WM_LBUTTONDOWN) {
+        RECT rc; GetClientRect(hwnd, &rc);
+        int cw = rc.right - rc.left, ch = rc.bottom - rc.top;
         int x = (int)(short)LOWORD(lp);
         int y = (int)(short)HIWORD(lp);
-        if (y < GHOST_HDR_H) {
-            if (x >= GHOST_PIP_W - 32) {
-                /* Close button [x] turns Ghost Mode off */
+        if (g_pip_collapsed) {
+            /* Right side of collapsed tab [x] closes; rest expands cleanly */
+            if (x >= cw - 24) {
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
-                return 0;
+            } else {
+                pip_toggle_collapse(hwnd);
             }
-            if (x >= GHOST_PIP_W - 100 && x < GHOST_PIP_W - 36) {
-                /* [Enter] button jumps into Ghost Desktop (with Return Bar + F12 exit) */
-                EnterCriticalSection(&g_rpc_cs);
-                ghost_call_rpc(GREQ_ENTER_PREP);
-                LeaveCriticalSection(&g_rpc_cs);
-                if (g_ghost_desk) SwitchDesktop(g_ghost_desk);
-                return 0;
+            return 0;
+        }
+        if (y < GHOST_HDR_H) {
+            /* Right-aligned pills: [S/M/L] [100%] [-] [x] */
+            int x_close = cw - 30;
+            int x_tab   = x_close - 28;
+            int x_alpha = x_tab - 46;
+            int x_size  = x_alpha - 32;
+            if (x >= x_close) {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            } else if (x >= x_tab) {
+                pip_toggle_collapse(hwnd);
+            } else if (x >= x_alpha) {
+                pip_cycle_alpha(hwnd);
+            } else if (x >= x_size) {
+                pip_cycle_size(hwnd);
             }
+            return 0;
+        }
+        /* Click anywhere inside the live Ghost preview -> jump into full-screen Ghost Desktop! */
+        if (x < cw - 16 || y < ch - 16) {
+            pip_enter_fullscreen();
         }
         return 0;
     }
@@ -830,72 +1073,126 @@ static LRESULT CALLBACK pip_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         HBITMAP bmp = CreateCompatibleBitmap(hdc, cw, ch);
         HGDIOBJ old = SelectObject(mem, bmp);
 
-        /* Header bar */
-        RECT hdr = { 0, 0, cw, GHOST_HDR_H };
-        HBRUSH br_h = CreateSolidBrush(RGB(14, 20, 36));
-        FillRect(mem, &hdr, br_h);
-        DeleteObject(br_h);
-
-        /* Live glowing dot */
-        HBRUSH br_dot = CreateSolidBrush(RGB(34, 211, 238));
-        HGDIOBJ ob = SelectObject(mem, br_dot);
-        HGDIOBJ op = SelectObject(mem, GetStockObject(NULL_PEN));
-        Ellipse(mem, 10, 11, 19, 20);
-        SelectObject(mem, ob); SelectObject(mem, op);
-        DeleteObject(br_dot);
-
         HFONT fnt = CreateFontW(-12, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        HFONT fnt_sm = CreateFontW(-11, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
         HGDIOBJ of = SelectObject(mem, fnt);
         SetBkMode(mem, TRANSPARENT);
-        SetTextColor(mem, RGB(186, 230, 253));
 
-        wchar_t title_line[160];
-        EnterCriticalSection(&g_fb_cs);
-        swprintf_s(title_line, 160, L"GHOST PORTAL  \x00B7  %.80s", g_fb_title);
-        RECT rt = { 24, 0, cw - 108, GHOST_HDR_H };
-        DrawTextW(mem, title_line, -1, &rt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (g_pip_collapsed) {
+            /* Sleek collapsed edge tab: [● GHOST ⤢  ×] */
+            HBRUSH br_t = CreateSolidBrush(RGB(14, 22, 40));
+            FillRect(mem, &rc, br_t);
+            DeleteObject(br_t);
 
-        /* [Enter] & [x] mini pills */
-        RECT r_ent = { cw - 98, 5, cw - 36, GHOST_HDR_H - 5 };
-        HBRUSH br_e = CreateSolidBrush(RGB(26, 42, 74));
-        HPEN pen_e = CreatePen(PS_SOLID, 1, RGB(56, 189, 248));
-        ob = SelectObject(mem, br_e); op = SelectObject(mem, pen_e);
-        RoundRect(mem, r_ent.left, r_ent.top, r_ent.right, r_ent.bottom, 8, 8);
-        SelectObject(mem, ob); SelectObject(mem, op);
-        DeleteObject(br_e); DeleteObject(pen_e);
-        SetTextColor(mem, RGB(224, 242, 254));
-        DrawTextW(mem, L"Enter", -1, &r_ent, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            HBRUSH br_d = CreateSolidBrush(RGB(34, 211, 238));
+            HGDIOBJ ob = SelectObject(mem, br_d);
+            HGDIOBJ op = SelectObject(mem, GetStockObject(NULL_PEN));
+            Ellipse(mem, 10, (ch - 9) / 2, 19, (ch + 9) / 2);
+            SelectObject(mem, ob); SelectObject(mem, op);
+            DeleteObject(br_d);
 
-        RECT r_x = { cw - 30, 5, cw - 8, GHOST_HDR_H - 5 };
-        SetTextColor(mem, RGB(248, 113, 113));
-        DrawTextW(mem, L"\x00D7", -1, &r_x, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SetTextColor(mem, RGB(224, 242, 254));
+            RECT rt = { 24, 0, cw - 24, ch };
+            DrawTextW(mem, L"GHOST \x2922", -1, &rt, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-        /* Blit live Ghost framebuffer below header */
-        if (g_fb_bits && g_fb_w > 0 && g_fb_h > 0) {
-            BITMAPINFO bi;
-            memset(&bi, 0, sizeof(bi));
-            bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-            bi.bmiHeader.biWidth = g_fb_w;
-            bi.bmiHeader.biHeight = -g_fb_h;
-            bi.bmiHeader.biPlanes = 1;
-            bi.bmiHeader.biBitCount = 32;
-            bi.bmiHeader.biCompression = BI_RGB;
-            StretchDIBits(mem, 1, GHOST_HDR_H + 1, cw - 2, ch - GHOST_HDR_H - 2,
-                          0, 0, g_fb_w, g_fb_h, g_fb_bits, &bi, DIB_RGB_COLORS, SRCCOPY);
+            SetTextColor(mem, RGB(248, 113, 113));
+            RECT rx = { cw - 24, 0, cw - 4, ch };
+            DrawTextW(mem, L"\x00D7", -1, &rx, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+            HPEN rim = CreatePen(PS_SOLID, 2, RGB(56, 189, 248));
+            op = SelectObject(mem, rim);
+            ob = SelectObject(mem, GetStockObject(NULL_BRUSH));
+            Rectangle(mem, 1, 1, cw - 1, ch - 1);
+            SelectObject(mem, ob); SelectObject(mem, op);
+            DeleteObject(rim);
+        } else {
+            /* Header bar */
+            RECT hdr = { 0, 0, cw, GHOST_HDR_H };
+            HBRUSH br_h = CreateSolidBrush(RGB(14, 20, 36));
+            FillRect(mem, &hdr, br_h);
+            DeleteObject(br_h);
+
+            /* Live glowing dot */
+            HBRUSH br_dot = CreateSolidBrush(RGB(34, 211, 238));
+            HGDIOBJ ob = SelectObject(mem, br_dot);
+            HGDIOBJ op = SelectObject(mem, GetStockObject(NULL_PEN));
+            Ellipse(mem, 10, 11, 19, 20);
+            SelectObject(mem, ob); SelectObject(mem, op);
+            DeleteObject(br_dot);
+
+            SetTextColor(mem, RGB(186, 230, 253));
+            wchar_t title_line[160];
+            EnterCriticalSection(&g_fb_cs);
+            swprintf_s(title_line, 160, L"GHOST  \x00B7  %.70s", g_fb_title);
+            RECT rt = { 24, 0, cw - 146, GHOST_HDR_H };
+            DrawTextW(mem, title_line, -1, &rt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+            /* Header control pills: [S/M/L] [100%] [-] [x] */
+            int x_close = cw - 30;
+            int x_tab   = x_close - 28;
+            int x_alpha = x_tab - 46;
+            int x_size  = x_alpha - 32;
+
+            SelectObject(mem, fnt_sm);
+            const wchar_t *sz_lbl = (g_pip_size_idx == 0) ? L"S" : ((g_pip_size_idx == 2) ? L"L" : L"M");
+            RECT r_sz = { x_size, 5, x_size + 28, GHOST_HDR_H - 5 };
+            draw_mini_pill(mem, r_sz, sz_lbl, RGB(24, 36, 62), RGB(62, 92, 138), RGB(224, 242, 254));
+
+            wchar_t al_lbl[16];
+            swprintf_s(al_lbl, 16, L"%d%%", g_pip_alpha_pct);
+            RECT r_al = { x_alpha, 5, x_alpha + 42, GHOST_HDR_H - 5 };
+            draw_mini_pill(mem, r_al, al_lbl, RGB(24, 36, 62), RGB(62, 92, 138), RGB(186, 230, 253));
+
+            RECT r_tb = { x_tab, 5, x_tab + 24, GHOST_HDR_H - 5 };
+            draw_mini_pill(mem, r_tb, L"\x2013", RGB(24, 36, 62), RGB(62, 92, 138), RGB(224, 242, 254));
+
+            RECT r_x = { x_close, 5, cw - 6, GHOST_HDR_H - 5 };
+            draw_mini_pill(mem, r_x, L"\x00D7", RGB(52, 22, 32), RGB(165, 58, 72), RGB(254, 202, 202));
+
+            /* Blit live Ghost framebuffer below header */
+            if (g_fb_bits && g_fb_w > 0 && g_fb_h > 0) {
+                BITMAPINFO bi;
+                memset(&bi, 0, sizeof(bi));
+                bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bi.bmiHeader.biWidth = g_fb_w;
+                bi.bmiHeader.biHeight = -g_fb_h;
+                bi.bmiHeader.biPlanes = 1;
+                bi.bmiHeader.biBitCount = 32;
+                bi.bmiHeader.biCompression = BI_RGB;
+                SetStretchBltMode(mem, HALFTONE);
+                SetBrushOrgEx(mem, 0, 0, NULL);
+                StretchDIBits(mem, 1, GHOST_HDR_H + 1, cw - 2, ch - GHOST_HDR_H - 2,
+                              0, 0, g_fb_w, g_fb_h, g_fb_bits, &bi, DIB_RGB_COLORS, SRCCOPY);
+            }
+            LeaveCriticalSection(&g_fb_cs);
+
+            /* Subtle bottom-left "Click to enter" badge */
+            RECT r_hint = { 8, ch - 24, 152, ch - 6 };
+            draw_mini_pill(mem, r_hint, L"\x2922 Click to enter Ghost", RGB(14, 22, 38), RGB(56, 189, 248), RGB(186, 230, 253));
+
+            /* Bottom-right diagonal resize grip lines */
+            HPEN gpen = CreatePen(PS_SOLID, 1, RGB(125, 211, 252));
+            op = SelectObject(mem, gpen);
+            MoveToEx(mem, cw - 13, ch - 3, NULL); LineTo(mem, cw - 3, ch - 13);
+            MoveToEx(mem, cw - 9,  ch - 3, NULL); LineTo(mem, cw - 3, ch - 9);
+            MoveToEx(mem, cw - 5,  ch - 3, NULL); LineTo(mem, cw - 3, ch - 5);
+            SelectObject(mem, op);
+            DeleteObject(gpen);
+
+            /* Luminous cyan glass rim */
+            HPEN rim = CreatePen(PS_SOLID, 2, RGB(56, 189, 248));
+            op = SelectObject(mem, rim);
+            ob = SelectObject(mem, GetStockObject(NULL_BRUSH));
+            Rectangle(mem, 1, 1, cw - 1, ch - 1);
+            SelectObject(mem, ob); SelectObject(mem, op);
+            DeleteObject(rim);
         }
-        LeaveCriticalSection(&g_fb_cs);
-
-        /* Luminous cyan/violet glass rim */
-        HPEN rim = CreatePen(PS_SOLID, 2, RGB(56, 189, 248));
-        op = SelectObject(mem, rim);
-        ob = SelectObject(mem, GetStockObject(NULL_BRUSH));
-        Rectangle(mem, 1, 1, cw - 1, ch - 1);
-        SelectObject(mem, ob); SelectObject(mem, op);
-        DeleteObject(rim);
 
         SelectObject(mem, of);
         DeleteObject(fnt);
+        DeleteObject(fnt_sm);
         BitBlt(hdc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
         SelectObject(mem, old);
         DeleteObject(bmp);
@@ -915,6 +1212,10 @@ static LRESULT CALLBACK pip_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 
 static DWORD WINAPI pip_thread_proc(LPVOID unused) {
     (void)unused;
+    g_pip_collapsed = 0;
+    g_pip_size_idx = 1;
+    g_pip_alpha_pct = 100;
+
     HINSTANCE hi = GetModuleHandleW(NULL);
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof(wc));
@@ -927,16 +1228,18 @@ static DWORD WINAPI pip_thread_proc(LPVOID unused) {
 
     RECT wa;
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-    int px = wa.right - GHOST_PIP_W - 18;
-    int py = wa.bottom - GHOST_PIP_H - 96;
+    int init_w = 500, init_h = 332;
+    int px = wa.right - init_w - 18;
+    int py = wa.bottom - init_h - 96;
 
     g_pip_hwnd = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
         L"SkyBloodGhostPortal", L"SkyBlood Ghost Portal",
         WS_POPUP | WS_VISIBLE,
-        px, py, GHOST_PIP_W, GHOST_PIP_H, NULL, NULL, hi, NULL);
+        px, py, init_w, init_h, NULL, NULL, hi, NULL);
     if (!g_pip_hwnd) return 1;
 
+    pip_apply_alpha(g_pip_hwnd);
     int corner = 2;
     DwmSetWindowAttribute(g_pip_hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
     SetTimer(g_pip_hwnd, GHOST_TIMER_PIP, 80, NULL);
