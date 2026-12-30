@@ -1803,6 +1803,7 @@ static DWORD WINAPI whisper_install_thread(LPVOID unused) {
 
     if (ok && strstr(out, "WHISPER_OK") != NULL && sb_voice_has_whisper()) {
         gui_log_str("[Whisper] Installed! PC Mic now uses Local Whisper (0-token offline EN/FR) across all backends.\n");
+        if (g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
     } else {
         gui_log_str("[Whisper] Install failed: ");
         gui_log_str(out[0] ? out : "network/download error");
@@ -2214,10 +2215,15 @@ static void paint_window_chrome(HWND hwnd, HDC hdc, int cw, int ch) {
     SetTextColor(hdc, g_voice_on ? RGB(251, 207, 232) : COL_TEXT_HI);
     DrawTextW(hdc, L"Voice Mode", -1, &r_vtitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    /* Cute Preview / Coming Soon badge inside Voice section */
-    RECT r_vbadge = { g_rc_voice_card.left + 144, vcy - 10, g_rc_voice_card.left + 244, vcy + 10 };
-    HBRUSH br_vb = CreateSolidBrush(g_voice_on ? COL_ROSE_DEEP : COL_VIOLET_DEEP);
-    HPEN pen_vb = CreatePen(PS_SOLID, 1, g_voice_on ? COL_ROSE : RGB(109, 86, 178));
+    /* Active Voice Engine badge inside Voice section */
+    int has_wh = sb_voice_has_whisper();
+    int is_agy_v = (g_cur_backend == 0);
+    RECT r_vbadge = { g_rc_voice_card.left + 144, vcy - 10, g_rc_voice_card.left + 252, vcy + 10 };
+    COLORREF vbg = g_voice_on ? COL_ROSE_DEEP : (has_wh ? RGB(14, 54, 42) : (is_agy_v ? RGB(18, 44, 76) : COL_VIOLET_DEEP));
+    COLORREF vbd = g_voice_on ? COL_ROSE : (has_wh ? COL_EMERALD : (is_agy_v ? RGB(56, 189, 248) : RGB(109, 86, 178)));
+    COLORREF vfg = g_voice_on ? RGB(252, 231, 243) : (has_wh ? RGB(110, 231, 183) : (is_agy_v ? RGB(125, 211, 252) : COL_VIOLET));
+    HBRUSH br_vb = CreateSolidBrush(vbg);
+    HPEN pen_vb = CreatePen(PS_SOLID, 1, vbd);
     ob = SelectObject(hdc, br_vb);
     op = SelectObject(hdc, pen_vb);
     RoundRect(hdc, r_vbadge.left, r_vbadge.top, r_vbadge.right, r_vbadge.bottom, 10, 10);
@@ -2226,15 +2232,22 @@ static void paint_window_chrome(HWND hwnd, HDC hdc, int cw, int ch) {
     DeleteObject(br_vb);
     DeleteObject(pen_vb);
     SelectObject(hdc, g_font_small);
-    SetTextColor(hdc, g_voice_on ? RGB(252, 231, 243) : COL_VIOLET);
-    DrawTextW(hdc, g_voice_on ? (g_voice_ptt_guard ? L"Stop Guard" : (sb_voice_is_urgent_level() ? L"Urgent!" : (g_voice_speaking ? L"Hearing..." : L"Listening"))) : L"Local Mic", -1, &r_vbadge, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SetTextColor(hdc, vfg);
+    const wchar_t *idle_vbadge = has_wh ? L"Whisper EN/FR" : (is_agy_v ? L"Gemini Audio" : L"Local Mic");
+    DrawTextW(hdc, g_voice_on ? (g_voice_ptt_guard ? L"Stop Guard" : (sb_voice_is_urgent_level() ? L"Urgent!" : (g_voice_speaking ? L"Hearing..." : L"Listening"))) : idle_vbadge, -1, &r_vbadge, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     if (cw >= 860) {
-        RECT r_vsub = { g_rc_voice_card.left + 256, g_rc_voice_card.top, g_rc_voice_card.right - 365, g_rc_voice_card.bottom };
+        RECT r_vsub = { g_rc_voice_card.left + 264, g_rc_voice_card.top, g_rc_voice_card.right - 365, g_rc_voice_card.bottom };
         SetTextColor(hdc, sb_voice_is_urgent_level() ? COL_AMBER : (g_voice_speaking ? RGB(244, 180, 214) : COL_TEXT_MUTED));
-        const wchar_t *vsub = L"Windows SAPI mic & TTS  \x00B7  urgent STOP/WAIT barge-in";
+        const wchar_t *vsub = has_wh
+            ? L"Offline Local Whisper (0 tok)  \x00B7  auto-stops on pause"
+            : (is_agy_v
+                ? L"Direct Gemini EN/FR voice  \x00B7  Tools -> Install Whisper (0 tok)"
+                : L"Windows SAPI fallback  \x00B7  Tools -> Install Whisper (57 MB EN/FR)");
         if (g_voice_on) {
-            vsub = g_voice_live_text[0] ? g_voice_live_text : L"Speak now  \x00B7  yell \"STOP!\" or \"WAIT!\" anytime to halt";
+            vsub = g_voice_live_text[0] ? g_voice_live_text
+                : (g_voice_smart ? L"Speak now (EN/FR)  \x00B7  auto-stops after 1s pause"
+                                 : L"Speak now  \x00B7  yell \"STOP!\" or \"WAIT!\" anytime to halt");
         }
         DrawTextW(hdc, vsub, -1, &r_vsub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
