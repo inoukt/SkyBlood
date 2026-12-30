@@ -1,0 +1,44 @@
+﻿SkyBlood v0.6.0 — Portable Windows x64 Package
+===============================================
+
+No installer, no Python, no Electron, no GPU required.
+
+Install / Run
+-------------
+1. Extract this entire folder somewhere permanent (e.g., C:\Apps\SkyBlood or D:\SkyBlood).
+2. Double-click SkyBloodApp.exe (silent launcher, no console flash) or SkyBlood GUI.cmd.
+   - Optional: Right-click SkyBloodApp.exe -> Send to -> Desktop (create shortcut)
+     or Pin to taskbar.
+3. On first launch, SkyBlood automatically merges seed-hints.json (38 curated
+   app & website hints) into a fresh local app-hints.json.
+
+LLM Backends (optional)
+-----------------------
+- Works offline in "demo" / local tool mode with no login.
+- For AI agent control, sign in on this PC to the CLI backend you want to use:
+    agy     (Gemini / default) — PowerShell: irm https://antigravity.google/cli/install.ps1 | iex
+    codex   (OpenAI)
+    claude  (Anthropic)
+- Check setup anytime with: skyblood.cmd doctor
+
+Build Dependencies (optional, for compiling from source)
+--------------------------------------------------------
+- Blood compiler: https://github.com/anomalyco/blood (e.g., %LOCALAPPDATA%\blood\bin\blood.exe)
+- LLVM/Clang:     winget install --id LLVM.LLVM -e
+- Windows SDK:    Windows 10/11 SDK (C:\Program Files (x86)\Windows Kits\10)
+
+Safety & Stop Controls
+----------------------
+While an action is running (auto-switches to Mini Capsule overlay):
+  Space   Pause / Continue
+  Q       Stop after current macro move
+  K       Kill immediately
+  Esc     Stop immediately
+  Ctrl+Shift+X   Global Emergency Stop
+
+Notes
+-----
+- Runtime files (app-hints.json, skyblood-prefs.json, skyblood.log,
+  skyblood-vision.jpg) are created locally in this folder when you run SkyBlood.
+- No personal data, logs, screenshots, or preferences from the source PC
+  are included in this package.

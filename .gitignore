@@ -1,0 +1,8 @@
+# Runtime and user-specific files
+app-hints.json
+skyblood-prefs.json
+skyblood-vision.jpg
+skyblood.log
+
+# Local backups
+*.bak
