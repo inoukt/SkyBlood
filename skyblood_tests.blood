@@ -256,6 +256,21 @@ test "verifier catches missing control labels, bad #id, disabled controls, and o
     assert edge_rep.issues.len() == 3u64
 }
 
+test "0-token watch request parser handles text, idle, change, timeout, and rejects non-watch prompts" {
+    let w1 = parse_watch_request("watch until Export Complete then click Save")
+    assert w1 is .Some(WatchSpec { kind: WatchKind.Text, needle: "Export Complete", then_action: "click Save", timeout_secs: 1800u64 })
+
+    let w2 = parse_watch_request("watch until idle then press ctrl+s")
+    assert w2 is .Some(WatchSpec { kind: WatchKind.Idle, needle: "", then_action: "press ctrl+s", timeout_secs: 1800u64 })
+
+    let w3 = parse_watch_request("watch 5m until screen changes")
+    assert w3 is .Some(WatchSpec { kind: WatchKind.Change, needle: "", then_action: "", timeout_secs: 300u64 })
+
+    // Must never hijack normal user prompts containing "watch"!
+    assert parse_watch_request("watch a youtube video") is .None
+    assert parse_watch_request("draw a wristwatch in paint") is .None
+}
+
 test "app hint matching filters organically by extracted app key" {
     assert extract_app_key("Untitled - Paint") == "Paint"
     assert extract_app_key("Chat — Ren - Google Chrome") == "Google Chrome"

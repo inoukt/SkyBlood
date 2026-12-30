@@ -232,6 +232,25 @@ static HWND find_window_by_query(const wchar_t *query) {
 }
 
 static HWND g_last_target_hwnd = NULL;
+static HWND g_locked_hwnd      = NULL;
+
+int32_t sb_win_is_locked(void) {
+    if (g_locked_hwnd && IsWindow(g_locked_hwnd) && !is_skyblood_window(g_locked_hwnd)) {
+        return 1;
+    }
+    g_locked_hwnd = NULL;
+    return 0;
+}
+
+uint64_t sb_win_locked_title(uint8_t *buf, uint64_t cap) {
+    if (!buf || cap == 0) return 0;
+    if (!sb_win_is_locked()) return 0;
+    wchar_t wt[256];
+    int n = GetWindowTextW(g_locked_hwnd, wt, 256);
+    if (n <= 0) return 0;
+    int u8 = WideCharToMultiByte(CP_UTF8, 0, wt, n, (char *)buf, (int)cap, NULL, NULL);
+    return (u8 > 0) ? (uint64_t)u8 : 0;
+}
 
 static BOOL CALLBACK enum_topmost_non_skyblood(HWND hwnd, LPARAM lp) {
     HWND *out = (HWND *)lp;
@@ -249,6 +268,10 @@ static HWND topmost_real_window_behind_skyblood(void) {
 }
 
 static HWND active_target_hwnd(void) {
+    if (sb_win_is_locked()) {
+        g_last_target_hwnd = g_locked_hwnd;
+        return g_locked_hwnd;
+    }
     HWND fg = GetForegroundWindow();
     if (fg && !is_skyblood_window(fg) && !is_window_cloaked(fg) && is_real_app_window(fg)) {
         g_last_target_hwnd = fg;
@@ -341,12 +364,30 @@ void sb_win_ensure_focused_pub(void) {
     ensure_target_focused();
 }
 
+int32_t sb_win_set_lock(int32_t lock_on) {
+    if (!lock_on) {
+        g_locked_hwnd = NULL;
+        return 0;
+    }
+    HWND target = active_target_hwnd();
+    if (!target || is_skyblood_window(target) || !IsWindow(target)) {
+        g_locked_hwnd = NULL;
+        return -1;
+    }
+    g_locked_hwnd = target;
+    g_last_target_hwnd = target;
+    return 1;
+}
+
 int32_t sb_win_focus_window(const uint8_t *query_ptr, uint64_t query_len) {
     wchar_t wq[256];
     if (utf8_to_wide_buf(query_ptr, (size_t)query_len, wq, 256) <= 0) return -1;
     HWND hwnd = find_window_by_query(wq);
     if (!hwnd) hwnd = find_window_for_app(wq);
     if (!hwnd) return -2;
+    if (sb_win_is_locked() && hwnd != g_locked_hwnd && !same_process_hwnd(hwnd, g_locked_hwnd)) {
+        return -97;
+    }
     return force_foreground(hwnd);
 }
 
@@ -454,6 +495,14 @@ uint64_t sb_win_list_windows(uint8_t *buf, uint64_t cap) {
 int32_t sb_win_open_app(const uint8_t *name_ptr, uint64_t name_len) {
     wchar_t wname[512];
     if (utf8_to_wide_buf(name_ptr, (size_t)name_len, wname, 512) <= 0) return -1;
+    if (sb_win_is_locked()) {
+        HWND existing = find_window_for_app(wname);
+        if (existing && (existing == g_locked_hwnd || same_process_hwnd(existing, g_locked_hwnd))) {
+            force_foreground(g_locked_hwnd);
+            return 0;
+        }
+        return -97;
+    }
     /* Clear previous target so intentionally opening a new app never triggers focus-switch auto-pause. */
     g_last_target_hwnd = NULL;
 
@@ -598,7 +647,26 @@ static RECT g_last_content_rect = {0, 0, 0, 0};
 static HWND g_last_content_hwnd = NULL;
 static int  g_last_content_valid = 0;
 
+static int locked_fg_blocked(void) {
+    if (!sb_win_is_locked()) return 0;
+    HWND fg = GetForegroundWindow();
+    if (fg == g_locked_hwnd || same_process_hwnd(fg, g_locked_hwnd)) return 0;
+    return 1;
+}
+
+static void clamp_locked_point(int32_t *x, int32_t *y) {
+    if (!sb_win_is_locked() || !x || !y) return;
+    RECT wr;
+    if (!GetWindowRect(g_locked_hwnd, &wr)) return;
+    if (wr.right - wr.left < 20 || wr.bottom - wr.top < 20) return;
+    if (*x < wr.left + 2) *x = wr.left + 2;
+    if (*x > wr.right - 2) *x = wr.right - 2;
+    if (*y < wr.top + 2) *y = wr.top + 2;
+    if (*y > wr.bottom - 2) *y = wr.bottom - 2;
+}
+
 static void clamp_canvas_point(int32_t *x, int32_t *y) {
+    clamp_locked_point(x, y);
     if (!g_last_content_valid || !g_last_content_hwnd || !x || !y) return;
     HWND fg = GetForegroundWindow();
     if (fg != g_last_content_hwnd) return;
@@ -626,6 +694,7 @@ int32_t sb_win_drag(int32_t x1, int32_t y1, int32_t x2, int32_t y2, int32_t step
     if (sb_win_esc_down() || sb_win_soft_stop()) return -99;
     ensure_target_focused();
     if (sb_gui_check_pause() < 0) return -99;
+    if (locked_fg_blocked()) return -97;
     HWND drag_hwnd = GetForegroundWindow();
     clamp_canvas_point(&x1, &y1);
     clamp_canvas_point(&x2, &y2);
@@ -912,6 +981,8 @@ int32_t sb_win_click(int32_t x, int32_t y, int32_t button, int32_t count) {
     if (sb_win_esc_down() || sb_win_soft_stop()) return -99;
     ensure_target_focused();
     if (sb_gui_check_pause() < 0) return -99;
+    if (locked_fg_blocked()) return -97;
+    clamp_locked_point(&x, &y);
     if (!SetCursorPos(x, y)) return -1;
     Sleep(18);
     sb_cursor_pulse();

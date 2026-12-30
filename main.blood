@@ -13,6 +13,7 @@ fn print_help() needs { std.sys.Stdio } {
     print_out("Usage:\n")
       print_out("  skyblood doctor [--setup]\n")
     print_out("  skyblood setup\n")
+    print_out("  skyblood watch <until text|change|idle> [then <action>]\n")
     print_out("  skyblood windows\n")
     print_out("  skyblood inspect\n")
     print_out("  skyblood hints\n")
@@ -29,6 +30,7 @@ fn print_help() needs { std.sys.Stdio } {
     print_out("  /model <name|default>     override model for agy/codex/claude\n")
     print_out("  /mode <dry-run|confirm|live>\n")
     print_out("  /native <on|off>          toggle real Win32 actions (hold Esc to stop)\n")
+    print_out("  /lock | /unlock           lock/unlock targeting to the current window\n")
     print_out("  /capture [path.bmp]       save downscaled desktop screenshot\n")
     print_out("  /windows                  list visible open windows (state + size)\n")
     print_out("  /inspect                  dump live UI Automation text tree (no screenshot)\n")
@@ -78,8 +80,10 @@ fn format_doctor() -> str needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
     let seed_tag = if has_seed { "READY  " } else { "WARN   " }
     let seed_msg = if has_seed { "found" } else { "missing" }
     let wr_tag = if writable { "READY  " } else { "WARN   " }
+    let lk_msg = if win_is_locked() { "LOCKED -> \"${win_locked_title()}\"" } else { "OFF (free targeting)" }
     out.push("\nEnvironment check:\n")
     out.push("  [READY  ] Native Win32 (screen ${sz.0}x${sz.1}, active=\"$win\")\n")
+    out.push("  [READY  ] Window Lock: $lk_msg\n")
     out.push("  [$seed_tag] seed-hints.json $seed_msg (cached hints: ${st.hints.len()})\n")
     out.push("  [$wr_tag] Folder writable: $dir\n")
     out.push("\nDefault auto backend: ${backend_name(auto_pick)}\n")
@@ -674,6 +678,16 @@ fn run_chat(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, us
                 },
                 .None => print_out("Unknown mode '$arg'. Use: dry-run, confirm, live\n"),
             }
+        } else if line == "/lock" {
+            let rc = win_set_lock(true)
+            if rc > 0i32 {
+                print_out("Window Lock ON -> \"${win_locked_title()}\"\n")
+            } else {
+                print_out("Window Lock failed: open or focus a target window first.\n")
+            }
+        } else if line == "/unlock" {
+            win_set_lock(false)
+            print_out("Window Lock OFF (free targeting).\n")
         } else if line.starts_with("/nologin ") {
             let arg = std.text.ascii_lower_str(line[9u64..line.len()].trim())
             if arg == "on" || arg == "true" || arg == "1" {
@@ -729,6 +743,24 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     }
     if cmd == "setup" || cmd == "init" {
         return run_cli_setup_interactive()
+    }
+    if cmd == "watch" {
+        let parsed = parse_flags_and_rest(args, 1u64)
+        let tail = std.text.join(parsed.4, " ").trim()
+        if tail.is_empty() {
+            print_out("Usage: skyblood watch until <text|change|idle> [then <action>]\n")
+            return 2u8
+        }
+        let req = "watch $tail"
+        let s = new_session(parsed.0, parsed.1)
+        s.model = parsed.2
+        s.target = ExecTarget.Native
+        Win32Bridge.cli_guard_start()
+        let rec = run_turn(mut s, req, true)
+        Win32Bridge.cli_guard_stop()
+        print_out(format_turn(rec))
+        close_session(move s)
+        return if rec.error.is_empty() { 0u8 } else { 1u8 }
     }
     if cmd == "doctor" || cmd == "status" {
         if args.len() > 1u64 && args[1u64] == "--setup" {

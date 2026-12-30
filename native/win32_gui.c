@@ -54,6 +54,7 @@
 #define ID_NOLOGIN       126
 #define ID_MODEL         127
 #define ID_TOOLS         128
+#define ID_LOCK          129
 
 #define MENU_BACKEND_BASE 2000
 #define MENU_MODE_BASE    2100
@@ -82,6 +83,9 @@ extern void sb_cursor_set_active(int active, int gold_mode);
 extern int  sb_cursor_tick(int paused, int gold_mode);
 extern void sb_cursor_set_state(int state);
 extern void sb_cursor_destroy(void);
+extern int32_t sb_win_set_lock(int32_t lock_on);
+extern int32_t sb_win_is_locked(void);
+extern uint64_t sb_win_locked_title(uint8_t *buf, uint64_t cap);
 extern void sb_hud_set_owner(HWND owner, HWND input_edit);
 extern void sb_hud_set_active(int active);
 extern int  sb_hud_tick(void);
@@ -224,6 +228,7 @@ static HWND g_voice_trigger = NULL;
 static HWND g_voice_tts = NULL;
 static HWND g_phone = NULL;
 static int  g_phone_on = 0;
+static HWND g_lock = NULL;
 
 /* Remote companion state (protected by g_cs) */
 static volatile LONG g_last_turn_remote = 0;
@@ -653,7 +658,8 @@ static void layout_controls(int cw, int ch) {
     MoveWindow(g_vision,  tx, tb_y, 108, tb_h, TRUE); tx += 108 + gap;
     MoveWindow(g_persist, tx, tb_y, 118, tb_h, TRUE); tx += 118 + gap;
     MoveWindow(g_nologin, tx, tb_y, 112, tb_h, TRUE); tx += 112 + gap;
-    MoveWindow(g_phone,   tx, tb_y, 82,  tb_h, TRUE);
+    MoveWindow(g_phone,   tx, tb_y, 78,  tb_h, TRUE); tx += 78 + gap;
+    MoveWindow(g_lock,    tx, tb_y, 114, tb_h, TRUE);
 
     int tr = g_rc_toolbar.right - 10;
     tr -= 64; MoveWindow(g_clear, tr, tb_y, 64, tb_h, TRUE); tr -= gap;
@@ -896,7 +902,7 @@ static void apply_mini_mode(int enable) {
 
     HWND full_only[] = {
         g_backend, g_mode, g_native, g_pin,
-        g_tools, g_clear, g_phone, g_vision, g_nologin,
+        g_tools, g_clear, g_phone, g_lock, g_vision, g_nologin,
         g_log, g_voice_trigger, g_voice_tts
     };
 
@@ -2028,6 +2034,30 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                     has_dot = 1;
                     dot_col = n ? COL_ACCENT_HOV : COL_TEXT_MUTED;
                     wsprintfW(label, L"%s \x25BE", n ? L"Native" : L"Sim");
+                } else if (cid == ID_LOCK) {
+                    int lk = sb_win_is_locked();
+                    if (lk) {
+                        bg = hovered ? RGB(108, 66, 12) : RGB(84, 50, 10);
+                        border = COL_AMBER;
+                        fg = RGB(254, 243, 199);
+                        has_dot = 1;
+                        dot_col = COL_AMBER;
+                        uint8_t tb[64];
+                        uint64_t tn = sb_win_locked_title(tb, sizeof(tb) - 1);
+                        if (tn > 0) {
+                            tb[tn] = '\0';
+                            wchar_t wt[64] = {0};
+                            MultiByteToWideChar(CP_UTF8, 0, (const char *)tb, -1, wt, 64);
+                            swprintf_s(label, 64, L"Lock: %.9s", wt);
+                        } else {
+                            wcscpy_s(label, 64, L"Locked");
+                        }
+                    } else {
+                        bg = pressed ? COL_BTN_DOWN : (hovered ? COL_BTN_HOV : RGB(20, 27, 40));
+                        border = hovered ? RGB(74, 96, 132) : COL_BORDER_SOFT;
+                        fg = hovered ? COL_TEXT_HI : COL_TEXT_BODY;
+                        wcscpy_s(label, 64, L"Lock Target");
+                    }
                 } else if (cid == ID_PHONE) {
                     if (g_phone_on) {
                         bg = hovered ? RGB(14, 92, 118) : RGB(12, 74, 96);
@@ -2657,6 +2687,27 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 sb_sound_play(g_voice_on ? SB_SND_MIC_ON : SB_SND_MIC_OFF);
                 return 0;
             }
+            if (id == ID_LOCK && code == BN_CLICKED) {
+                int was = sb_win_is_locked();
+                int now = sb_win_set_lock(was ? 0 : 1);
+                EnterCriticalSection(&g_cs);
+                if (now > 0) {
+                    uint8_t tb[128];
+                    uint64_t tn = sb_win_locked_title(tb, sizeof(tb) - 1);
+                    tb[tn] = '\0';
+                    wchar_t wt[128] = {0};
+                    MultiByteToWideChar(CP_UTF8, 0, (const char *)tb, -1, wt, 128);
+                    swprintf_s(g_status_text, 512, L"Window Lock ON — clamped to \"%.80s\" (blocks other apps/popups)", wt);
+                } else if (was) {
+                    wcscpy_s(g_status_text, 512, L"Window Lock OFF — free targeting");
+                } else {
+                    wcscpy_s(g_status_text, 512, L"Window Lock: focus or open a target window first");
+                }
+                LeaveCriticalSection(&g_cs);
+                if (g_lock) InvalidateRect(g_lock, NULL, FALSE);
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
             if (id == ID_PHONE && code == BN_CLICKED) {
                 if (!g_phone_on) {
                     char url[160] = {0};
@@ -3074,6 +3125,7 @@ static DWORD WINAPI gui_thread_main(LPVOID param) {
     g_tools         = make_btn(g_hwnd, hinst, L"Tools \x25BE", ID_TOOLS);
     g_clear         = make_btn(g_hwnd, hinst, L"Clear", ID_CLEAR);
     g_phone         = make_btn(g_hwnd, hinst, L"Phone", ID_PHONE);
+    g_lock          = make_btn(g_hwnd, hinst, L"Lock Target", ID_LOCK);
     g_vision        = make_btn(g_hwnd, hinst, L"Vision: Off", ID_VISION);
     g_persist       = make_btn(g_hwnd, hinst, L"\x221E Persist: Off", ID_PERSIST);
     g_nologin       = make_btn(g_hwnd, hinst, L"No-Login: ON", ID_NOLOGIN);

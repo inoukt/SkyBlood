@@ -25,6 +25,9 @@ pub extern service Win32Bridge {
     fn list_windows_raw(mut buf: [u8]) -> u64 = "sb_win_list_windows"
     fn focus_window_raw(query: [u8]) -> i32 = "sb_win_focus_window"
     fn window_action_raw(action: [u8]) -> i32 = "sb_win_window_action"
+    fn set_lock(lock_on: i32) -> i32 = "sb_win_set_lock"
+    fn is_locked() -> i32 = "sb_win_is_locked"
+    fn locked_title_raw(mut buf: [u8]) -> u64 = "sb_win_locked_title"
     fn open_app_raw(name: [u8]) -> i32 = "sb_win_open_app"
     fn move_xy(x: i32, y: i32) -> i32 = "sb_win_move"
     fn drag_xy(x1: i32, y1: i32, x2: i32, y2: i32, steps: i32) -> i32 = "sb_win_drag"
@@ -363,6 +366,28 @@ pub fn gui_get_model() -> str needs { Win32Bridge } {
 pub fn gui_set_model(model: str) needs { Win32Bridge } {
     let b = std.bytes.of_str(model)
     Win32Bridge.gui_set_model_raw(b.view_of())
+}
+
+pub fn win_set_lock(lock_on: bool) -> i32 needs { Win32Bridge } {
+    Win32Bridge.set_lock(if lock_on { 1i32 } else { 0i32 })
+}
+
+pub fn win_is_locked() -> bool needs { Win32Bridge } {
+    Win32Bridge.is_locked() != 0i32
+}
+
+pub fn win_locked_title() -> str needs { Win32Bridge } {
+    let buf: Vec<u8> = Vec.filled(256u64, 0u8)
+    let n = Win32Bridge.locked_title_raw(mut buf.items.slice_mut(0u64, 256u64))
+    if n == 0u64 {
+        return ""
+    }
+    let slice = buf.view_of()[0u64..n]
+    try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        _ => "",
+    }
 }
 
 pub fn gui_pause_for_human(reason: str) -> i32 needs { Win32Bridge } {
