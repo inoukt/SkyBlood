@@ -1549,58 +1549,69 @@ static DWORD WINAPI github_update_thread(LPVOID unused) {
 
     gui_log_str("[Update] Verified PE header & size. Installing update and restarting...\n");
     DWORD my_pid = GetCurrentProcessId();
-    wchar_t bat_path[MAX_PATH];
-    swprintf_s(bat_path, MAX_PATH, L"%s\\.sb_apply_update.cmd", exe_dir);
-    HANDLE bh = CreateFileW(bat_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    wchar_t apply_path[MAX_PATH];
+    swprintf_s(apply_path, MAX_PATH, L"%s\\.sb_apply_update.ps1", exe_dir);
+    HANDLE bh = CreateFileW(apply_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (bh == INVALID_HANDLE_VALUE) {
         gui_log_str("[Update] Could not create apply script.\n");
         InterlockedExchange(&g_updating, 0);
+        if (g_update) InvalidateRect(g_update, NULL, FALSE);
         return 1;
     }
-    char dir_u8[MAX_PATH * 2] = {0};
-    WideCharToMultiByte(CP_ACP, 0, exe_dir, -1, dir_u8, (int)sizeof(dir_u8), NULL, NULL);
-    char bat[2048];
-    int bl = snprintf(bat, sizeof(bat),
-        "@echo off\r\n"
-        "setlocal\r\n"
-        "cd /d \"%s\"\r\n"
-        ":waitloop\r\n"
-        "tasklist /FI \"PID eq %lu\" 2>NUL | find \"%lu\" >NUL\r\n"
-        "if not errorlevel 1 (\r\n"
-        "  timeout /t 1 /nobreak >NUL\r\n"
-        "  goto waitloop\r\n"
-        ")\r\n"
-        "if exist skyblood.exe.new (\r\n"
-        "  if exist skyblood.exe.bak del /f /q skyblood.exe.bak >NUL 2>&1\r\n"
-        "  move /y skyblood.exe skyblood.exe.bak >NUL 2>&1\r\n"
-        "  move /y skyblood.exe.new skyblood.exe >NUL 2>&1\r\n"
-        ")\r\n"
-        "if exist seed-hints.json.new move /y seed-hints.json.new seed-hints.json >NUL 2>&1\r\n"
-        "if exist README.md.new move /y README.md.new README.md >NUL 2>&1\r\n"
-        "start \"\" \"%s\\skyblood.exe\" gui\r\n"
-        "del /f /q \"%%~f0\" >NUL 2>&1\r\n",
-        dir_u8, (unsigned long)my_pid, (unsigned long)my_pid, dir_u8);
-    WriteFile(bh, bat, (DWORD)bl, &bw, NULL);
+    static const char kApplyPs[] =
+        "param([int]$TargetPid, [string]$Dir)\r\n"
+        "$log = Join-Path $Dir '.sb_update.log'\r\n"
+        "try {\r\n"
+        "  try { Wait-Process -Id $TargetPid -Timeout 20 -ErrorAction SilentlyContinue } catch {}\r\n"
+        "  Start-Sleep -Milliseconds 400\r\n"
+        "  $exe = Join-Path $Dir 'skyblood.exe'\r\n"
+        "  $new = Join-Path $Dir 'skyblood.exe.new'\r\n"
+        "  $bak = Join-Path $Dir 'skyblood.exe.bak'\r\n"
+        "  if (Test-Path $new) {\r\n"
+        "    for ($i = 0; $i -lt 15; $i++) {\r\n"
+        "      try {\r\n"
+        "        if (Test-Path $bak) { Remove-Item $bak -Force -ErrorAction SilentlyContinue }\r\n"
+        "        if (Test-Path $exe) { Move-Item $exe $bak -Force }\r\n"
+        "        Move-Item $new $exe -Force\r\n"
+        "        break\r\n"
+        "      } catch { Start-Sleep -Milliseconds 300 }\r\n"
+        "    }\r\n"
+        "  }\r\n"
+        "  foreach ($f in @('seed-hints.json','README.md')) {\r\n"
+        "    $fn = Join-Path $Dir ($f + '.new')\r\n"
+        "    if (Test-Path $fn) { Move-Item $fn (Join-Path $Dir $f) -Force -ErrorAction SilentlyContinue }\r\n"
+        "  }\r\n"
+        "  if (Test-Path $exe) {\r\n"
+        "    Start-Process -FilePath $exe -ArgumentList 'gui' -WorkingDirectory $Dir\r\n"
+        "  }\r\n"
+        "  if (Test-Path $log) { Remove-Item $log -Force -ErrorAction SilentlyContinue }\r\n"
+        "} catch {\r\n"
+        "  $_.Exception.Message | Set-Content -Path $log -Force\r\n"
+        "} finally {\r\n"
+        "  Remove-Item -Path $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue\r\n"
+        "}\r\n";
+    WriteFile(bh, kApplyPs, (DWORD)(sizeof(kApplyPs) - 1), &bw, NULL);
     CloseHandle(bh);
 
     STARTUPINFOW bsi; PROCESS_INFORMATION bpi;
     memset(&bsi, 0, sizeof(bsi)); memset(&bpi, 0, sizeof(bpi));
     bsi.cb = sizeof(bsi);
     wchar_t bcmd[1024];
-    swprintf_s(bcmd, 1024, L"cmd.exe /c \"%s\"", bat_path);
-    if (CreateProcessW(NULL, bcmd, NULL, NULL, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS, NULL, exe_dir, &bsi, &bpi)) {
+    swprintf_s(bcmd, 1024, L"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"%s\" -TargetPid %lu -Dir \"%s\"",
+               apply_path, (unsigned long)my_pid, exe_dir);
+    if (CreateProcessW(NULL, bcmd, NULL, NULL, FALSE, CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP, NULL, exe_dir, &bsi, &bpi)) {
         CloseHandle(bpi.hProcess);
         CloseHandle(bpi.hThread);
-        Sleep(150);
+        Sleep(250);
         if (g_hwnd) PostMessageW(g_hwnd, WM_COMMAND, MAKEWPARAM(MENU_TRAY_QUIT, 0), 0);
+        return 0;
     } else {
         gui_log_str("[Update] Could not launch updater swap script.\n");
-        DeleteFileW(bat_path);
+        DeleteFileW(apply_path);
         InterlockedExchange(&g_updating, 0);
+        if (g_update) InvalidateRect(g_update, NULL, FALSE);
+        return 1;
     }
-    InterlockedExchange(&g_updating, 0);
-    if (g_update) InvalidateRect(g_update, NULL, FALSE);
-    return 0;
 }
 
 static void start_github_update(void) {
