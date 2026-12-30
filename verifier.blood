@@ -1,0 +1,1874 @@
+namespace skyblood
+
+// Universal 0 ms Plan Verifier + persistent per-app hint memory (app-hints.json).
+// Works across ALL Windows apps (browsers, editors, Explorer, Settings, CAD, Paint, etc.):
+//   - Injects only hints matching the active foreground window (0 ms, tiny prompt).
+//   - Validates planned click labels against live Controls: and coords against Window:/Content: rects.
+//   - Learns & caches concise tips for unfamiliar apps on demand (/learn) or after a FAIL step.
+
+@derive(std.Json)
+pub struct AppHint {
+    pub app_match: str,
+    pub tip: str,
+    pub skills: Vec<str> = Vec.new(),
+    pub pitfalls: Vec<str> = Vec.new(),
+    pub ok_runs: u64 = 0u64,
+    pub fix_runs: u64 = 0u64,
+    pub last_tokens: u64 = 0u64,
+    pub total_tokens: u64 = 0u64,
+    pub tok_runs: u64 = 0u64,
+}
+
+@derive(std.Json)
+pub struct HintStore {
+    pub hints: Vec<AppHint>,
+}
+
+fn hints_path() -> str needs { std.sys.Env, Win32Bridge } {
+    let custom = try { std.os.env("SKYBLOOD_HINTS")? } catch { _ => "" }
+    if !custom.is_empty() {
+        return custom
+    }
+    std.path.join(win_exe_dir(), "app-hints.json")
+}
+
+// Start empty: SkyBlood learns every app organically on first encounter or failure
+// and caches concise rules in app-hints.json (zero hardcoded per-app scripts).
+pub fn default_hint_store() -> HintStore {
+    HintStore { hints: Vec.new() }
+}
+
+fn is_windows_path_title(t: str) -> bool {
+    if t.len() < 3u64 {
+        return false
+    }
+    let b = std.bytes.of_str(t)
+    let c0 = b[0u64]
+    let c1 = b[1u64]
+    let c2 = b[2u64]
+    let is_drive = (c0 >= 65u8 && c0 <= 90u8) || (c0 >= 97u8 && c0 <= 122u8)
+    is_drive && c1 == 58u8 && (c2 == 92u8 || c2 == 47u8)
+}
+
+fn is_transient_dialog_title(low: str) -> bool {
+    low == "resize and skew"
+        || low == "replace"
+        || low == "find"
+        || low == "find and replace"
+        || low == "open"
+        || low == "save as"
+        || low == "confirm save as"
+        || low == "print"
+        || low == "font"
+        || low == "edit colors"
+        || low == "enregistrer sous"
+        || low == "ouvrir"
+        || low == "remplacer"
+        || low == "rechercher"
+        || low == "properties"
+        || low == "confirm"
+        || low == "warning"
+        || low == "error"
+        || low.contains("select a file")
+        || low.contains("choose file")
+        || low.contains("open file")
+        || low.contains("save file")
+        || low.contains("browse for folder")
+        || low.contains("wants to")
+        || low.contains("site can read")
+}
+
+// Sensitive/personal windows that MUST NEVER be auto-learned, refined, or auto-screenshotted.
+pub fn is_sensitive_window_title(window_title: str) -> bool {
+    let low = std.text.ascii_lower_str(window_title.trim())
+    if low.is_empty() {
+        return false
+    }
+    low.contains("1password")
+        || low.contains("bitwarden")
+        || low.contains("keepass")
+        || low.contains("lastpass")
+        || low.contains("dashlane")
+        || low.contains("authenticator")
+        || low.contains("credential")
+        || low.contains("incognito")
+        || low.contains("inprivate")
+        || low.contains("private browsing")
+        || low.contains("navigation privée")
+        || low.contains("navigation privee")
+        || low.contains("password")
+        || low.contains("mot de passe")
+        || low.contains("sign in")
+        || low.contains("log in")
+        || low.contains("connexion")
+        || low.contains("two-factor")
+        || low.contains("2fa")
+        || low.contains("bank")
+        || low.contains("banque")
+        || low.contains("desjardins")
+        || low.contains("paypal")
+        || low.contains("wealthsimple")
+        || low.contains("metamask")
+        || low.contains("coinbase")
+        || low.contains("turbotax")
+        || low.contains("impôt")
+        || low.contains("impot")
+        || low.contains("dossier médical")
+        || low.contains("dossier medical")
+        || low.contains("patient portal")
+        || low.contains("mychart")
+        || low.contains("stripe")
+        || low.contains("questrade")
+        || low.contains("robinhood")
+        || low.contains("kraken")
+        || low.contains("binance")
+        || low.contains("checkout")
+        || low.contains("billing")
+        || low.contains("facturation")
+        || low.contains("paiement")
+        || low.contains("clicsequr")
+        || low.contains("service canada")
+        || low.contains("cra-arc")
+        || low.contains("irs.gov")
+        || low.contains("social security")
+        || low.contains("assurance maladie")
+        || low.contains("passkey")
+        || low.contains("verify your")
+        || low.contains("verification")
+        || low.contains("vérification")
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn is_hex_char(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+fn is_word_or_email_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 46u8 || b == 95u8 || b == 45u8 || b == 43u8
+}
+
+// Detect emails like user@domain.tld without regex bloat.
+fn has_email_pattern(text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    let i = 0u64
+    while i < n {
+        if bytes[i] == 64u8 && i > 0u64 && (i + 3u64) < n {
+            if is_word_or_email_byte(bytes[i - 1u64]) && is_word_or_email_byte(bytes[i + 1u64]) {
+                let j = i + 1u64
+                let saw_dot = false
+                while j < n && is_word_or_email_byte(bytes[j]) {
+                    if bytes[j] == 46u8 && (j + 1u64) < n && is_word_or_email_byte(bytes[j + 1u64]) {
+                        saw_dot = true
+                    }
+                    j = j + 1u64
+                }
+                if saw_dot {
+                    return true
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+// Detect credit card / account / phone / SSN-like numeric runs (9+ digits with optional dashes/spaces).
+fn has_long_digit_id(text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    let run = 0u64
+    let i = 0u64
+    while i < n {
+        let c = bytes[i]
+        if is_ascii_digit(c) {
+            run = run + 1u64
+            if run >= 9u64 {
+                return true
+            }
+        } else if c != 45u8 && c != 32u8 {
+            run = 0u64
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+// Detect 24+ continuous hex chars (pairing tokens, API secrets, hashes).
+fn has_long_hex_token(text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    let run = 0u64
+    let i = 0u64
+    while i < n {
+        if is_hex_char(bytes[i]) {
+            run = run + 1u64
+            if run >= 24u64 {
+                return true
+            }
+        } else {
+            run = 0u64
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn has_key_prefix(low: str, prefix: str) -> bool {
+    let hb = std.bytes.of_str(low)
+    let pb = std.bytes.of_str(prefix)
+    let hn = hb.len()
+    let pn = pb.len()
+    if pn == 0u64 || pn > hn {
+        return false
+    }
+    let i = 0u64
+    while i + pn <= hn {
+        let ok = true
+        let j = 0u64
+        while j < pn {
+            if hb[i + j] != pb[j] {
+                ok = false
+                break
+            }
+            j = j + 1u64
+        }
+        if ok && (i == 0u64 || !is_word_ch(hb[i - 1u64])) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+// True if text contains personal data, credentials, private paths, URLs with tokens, or long numeric IDs.
+pub fn contains_sensitive_data(text: str) -> bool {
+    let low = std.text.ascii_lower_str(text)
+    if low.is_empty() {
+        return false
+    }
+    if low.contains("password")
+        || low.contains("passwd")
+        || low.contains("mot de passe")
+        || low.contains("passphrase")
+        || low.contains("secret")
+        || low.contains("api_key")
+        || low.contains("apikey")
+        || low.contains("bearer ")
+        || low.contains("private key")
+        || low.contains("seed phrase")
+        || low.contains("credit card")
+        || low.contains("carte bancaire")
+        || low.contains("cvv")
+        || low.contains("ssn")
+        || has_key_prefix(low, "sk-")
+        || has_key_prefix(low, "ghp_")
+        || low.contains("aiza")
+        || low.contains("#t=")
+        || low.contains("c:\\users\\")
+        || low.contains("/users/")
+        || low.contains("/home/")
+        || low.contains("http://")
+        || low.contains("https://")
+    {
+        return true
+    }
+    has_email_pattern(text) || has_long_digit_id(text) || has_long_hex_token(text)
+}
+
+// Sanitize a candidate app hint before saving to app-hints.json.
+// Returns "" if the hint contains PII/secrets so personal info is NEVER persisted in learned rules.
+pub fn sanitize_learned_hint(app_match: str, raw_tip: str) -> str {
+    let t = raw_tip.replace("\r", " ").replace("\n", " ").trim()
+    if t.is_empty() {
+        return ""
+    }
+    // Strip redundant leading "[AppName] " prefix if echoed by LLM.
+    let prefix = "[$app_match] "
+    let clean = if t.starts_with(prefix) { t[prefix.len()..t.len()].trim() } else { t }
+    if clean.is_empty() || contains_sensitive_data(clean) {
+        return ""
+    }
+    if clean.len() > 280u64 {
+        let end = clean.floor_char_boundary(277u64)
+        return "${clean[0u64..end]}..."
+    }
+    clean
+}
+
+// Redact quoted payloads in structural step logs before sending to failure-refinement or debug logs.
+pub fn strip_quoted_payloads(text: str) -> str {
+    let out = ""
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    let i = 0u64
+    let in_q = false
+    let seg_start = 0u64
+    while i < n {
+        if bytes[i] == 34u8 {
+            if !in_q {
+                if i > seg_start {
+                    out.push(text[seg_start..i].clone())
+                }
+                out.push("\"<redacted>\"")
+                in_q = true
+            } else {
+                in_q = false
+                seg_start = i + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    if !in_q && seg_start < n {
+        out.push(text[seg_start..n].clone())
+    }
+    out
+}
+
+// Redact sensitive lines before persisting to skyblood.log.
+pub fn redact_for_log(text: str) -> str {
+    let out = ""
+    for line in text.lines() {
+        if contains_sensitive_data(line) {
+            out.push("[redacted sensitive line]\n")
+        } else {
+            out.push("$line\n")
+        }
+    }
+    out.trim()
+}
+
+// Extract a clean app key from any Windows title (e.g. "Untitled - Paint" -> "Paint",
+// "C:\Users\inouk\Downloads" -> "File Explorer", "Calculatrice" -> "Calculatrice").
+// Returns "" for SkyBlood, transient dialogs, sensitive/private windows, or personal titles.
+fn is_browser_suffix(low_name: str) -> bool {
+    low_name == "google chrome"
+        || low_name == "microsoft edge"
+        || low_name == "mozilla firefox"
+        || low_name == "brave"
+        || low_name == "opera"
+}
+
+fn is_generic_tab_title(low_name: str) -> bool {
+    low_name == "new tab"
+        || low_name == "nouvel onglet"
+        || low_name == "about:blank"
+        || low_name == "settings"
+        || low_name == "extensions"
+        || low_name == "downloads"
+        || low_name == "history"
+}
+
+pub fn extract_app_key(window_title: str) -> str {
+    let t = window_title.trim()
+    if t.is_empty() {
+        return ""
+    }
+    let low = std.text.ascii_lower_str(t)
+    let is_skyblood_self = low == "skyblood"
+        || low.starts_with("skyblood ")
+        || low.starts_with("skyblood\t")
+        || low.contains("computer-agent brain")
+    if is_skyblood_self
+        || low.contains("antigravity")
+        || t.ends_with("...")
+        || is_transient_dialog_title(low)
+        || is_sensitive_window_title(t)
+    {
+        return ""
+    }
+    if is_windows_path_title(t) || low == "file explorer" || low == "explorateur de fichiers" {
+        return "File Explorer"
+    }
+    let key = t.clone()
+    let dash_parts = t.split(" - ")
+    if dash_parts.len() >= 2u64 {
+        let last = dash_parts[dash_parts.len() - 1u64].trim()
+        let prev = dash_parts[dash_parts.len() - 2u64].trim()
+        let prev_ok = !prev.is_empty()
+            && !prev.contains("—")
+            && !prev.contains("|")
+            && !is_generic_tab_title(std.text.ascii_lower_str(prev))
+        if is_browser_suffix(std.text.ascii_lower_str(last)) && prev_ok {
+            // Keep clean web apps in their own memory bucket instead of lumping everything into "Google Chrome".
+            key = prev
+        } else if !last.is_empty() {
+            key = last
+        }
+    } else {
+        let em_parts = t.split(" — ")
+        if em_parts.len() >= 2u64 {
+            let last = em_parts[em_parts.len() - 1u64].trim()
+            let prev = em_parts[em_parts.len() - 2u64].trim()
+            let prev_ok = !prev.is_empty()
+                && !prev.contains("—")
+                && !is_generic_tab_title(std.text.ascii_lower_str(prev))
+            if is_browser_suffix(std.text.ascii_lower_str(last)) && prev_ok {
+                key = prev
+            } else if !last.is_empty() {
+                key = last
+            }
+        }
+    }
+    if contains_sensitive_data(key) || is_sensitive_window_title(key) || key.len() > 48u64 {
+        return ""
+    }
+    key
+}
+
+pub fn load_hints() -> HintStore needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
+    let p = hints_path()
+    let text = try { std.sys.Fs.read_text(p)? } catch { _ => "" }
+    if text.trim().is_empty() {
+        let store = default_hint_store()
+        save_hints(store)
+        return store
+    }
+    try {
+        std.json.decode<HintStore>(text)?
+    } catch {
+        _ => default_hint_store(),
+    }
+}
+
+// Merge curated offline seed-hints.json additively ONCE at startup/CLI hints
+// instead of re-reading & JSON-decoding seed-hints.json on every single planning hop.
+pub fn merge_seed_hints_once() needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
+    let custom = try { std.os.env("SKYBLOOD_HINTS")? } catch { _ => "" }
+    if !custom.is_empty() {
+        return
+    }
+    let store = load_hints()
+    let seed_p = std.path.join(win_exe_dir(), "seed-hints.json")
+    let seed_txt = try { std.sys.Fs.read_text(seed_p)? } catch { _ => "" }
+    if seed_txt.trim().is_empty() {
+        return
+    }
+    let seed_opt: Option<HintStore> = try {
+        Option.Some(std.json.decode<HintStore>(seed_txt)?)
+    } catch {
+        _ => Option.None,
+    }
+    match seed_opt {
+        .Some(seed) => {
+            let added = 0u64
+            for sh in seed.hints {
+                let m_low = std.text.ascii_lower_str(sh.app_match.trim())
+                if m_low.is_empty() || contains_sensitive_data(sh.tip) {
+                    continue
+                }
+                let exists = false
+                for eh in store.hints {
+                    if std.text.ascii_lower_str(eh.app_match.trim()) == m_low {
+                        exists = true
+                        break
+                    }
+                }
+                if !exists {
+                    store.hints.push(sh.clone())
+                    added = added + 1u64
+                }
+            }
+            if added > 0u64 {
+                save_hints(store)
+            }
+        },
+        .None => {},
+    }
+}
+
+pub fn save_hints(store: HintStore) needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
+    let text = std.json.encode(store)
+    try { std.sys.write_text(hints_path(), text)? } catch { _ => {} }
+}
+
+pub fn add_or_update_hint(app_match: str, tip: str) needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
+    let clean_match = app_match.trim()
+    if clean_match.is_empty() || is_sensitive_window_title(clean_match) || contains_sensitive_data(clean_match) {
+        return
+    }
+    let clean_tip = sanitize_learned_hint(clean_match, tip)
+    if clean_tip.is_empty() {
+        return
+    }
+    let store = load_hints()
+    let low_m = std.text.ascii_lower_str(clean_match)
+    let updated: Vec<AppHint> = Vec.new()
+    let replaced = false
+    for h in store.hints {
+        if std.text.ascii_lower_str(h.app_match) == low_m {
+            updated.push(AppHint {
+                app_match: clean_match.clone(),
+                tip: clean_tip.clone(),
+                skills: h.skills.clone(),
+                pitfalls: h.pitfalls.clone(),
+                ok_runs: h.ok_runs,
+                fix_runs: h.fix_runs,
+                last_tokens: h.last_tokens,
+                total_tokens: h.total_tokens,
+                tok_runs: h.tok_runs,
+            })
+            replaced = true
+        } else {
+            updated.push(h.clone())
+        }
+    }
+    if !replaced {
+        updated.push(AppHint {
+            app_match: clean_match,
+            tip: clean_tip,
+            skills: Vec.new(),
+            pitfalls: Vec.new(),
+            ok_runs: 0u64,
+            fix_runs: 0u64,
+            last_tokens: 0u64,
+            total_tokens: 0u64,
+            tok_runs: 0u64,
+        })
+    }
+    save_hints(HintStore { hints: move updated })
+}
+
+fn push_unique_capped(mut list: Vec<str>, item: str, max_items: u64) -> bool {
+    let low_new = std.text.ascii_lower_str(item.trim())
+    if low_new.is_empty() {
+        return false
+    }
+    for existing in list {
+        let low_ex = std.text.ascii_lower_str(existing.trim())
+        if low_ex == low_new || low_ex.contains(low_new) || low_new.contains(low_ex) {
+            return false
+        }
+    }
+    if list.len() >= max_items {
+        // Drop oldest entry to keep the App Memory Map compact and fresh.
+        let trimmed: Vec<str> = Vec.new()
+        let i = 1u64
+        while i < list.len() {
+            trimmed.push(list[i].clone())
+            i = i + 1u64
+        }
+        list = move trimmed
+    }
+    list.push(item.clone())
+    true
+}
+
+// Record a reusable, privacy-filtered craft skill or pitfall into the persistent App Memory Map.
+// Returns true if a new lesson was stored (available immediately on next turn and future prompts).
+pub fn record_app_memory(window_title: str, raw_lesson: str, is_pitfall: bool) -> bool needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
+    let app_key = extract_app_key(window_title)
+    if app_key.is_empty() {
+        return false
+    }
+    let clean = sanitize_learned_hint(app_key, raw_lesson)
+    if clean.is_empty() {
+        return false
+    }
+    let clipped = if clean.len() > 165u64 {
+        let end = clean.floor_char_boundary(162u64)
+        "${clean[0u64..end]}..."
+    } else {
+        clean
+    }
+    let store = load_hints()
+    let low_m = std.text.ascii_lower_str(app_key)
+    let updated: Vec<AppHint> = Vec.new()
+    let found = false
+    let added = false
+    for h in store.hints {
+        if std.text.ascii_lower_str(h.app_match) == low_m {
+            found = true
+            let skills = h.skills.clone()
+            let pitfalls = h.pitfalls.clone()
+            if is_pitfall {
+                added = push_unique_capped(mut pitfalls, clipped.clone(), 3u64)
+            } else {
+                added = push_unique_capped(mut skills, clipped.clone(), 4u64)
+            }
+            updated.push(AppHint {
+                app_match: h.app_match.clone(),
+                tip: h.tip.clone(),
+                skills: move skills,
+                pitfalls: move pitfalls,
+                ok_runs: h.ok_runs,
+                fix_runs: h.fix_runs,
+                last_tokens: h.last_tokens,
+                total_tokens: h.total_tokens,
+                tok_runs: h.tok_runs,
+            })
+        } else {
+            updated.push(h.clone())
+        }
+    }
+    if !found {
+        let skills: Vec<str> = Vec.new()
+        let pitfalls: Vec<str> = Vec.new()
+        if is_pitfall {
+            pitfalls.push(clipped.clone())
+        } else {
+            skills.push(clipped.clone())
+        }
+        updated.push(AppHint {
+            app_match: app_key,
+            tip: clipped,
+            skills: move skills,
+            pitfalls: move pitfalls,
+            ok_runs: 0u64,
+            fix_runs: 0u64,
+            last_tokens: 0u64,
+            total_tokens: 0u64,
+            tok_runs: 0u64,
+        })
+        added = true
+    }
+    if added {
+        save_hints(HintStore { hints: move updated })
+    }
+    added
+}
+
+// Update quality + amortized token telemetry for known non-sensitive apps in the App Memory Map.
+pub fn record_app_outcome_ex(window_title: str, ok: bool, had_fix: bool, turn_tokens: u64) needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
+    let app_key = extract_app_key(window_title)
+    if app_key.is_empty() {
+        return
+    }
+    let store = load_hints()
+    let low_m = std.text.ascii_lower_str(app_key)
+    let updated: Vec<AppHint> = Vec.new()
+    let changed = false
+    for h in store.hints {
+        if std.text.ascii_lower_str(h.app_match) == low_m {
+            changed = true
+            let add_tok = turn_tokens > 0u64
+            updated.push(AppHint {
+                app_match: h.app_match.clone(),
+                tip: h.tip.clone(),
+                skills: h.skills.clone(),
+                pitfalls: h.pitfalls.clone(),
+                ok_runs: if ok { h.ok_runs + 1u64 } else { h.ok_runs },
+                fix_runs: if had_fix { h.fix_runs + 1u64 } else { h.fix_runs },
+                last_tokens: if add_tok { turn_tokens } else { h.last_tokens },
+                total_tokens: if add_tok { h.total_tokens + turn_tokens } else { h.total_tokens },
+                tok_runs: if add_tok { h.tok_runs + 1u64 } else { h.tok_runs },
+            })
+        } else {
+            updated.push(h.clone())
+        }
+    }
+    if changed {
+        save_hints(HintStore { hints: move updated })
+    }
+}
+
+pub fn record_app_outcome(window_title: str, ok: bool, had_fix: bool) needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
+    record_app_outcome_ex(window_title, ok, had_fix, 0u64)
+}
+
+pub fn matching_hints_for_profile(store: HintStore, window_title: str, include_skills: bool) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let low_win = std.text.ascii_lower_str(window_title)
+    if low_win.is_empty() {
+        return out
+    }
+    let used_chars = 0u64
+    let key_low = std.text.ascii_lower_str(extract_app_key(window_title))
+    for h in store.hints {
+        let m = std.text.ascii_lower_str(h.app_match.trim())
+        if !m.is_empty() && (low_win.contains(m) || (!key_low.is_empty() && key_low == m)) {
+            let struggling = h.fix_runs > h.ok_runs
+            if struggling {
+                // Prioritize learned pitfalls when this app keeps needing fixes!
+                for pf in h.pitfalls {
+                    let line = "CRITICAL Avoid: $pf"
+                    if out.len() < 4u64 && used_chars + line.len() <= 340u64 {
+                        used_chars = used_chars + line.len()
+                        out.push(line)
+                    }
+                }
+            }
+            let tip_line = "[${h.app_match}] ${h.tip}"
+            if out.len() < 4u64 && used_chars + tip_line.len() <= 340u64 {
+                used_chars = used_chars + tip_line.len()
+                out.push(tip_line)
+            }
+            if !struggling {
+                for pf in h.pitfalls {
+                    let line = "Avoid: $pf"
+                    if out.len() < 4u64 && used_chars + line.len() <= 340u64 {
+                        used_chars = used_chars + line.len()
+                        out.push(line)
+                    }
+                }
+            }
+            if include_skills {
+                let tip_low = std.text.ascii_lower_str(h.tip.trim())
+                for sk in h.skills {
+                    let sk_low = std.text.ascii_lower_str(sk.trim())
+                    if sk_low != tip_low {
+                        let line = "Skill: $sk"
+                        if out.len() < 4u64 && used_chars + line.len() <= 340u64 {
+                            used_chars = used_chars + line.len()
+                            out.push(line)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+// 0-token local app profile builder: learns reusable UI mechanics straight from the live snapshot
+// without firing a ~20k-token [META-QUERY] LLM call mid-task.
+pub fn learn_local_from_snapshot(window_title: str, snap: str) -> str {
+    let app_key = extract_app_key(window_title)
+    if app_key.is_empty() || snap.trim().is_empty() {
+        return ""
+    }
+    let parts: Vec<str> = Vec.new()
+    if snap.contains("Runtime: console-host") {
+        parts.push("console-host; use scan-code type & Enter")
+    } else if snap.contains("Runtime: remote-desktop") {
+        parts.push("remote-desktop; rely on Vision & scan-code keys")
+    } else if snap.contains("Runtime: spreadsheet") {
+        parts.push("spreadsheet; prefer shortcuts/CSV helper")
+    } else if snap.contains("Runtime: web/chromium") {
+        parts.push("chromium web app; prefer click #N & observe popups")
+    } else if snap.contains("Runtime: web/gecko") {
+        parts.push("gecko web app; prefer click #N & observe popups")
+    } else if snap.contains("Runtime: modern-winui") {
+        parts.push("modern WinUI; prefer click #N")
+    } else if snap.contains("Runtime: cross-platform/canvas") {
+        parts.push("custom canvas; rely on Vision & keyboard nav")
+    }
+    if snap.contains("InputGuard: ELEVATED") {
+        parts.push("runs as Admin (UIPI blocks input)")
+    }
+    if snap.contains("Sparse/opaque UIA") || snap.contains("(no exposed controls)") {
+        parts.push("sparse UIA; avoid blind Ctrl+A, use Tab/F1-F24 & Vision")
+    }
+    if snap.contains("Content: rect=") {
+        parts.push("has inner Content canvas rect")
+    }
+    if parts.is_empty() {
+        let parsed = parse_snapshot(snap)
+        let n_ctls = parsed.control_names_lower.len()
+        parts.push("standard UI (${n_ctls} controls); prefer click #N, observe dialogs")
+    }
+    let joined = ""
+    let i = 0u64
+    while i < parts.len() {
+        if i > 0u64 { joined.push("; ") }
+        joined.push(parts[i])
+        i = i + 1u64
+    }
+    sanitize_learned_hint(app_key, joined)
+}
+
+fn is_reusable_hotkey(combo_low: str) -> bool {
+    if combo_low.is_empty() || combo_low.len() > 20u64 {
+        return false
+    }
+    // Skip trivial per-action keys and risky/text-specific combos.
+    if combo_low == "enter" || combo_low == "return" || combo_low == "space"
+        || combo_low == "backspace" || combo_low == "delete" || combo_low == "del"
+        || combo_low == "ctrl+v" || combo_low == "ctrl+c" || combo_low == "ctrl+x"
+        || combo_low == "ctrl+a" || combo_low == "ctrl+z" {
+        return false
+    }
+    if combo_low.starts_with("f") && combo_low.len() <= 3u64 {
+        return true
+    }
+    combo_low.contains("+")
+        || combo_low == "tab"
+        || combo_low == "esc"
+        || combo_low == "pgup"
+        || combo_low == "pgdn"
+        || combo_low == "pageup"
+        || combo_low == "pagedown"
+        || combo_low == "numenter"
+        || combo_low == "kpenter"
+        || combo_low == "pause"
+        || combo_low == "home"
+        || combo_low == "end"
+}
+
+// 0-token distiller: extracts unique reusable navigation/function keys from successful commands.
+pub fn extract_reusable_keys_tip(cmd_texts: [str]) -> str {
+    let keys: Vec<str> = Vec.new()
+    for raw in cmd_texts {
+        let t = std.text.ascii_lower_str(raw.trim())
+        if t.starts_with("press ") {
+            let k = t[6u64..t.len()].trim()
+            if is_reusable_hotkey(k) {
+                let dup = false
+                for ex in keys {
+                    if ex == k { dup = true; break }
+                }
+                if !dup && keys.len() < 6u64 {
+                    keys.push(k)
+                }
+            }
+        }
+    }
+    if keys.is_empty() {
+        return ""
+    }
+    let out = "Working keys: "
+    let i = 0u64
+    while i < keys.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(keys[i])
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn record_working_keys_from_steps(window_title: str, cmd_texts: [str]) -> bool needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
+    let tip = extract_reusable_keys_tip(cmd_texts)
+    if tip.is_empty() {
+        return false
+    }
+    record_app_memory(window_title, tip, false)
+}
+
+fn compact_recipe_step(raw_cmd: str) -> str {
+    let t = raw_cmd.trim()
+    let low = std.text.ascii_lower_str(t)
+    if low.is_empty()
+        || low.starts_with("wait ")
+        || low.starts_with("observe")
+        || low.starts_with("say ")
+        || low.starts_with("done")
+        || low.starts_with("remember ")
+        || low.starts_with("ask-human")
+        || low.starts_with("click #")
+        || low.starts_with("double-click #")
+        || low.starts_with("right-click #")
+        || low.starts_with("move ")
+        || low.starts_with("path ")
+        || low.starts_with("arc ")
+        || low.starts_with("circle ")
+        || low.starts_with("poly ")
+    {
+        return ""
+    }
+    if low.starts_with("type ") { return "type <input>" }
+    if low.starts_with("paste ") { return "paste <input>" }
+    if low.starts_with("open ") { return "open <app>" }
+    if low.starts_with("focus ") { return "focus <win>" }
+    if low.starts_with("click \"") || low.starts_with("double-click \"") || low.starts_with("right-click \"") {
+        if contains_sensitive_data(t) || t.len() > 34u64 {
+            return ""
+        }
+        return t
+    }
+    if low.starts_with("press ") || low.starts_with("window ") || low == "clear" || low.starts_with("scroll ") {
+        if t.len() <= 24u64 {
+            return t
+        }
+    }
+    ""
+}
+
+// 0-token amortized recipe distiller: saves the generic privacy-safe action skeleton
+// so future visits know the proven path on Hop 0 and skip exploratory observe hops.
+pub fn extract_workflow_recipe(cmd_texts: [str]) -> str {
+    let steps: Vec<str> = Vec.new()
+    for raw in cmd_texts {
+        let s = compact_recipe_step(raw)
+        if !s.is_empty() {
+            // Collapse exact consecutive duplicates (e.g. repeated arrow presses)
+            if steps.is_empty() || steps[steps.len() - 1u64] != s {
+                if steps.len() < 6u64 {
+                    steps.push(s)
+                }
+            }
+        }
+    }
+    if steps.len() < 2u64 {
+        return ""
+    }
+    let out = "Recipe: "
+    let i = 0u64
+    while i < steps.len() {
+        if i > 0u64 { out.push(" -> ") }
+        out.push(steps[i])
+        i = i + 1u64
+    }
+    if out.len() > 160u64 {
+        return out[0u64..160u64].trim()
+    }
+    out
+}
+
+pub fn record_workflow_recipe(window_title: str, cmd_texts: [str]) -> bool needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
+    let app_key = extract_app_key(window_title)
+    if app_key.is_empty() {
+        return false
+    }
+    let recipe = extract_workflow_recipe(cmd_texts)
+    if recipe.is_empty() {
+        return false
+    }
+    let clean = sanitize_learned_hint(app_key, recipe)
+    if clean.is_empty() {
+        return false
+    }
+    record_app_memory(window_title, clean, false)
+}
+
+fn fmt_tok_k(tok: u64) -> str {
+    if tok >= 1000u64 {
+        let k = tok / 1000u64
+        "${k}k"
+    } else {
+        "$tok"
+    }
+}
+
+pub fn matching_hints_for(store: HintStore, window_title: str) -> Vec<str> {
+    matching_hints_for_profile(store, window_title, false)
+}
+
+fn is_hint_stopword(tok: str) -> bool {
+    tok.len() < 3u64
+        || tok == "the" || tok == "and" || tok == "for" || tok == "with"
+        || tok == "into" || tok == "from" || tok == "that" || tok == "this"
+        || tok == "open" || tok == "click" || tok == "make" || tok == "app"
+        || tok == "window" || tok == "use" || tok == "please"
+}
+
+fn hint_relevance_score(text: str, req_low: str) -> u64 {
+    if req_low.is_empty() || text.is_empty() {
+        return 0u64
+    }
+    let low_t = std.text.ascii_lower_str(text)
+    let score = 0u64
+    for tok in req_low.split(" ") {
+        let k = tok.trim().replace(",", "").replace(".", "").replace(":", "").replace("\"", "")
+        if !is_hint_stopword(k) && low_t.contains(k) {
+            score = score + 1u64
+        }
+    }
+    score
+}
+
+// Request-aware hint picker (BM25-lite keyword overlap): selects only the highest-relevance
+// skill/recipe for the current request while preserving CRITICAL Avoid pitfalls and <=340-char budget.
+pub fn matching_hints_for_request(store: HintStore, window_title: str, request: str, include_skills: bool) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let low_win = std.text.ascii_lower_str(window_title)
+    if low_win.is_empty() {
+        return out
+    }
+    let req_low = std.text.ascii_lower_str(request.trim())
+    let used_chars = 0u64
+    let key_low = std.text.ascii_lower_str(extract_app_key(window_title))
+    for h in store.hints {
+        let m = std.text.ascii_lower_str(h.app_match.trim())
+        if !m.is_empty() && (low_win.contains(m) || (!key_low.is_empty() && key_low == m)) {
+            let struggling = h.fix_runs > h.ok_runs
+            if struggling {
+                for pf in h.pitfalls {
+                    let line = "CRITICAL Avoid: $pf"
+                    if out.len() < 4u64 && used_chars + line.len() <= 340u64 {
+                        used_chars = used_chars + line.len()
+                        out.push(line)
+                    }
+                }
+            }
+            let tip_line = "[${h.app_match}] ${h.tip}"
+            if out.len() < 4u64 && used_chars + tip_line.len() <= 340u64 {
+                used_chars = used_chars + tip_line.len()
+                out.push(tip_line)
+            }
+            if include_skills && !h.skills.is_empty() {
+                // Pick the single highest-scoring skill/recipe matching the request!
+                let best_idx = 0u64
+                let best_score = 0u64
+                let si = 0u64
+                while si < h.skills.len() {
+                    let sc = hint_relevance_score(h.skills[si], req_low)
+                    if sc > best_score {
+                        best_score = sc
+                        best_idx = si
+                    }
+                    si = si + 1u64
+                }
+                let best_sk = "Skill: ${h.skills[best_idx]}"
+                if out.len() < 4u64 && used_chars + best_sk.len() <= 340u64 {
+                    used_chars = used_chars + best_sk.len()
+                    out.push(best_sk)
+                }
+            }
+            if !struggling {
+                for pf in h.pitfalls {
+                    let line = "Avoid: $pf"
+                    if out.len() < 4u64 && used_chars + line.len() <= 340u64 {
+                        used_chars = used_chars + line.len()
+                        out.push(line)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn format_memory_map(store: HintStore) -> str {
+    let txt = "App Memory Map (${store.hints.len()} apps):\n"
+    for h in store.hints {
+        let total = h.ok_runs + h.fix_runs
+        let tok_s = if h.tok_runs > 0u64 {
+            let avg = h.total_tokens / h.tok_runs
+            " | avg ${fmt_tok_k(avg)} · last ${fmt_tok_k(h.last_tokens)}"
+        } else {
+            ""
+        }
+        let stats = if total > 0u64 {
+            let pct = (h.ok_runs * 100u64) / total
+            "  [ok:${h.ok_runs} fix:${h.fix_runs} · ${pct}%$tok_s]"
+        } else if !tok_s.is_empty() {
+            "  [tok$tok_s]"
+        } else {
+            ""
+        }
+        txt.push("  [${h.app_match}]$stats ${h.tip}\n")
+        for sk in h.skills {
+            txt.push("      + skill: $sk\n")
+        }
+        for pf in h.pitfalls {
+            txt.push("      ! pitfall: $pf\n")
+        }
+    }
+    txt
+}
+
+// 0 ms Local Goal Sufficiency Gate: checks whether a completed turn actually fulfilled
+// the user's requested goal before accepting `done` (returns "" if sufficient, else gap reason).
+pub fn check_goal_sufficiency(
+    request: str,
+    profile: TaskProfile,
+    active_win: str,
+    total_ok_actions: u64,
+    visual_actions: u64,
+    text_actions: u64,
+    swatch_clicks: u64,
+    visual_changed: bool,
+) -> str {
+    let low = std.text.ascii_lower_str(request.trim())
+    if low.is_empty() {
+        return ""
+    }
+    // 1. Creative visual / drawing quality gate
+    if profile == TaskProfile.VisualCreative {
+        if visual_actions < 6u64 {
+            return "Drawing looks incomplete (only $visual_actions stroke/shape step(s)) — expand with fuller shapes, curves, and details inside Content:."
+        }
+        let wants_color = low.contains("color")
+            || low.contains("colour")
+            || low.contains("couleur")
+            || low.contains("yellow")
+            || low.contains("blue")
+            || low.contains("red")
+            || low.contains("green")
+            || low.contains("orange")
+            || low.contains("pink")
+            || low.contains("rainbow")
+            || low.contains("pond")
+            || low.contains("sun")
+            || low.contains("sunset")
+        if wants_color && swatch_clicks == 0u64 {
+            return "Requested a colorful drawing, but no [Swatch] color was selected — add vibrant fills and colored details using [Swatch] #N controls."
+        }
+        if !visual_changed {
+            return "Canvas showed no visible pixel change — confirm Paint canvas focus and complete the drawing inside Content:."
+        }
+        return ""
+    }
+
+    // 2. Text / writing goal check
+    let wants_text = low.contains("type ")
+        || low.contains("write ")
+        || low.contains("paste ")
+        || low.contains("écris ")
+        || low.contains("ecris ")
+        || low.contains("tape ")
+    if wants_text && text_actions == 0u64 {
+        return "Requested text entry, but no type/paste command executed on \"$active_win\" — focus the editor/field and enter the text now."
+    }
+
+    // 3. Compound action request (e.g. "open X and compute/search/draw/click...") with zero real actions
+    let is_compound = low.contains(" and ") || low.contains(" then ") || low.contains(" et ") || low.contains(" puis ")
+    if is_compound && total_ok_actions == 0u64 {
+        return "Only opened/focused the window without completing the requested action on \"$active_win\" — execute the remaining task now."
+    }
+
+    ""
+}
+
+pub fn has_hint_for(store: HintStore, window_title: str) -> bool {
+    !matching_hints_for(store, window_title).is_empty()
+}
+
+// 0 ms local complexity triage: decides whether a task deserves ONE upfront higher-reasoning
+// Blueprint call before fast execution (skips simple tasks AND already-learned recipes!).
+pub fn needs_upfront_blueprint(request: str, active_window: str, snap: str, has_proven_recipe: bool) -> bool {
+    if has_proven_recipe {
+        return false
+    }
+    let trimmed = request.trim()
+    if trimmed.len() < 36u64 {
+        return false
+    }
+    let low = std.text.ascii_lower_str(trimmed)
+    let multi_step = low.contains(" and ")
+        || low.contains(" then ")
+        || low.contains(" after ")
+        || low.contains(" before ")
+        || low.contains(" puis ")
+        || low.contains(" ensuite ")
+        || low.contains("both ")
+        || low.contains("multiple ")
+        || low.contains(";")
+    let complex_domain = low.contains("timeline")
+        || low.contains("video")
+        || low.contains("layer")
+        || low.contains("spreadsheet")
+        || low.contains("formula")
+        || low.contains("database")
+        || low.contains("dashboard")
+        || low.contains("workflow")
+        || low.contains("flowchart")
+        || low.contains("diagram")
+        || low.contains("architecture")
+        || low.contains("import ")
+        || low.contains("export ")
+        || low.contains("compare ")
+    let hard_ui = snap.contains("Sparse/opaque UIA")
+        || snap.contains("Runtime: remote-desktop")
+        || is_sensitive_window_title(active_window)
+    if complex_domain && (multi_step || trimmed.len() >= 48u64) {
+        return true
+    }
+    if hard_ui && trimmed.len() >= 40u64 {
+        return true
+    }
+    if multi_step && trimmed.len() >= 72u64 {
+        return true
+    }
+    false
+}
+
+pub fn has_skills_for(store: HintStore, window_title: str) -> bool {
+    let low_win = std.text.ascii_lower_str(window_title)
+    if low_win.is_empty() {
+        return false
+    }
+    let key_low = std.text.ascii_lower_str(extract_app_key(window_title))
+    for h in store.hints {
+        let m = std.text.ascii_lower_str(h.app_match.trim())
+        if !m.is_empty() && (low_win.contains(m) || (!key_low.is_empty() && key_low == m)) {
+            if !h.skills.is_empty() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// ---------- Snapshot geometry & control extraction for 0 ms plan verification ----------
+
+@derive(Copy, Eq)
+pub struct SnapRect {
+    pub left: i64,
+    pub top: i64,
+    pub right: i64,
+    pub bottom: i64,
+}
+
+pub struct ParsedSnapshot {
+    pub window_title: str,
+    pub window_rect: Option<SnapRect>,
+    pub content_rect: Option<SnapRect>,
+    pub control_names_lower: Vec<str>,
+    pub control_disabled: Vec<bool>,
+}
+
+fn parse_rect_in_line(line: str) -> Option<SnapRect> {
+    let idx = try { line.find("rect=(")? } catch { _ => return .None }
+    let tail = line[(idx + 6u64)..line.len()]
+    let end = try { tail.find(" ")? } catch { _ => tail.len() }
+    let seg = tail[0u64..end].clone()
+    let raw = seg.replace(")-(", ",").replace(")", "")
+    let parts = raw.split(",")
+    if parts.len() != 4u64 {
+        return .None
+    }
+    try {
+        let l = std.num.parse_i64(parts[0u64].trim())?
+        let t = std.num.parse_i64(parts[1u64].trim())?
+        let r = std.num.parse_i64(parts[2u64].trim())?
+        let b = std.num.parse_i64(parts[3u64].trim())?
+        .Some(SnapRect { left: l, top: t, right: r, bottom: b })
+    } catch {
+        _ => .None,
+    }
+}
+
+fn extract_first_quoted(line: str) -> str {
+    let q1 = try { line.find("\"")? } catch { _ => return "" }
+    let rest = line[(q1 + 1u64)..line.len()]
+    let q2 = try { rest.find("\"")? } catch { _ => return "" }
+    rest[0u64..q2].clone()
+}
+
+pub fn parse_snapshot(snapshot: str) -> ParsedSnapshot {
+    let title = ""
+    let win_rect: Option<SnapRect> = .None
+    let content_rect: Option<SnapRect> = .None
+    let controls: Vec<str> = Vec.new()
+    let disabled: Vec<bool> = Vec.new()
+    let in_controls = false
+
+    for raw in snapshot.lines() {
+        let line = raw.trim()
+        if line.starts_with("Window: ") {
+            title = extract_first_quoted(line)
+            win_rect = parse_rect_in_line(line)
+            in_controls = false
+        } else if line.starts_with("Content: ") {
+            content_rect = parse_rect_in_line(line)
+            in_controls = false
+        } else if line == "Controls:" {
+            in_controls = true
+        } else if line == "Regions:" || line.starts_with("Focused:") {
+            in_controls = false
+        } else if in_controls && (line.starts_with("[") || line.starts_with("#")) {
+            let name = extract_first_quoted(line)
+            if !name.is_empty() {
+                controls.push(std.text.ascii_lower_str(name))
+                disabled.push(line.contains("[disabled]"))
+            }
+        }
+    }
+
+    ParsedSnapshot {
+        window_title: title,
+        window_rect: win_rect,
+        content_rect: content_rect,
+        control_names_lower: move controls,
+        control_disabled: move disabled,
+    }
+}
+
+fn rect_contains(r: SnapRect, x: i64, y: i64, margin: i64) -> bool {
+    x >= (r.left - margin) && x <= (r.right + margin) && y >= (r.top - margin) && y <= (r.bottom + margin)
+}
+
+pub fn resolve_element_label(snapshot: str, id: i64) -> str {
+    if snapshot.trim().is_empty() || id < 1i64 {
+        return ""
+    }
+    let snap = parse_snapshot(snapshot)
+    let idx = (id - 1i64).to_u64()
+    if idx < snap.control_names_lower.len() {
+        return snap.control_names_lower[idx].clone()
+    }
+    ""
+}
+
+pub struct VerifyReport {
+    pub issues: Vec<str>,
+}
+
+// Detect credential / sign-in / 2FA prompts or human/robot verification gates (CAPTCHA / anti-bot)
+// directly from the live UIA snapshot so SkyBlood pauses automatically for the user.
+pub fn detect_human_handoff(snapshot: str) -> str {
+    let low = std.text.ascii_lower_str(snapshot)
+    if low.is_empty() {
+        return ""
+    }
+    // 1. Human / Robot verification checks (never attempt to click or bypass!)
+    if low.contains("captcha")
+        || low.contains("recaptcha")
+        || low.contains("hcaptcha")
+        || low.contains("turnstile")
+        || low.contains("verify you are human")
+        || low.contains("i'm not a robot")
+        || low.contains("i am not a robot")
+        || low.contains("je ne suis pas un robot")
+        || low.contains("human verification")
+        || low.contains("vérification humaine")
+        || low.contains("verification humaine")
+        || low.contains("are you a robot")
+        || low.contains("confirm you are human")
+        || low.contains("checking your browser")
+        || low.contains("just a moment...")
+        || low.contains("press & hold")
+        || low.contains("press and hold")
+    {
+        return "Robot / human verification detected — please complete it on screen, then click Resume (or say 'resume')"
+    }
+
+    // 2. Password / 2FA / Credential prompts
+    if low.contains("[password]") {
+        return "Password / credentials detected — please sign in on screen, then click Resume (or say 'resume')"
+    }
+    for raw in snapshot.lines() {
+        let line = std.text.ascii_lower_str(raw.trim())
+        if line.starts_with("window:") {
+            if line.contains("sign in")
+                || line.contains("log in")
+                || line.contains("connexion")
+                || line.contains("two-factor")
+                || line.contains("2fa")
+                || line.contains("verify your identity")
+                || line.contains("vérifiez votre identité")
+                || line.contains("windows security")
+                || line.contains("sécurité windows")
+                || line.contains("enter password")
+                || line.contains("mot de passe")
+                || line.contains("credential")
+                || line.contains("passkey")
+            {
+                return "Sign-in / credentials prompt detected — please enter them on screen, then click Resume (or say 'resume')"
+            }
+        } else if line.contains("[edit]") {
+            if line.contains("password")
+                || line.contains("mot de passe")
+                || line.contains("passcode")
+                || line.contains("one-time")
+                || line.contains("verification code")
+                || line.contains("code de vérification")
+                || line.contains("code de verification")
+                || line.contains("authenticator")
+            {
+                return "Credentials / verification code field detected — please enter it on screen, then click Resume (or say 'resume')"
+            }
+        }
+    }
+    ""
+}
+
+@derive(Copy, Eq)
+pub enum TaskProfile {
+    FastStandard,
+    VisualCreate,
+    VisualCreative,
+    VisualInspect,
+}
+
+pub fn profile_tag(p: TaskProfile) -> str {
+    match p {
+        TaskProfile.FastStandard => "fast",
+        TaskProfile.VisualCreate => "visual-create",
+        TaskProfile.VisualCreative => "visual-creative",
+        TaskProfile.VisualInspect => "visual-inspect",
+    }
+}
+
+fn is_art_window_title(low_win: str) -> bool {
+    low_win.contains("paint")
+        || low_win.contains("krita")
+        || low_win.contains("photoshop")
+        || low_win.contains("gimp")
+        || low_win.contains("inkscape")
+        || low_win.contains("excalidraw")
+        || low_win.contains("figma")
+}
+
+fn is_word_ch(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+}
+
+// Whole-word ASCII matcher: prevents "draw" from matching "Excalidraw"/"withdraw"/"drawer".
+fn has_word(hay_low: str, word_low: str) -> bool {
+    let hb = std.bytes.of_str(hay_low)
+    let wb = std.bytes.of_str(word_low)
+    let hn = hb.len()
+    let wn = wb.len()
+    if wn == 0u64 || wn > hn {
+        return false
+    }
+    let i = 0u64
+    while i + wn <= hn {
+        let ok = true
+        let j = 0u64
+        while j < wn {
+            if hb[i + j] != wb[j] {
+                ok = false
+                break
+            }
+            j = j + 1u64
+        }
+        if ok {
+            let left_ok = (i == 0u64) || !is_word_ch(hb[i - 1u64])
+            let right_ok = (i + wn == hn) || !is_word_ch(hb[i + wn])
+            if left_ok && right_ok {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn strip_for_triage(s: str) -> str {
+    let out = ""
+    let in_dq = false
+    let skip_guillemet = false
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let i = 0u64
+    while i < n {
+        let b = bytes[i]
+        // Toggle ASCII double quote
+        if b == 34u8 {
+            in_dq = !in_dq
+            out.push(" ")
+            i = i + 1u64
+            continue
+        }
+        // Skip UTF-8 guillemets « (0xC2 0xAB) ... » (0xC2 0xBB)
+        if b == 194u8 && i + 1u64 < n {
+            if bytes[i + 1u64] == 171u8 {
+                skip_guillemet = true
+                out.push(" ")
+                i = i + 2u64
+                continue
+            }
+            if bytes[i + 1u64] == 187u8 {
+                skip_guillemet = false
+                out.push(" ")
+                i = i + 2u64
+                continue
+            }
+        }
+        let step = if b >= 240u8 { 4u64 } else if b >= 224u8 { 3u64 } else if b >= 192u8 { 2u64 } else { 1u64 }
+        let next_i = if i + step <= n { i + step } else { n }
+        if !in_dq && !skip_guillemet {
+            out.push(s[i..next_i])
+        }
+        i = next_i
+    }
+    out
+}
+
+// 0 ms smart request triage: keeps standard desktop tasks blazing fast while automatically
+// upgrading drawing/art or visual-inspection tasks to curves + full palette + vision + high reasoning.
+pub fn triage_request(request: str, active_window: str) -> TaskProfile {
+    let low_full = std.text.ascii_lower_str(request.trim())
+    if low_full.is_empty() {
+        return TaskProfile.FastStandard
+    }
+    // Never trigger Paint from words quoted inside a paste/post/message payload (e.g. « draw » or "draw")!
+    let low = strip_for_triage(low_full)
+    // Hard URL / browser-tab / compose guard: never hijack into MS Paint when user is pasting a post or opening a URL!
+    if low_full.contains("http://")
+        || low_full.contains("https://")
+        || low_full.contains("x.com/")
+        || low_full.contains("compose/post")
+    {
+        return TaskProfile.FastStandard
+    }
+    let low_win = std.text.ascii_lower_str(active_window.trim())
+    let wants_paint = low.contains("in ms paint")
+        || low.contains("in mspaint")
+        || low.contains("in paint")
+        || low.contains("dans paint")
+        || low.contains("dans ms paint")
+        || low.starts_with("draw ")
+        || low.starts_with("sketch ")
+        || low.starts_with("dessine ")
+    let non_paint_intent = !wants_paint && (
+        low.contains("new tab")
+        || low.contains("google chrome")
+        || low.contains("microsoft edge")
+        || low.contains("firefox")
+        || low.contains("browser")
+        || low.contains("compose")
+        || low.contains("paste ")
+        || low.contains("x.com")
+        || low.contains("twitter")
+        || low.contains("email")
+        || low.contains("message")
+        || low.contains("tweet")
+        || has_word(low, "post")
+    )
+    if non_paint_intent {
+        return TaskProfile.FastStandard
+    }
+    let external_app_or_diagram = !wants_paint && (
+        low.contains("excalidraw")
+        || low.contains("draw.io")
+        || low.contains("diagrams.net")
+        || low.contains("figma")
+        || low.contains("miro")
+        || low.contains("canva")
+        || low.contains("photopea")
+        || low.contains("powerpoint")
+        || low.contains("autocad")
+        || low.contains("blender")
+        || low.contains("flowchart")
+        || low.contains("diagram")
+        || low.contains("whiteboard")
+        || low.contains("chrome window")
+        || low_win.contains("excalidraw")
+        || low_win.contains("draw.io")
+        || low_win.contains("diagrams.net")
+        || low_win.contains("figma")
+        || low_win.contains("miro")
+        || low_win.contains("photopea")
+    )
+    if external_app_or_diagram {
+        return TaskProfile.FastStandard
+    }
+    let admin_only = low.starts_with("close ") || low.starts_with("save ") || low.starts_with("maximize") || low.starts_with("minimize")
+    if !admin_only {
+        // Explicit "draw / sketch / paint by hand / continue painting" -> live stroke-by-stroke Paint drawing!
+        let generic_create_verb = has_word(low, "create")
+            || has_word(low, "make")
+            || has_word(low, "generate")
+            || has_word(low, "design")
+            || has_word(low, "render")
+            || low.contains("crée ")
+            || low.contains("cree ")
+            || low.contains("génère ")
+            || low.contains("genere ")
+            || has_word(low, "fais")
+        let explicit_draw = has_word(low, "draw")
+            || has_word(low, "drawing")
+            || has_word(low, "sketch")
+            || has_word(low, "doodle")
+            || has_word(low, "dessin")
+            || has_word(low, "dessine")
+            || has_word(low, "peind")
+            || has_word(low, "peindre")
+            || has_word(low, "croquis")
+            || has_word(low, "coloriage")
+            || low.contains("paint a ")
+            || low.contains("paint an ")
+            || low.contains("paint the ")
+            || low.contains("by hand")
+            || low.contains("stroke by stroke")
+            || (has_word(low, "painting") && !generic_create_verb)
+        if explicit_draw {
+            return TaskProfile.VisualCreative
+        }
+        // Generic "create / make / generate / design" art/graphics -> crisp Direct2D SVG render & paste!
+        let non_visual_obj = low.contains("folder")
+            || low.contains("file")
+            || low.contains("note")
+            || low.contains("document")
+            || low.contains("tab")
+            || low.contains("email")
+            || low.contains("message")
+            || low.contains("event")
+            || low.contains("reminder")
+            || low.contains("dossier")
+            || low.contains("fichier")
+        let visual_noun = low.contains("illustrat")
+            || low.contains("artwork")
+            || low.contains("art ")
+            || low.contains("image")
+            || low.contains("picture")
+            || low.contains("logo")
+            || low.contains("poster")
+            || low.contains("icon")
+            || low.contains("banner")
+            || low.contains("wallpaper")
+            || low.contains("graphic")
+            || low.contains("cartoon")
+            || low.contains("portrait")
+            || low.contains("landscape")
+            || low.contains("paysage")
+            || low.contains("scene")
+            || low.contains("scène")
+            || low.contains("paint")
+        if !non_visual_obj && ((generic_create_verb && (visual_noun || is_art_window_title(low_win))) || (visual_noun && !low.contains("paint"))) {
+            return TaskProfile.VisualCreate
+        }
+        if is_art_window_title(low_win) && (
+            low.contains("add ")
+            || low.contains("continue")
+            || low.contains("detail")
+            || low.contains("shading")
+            || low.contains("shade")
+            || low.contains("color")
+            || low.contains("fill ")
+            || low.contains("improve")
+            || low.contains("polish")
+            || low.contains("finish")
+            || low.contains("ajoute")
+            || low.contains("améliore")
+            || low.contains("ameliore")
+        ) {
+            return TaskProfile.VisualCreative
+        }
+    }
+    if low.contains("look at")
+        || low.contains("see what")
+        || low.contains("what color")
+        || low.contains("what's on")
+        || low.contains("whats on")
+        || low.contains("describe the")
+        || low.contains("check the canvas")
+        || low.contains("check the drawing")
+        || low.contains("check the image")
+        || low.contains("regarde")
+        || low.contains("décris")
+        || low.contains("decris")
+        || low.contains("quelle couleur")
+    {
+        return TaskProfile.VisualInspect
+    }
+    TaskProfile.FastStandard
+}
+
+pub fn verify_plan(cmds: [Cmd], snapshot: str) -> VerifyReport {
+    let issues: Vec<str> = Vec.new()
+    if snapshot.trim().is_empty() {
+        return VerifyReport { issues: move issues }
+    }
+    let snap = parse_snapshot(snapshot)
+    let has_controls = !snap.control_names_lower.is_empty()
+
+    for cmd in cmds {
+        match cmd {
+            // Once a batch switches/resizes windows or calls observe, the current snapshot is stale.
+            Cmd.Observe { .. } => break,
+            Cmd.AskHuman { .. } => break,
+            Cmd.AskChoice { .. } => break,
+            Cmd.OpenApp { .. } => break,
+            Cmd.FocusWindow { .. } => break,
+            Cmd.WindowAction { .. } => break,
+            Cmd.ClickElement { id, .. } => {
+                if has_controls && (id < 1i64 || id.to_u64() > snap.control_names_lower.len()) {
+                    issues.push("click #$id is out of range (live Controls has 1..${snap.control_names_lower.len()})")
+                } else if has_controls && id >= 1i64 {
+                    let idx = (id - 1i64).to_u64()
+                    if idx < snap.control_disabled.len() && snap.control_disabled[idx] {
+                        issues.push("click #$id targets a [disabled] control — pick an enabled control or alternative")
+                    }
+                }
+            },
+            Cmd.ScrollElement { id, .. } => {
+                if has_controls && (id < 1i64 || id.to_u64() > snap.control_names_lower.len()) {
+                    issues.push("scroll #$id is out of range (live Controls has 1..${snap.control_names_lower.len()})")
+                }
+            },
+            Cmd.ClickLabel { label } => {
+                if has_controls {
+                    let low = std.text.ascii_lower_str(label.trim())
+                    // Allow known Paint Brushes/Size dropdown gallery labels opened inline via [DropBtn].
+                    let is_art_popup = low == "brush"
+                        || low == "calligraphy brush 1"
+                        || low == "calligraphy brush 2"
+                        || low == "airbrush"
+                        || low == "oil brush"
+                        || low == "crayon"
+                        || low == "marker"
+                        || low == "natural pencil"
+                        || low == "watercolor brush"
+                        || low == "1px" || low == "3px" || low == "5px" || low == "8px"
+                    let matched = if is_art_popup {
+                        true
+                    } else {
+                        for c in snap.control_names_lower {
+                            if c == low || c.contains(low) {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    if !matched {
+                        issues.push("click \"$label\" does not match any visible label in Controls:")
+                    }
+                }
+            },
+            Cmd.Drag { x1, y1, x2, y2 } => {
+                match snap.content_rect {
+                    .Some(cr) => {
+                        if !rect_contains(cr, x1, y1, 8i64) || !rect_contains(cr, x2, y2, 8i64) {
+                            issues.push("drag $x1 $y1 $x2 $y2 extends outside Content rect=(${cr.left},${cr.top})-(${cr.right},${cr.bottom})")
+                        }
+                    },
+                    .None => match snap.window_rect {
+                        .Some(wr) => {
+                            if !rect_contains(wr, x1, y1, 12i64) || !rect_contains(wr, x2, y2, 12i64) {
+                                issues.push("drag $x1 $y1 $x2 $y2 extends outside Window rect=(${wr.left},${wr.top})-(${wr.right},${wr.bottom})")
+                            }
+                        },
+                        .None => {},
+                    },
+                }
+            },
+            Cmd.Path { pts } => {
+                let bound: Option<SnapRect> = match snap.content_rect {
+                    .Some(cr) => .Some(cr),
+                    .None => snap.window_rect,
+                }
+                match bound {
+                    .Some(r) => {
+                        let pi = 0u64
+                        let out_of = false
+                        while (pi + 1u64) < pts.len() {
+                            if !rect_contains(r, pts[pi], pts[pi + 1u64], 8i64) {
+                                out_of = true
+                                break
+                            }
+                            pi = pi + 2u64
+                        }
+                        if out_of {
+                            issues.push("path curve extends outside bounds rect=(${r.left},${r.top})-(${r.right},${r.bottom})")
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            Cmd.Circle { cx, cy, rx, ry } => {
+                let bound: Option<SnapRect> = match snap.content_rect {
+                    .Some(cr) => .Some(cr),
+                    .None => snap.window_rect,
+                }
+                match bound {
+                    .Some(r) => {
+                        if !rect_contains(r, cx - rx, cy - ry, 10i64) || !rect_contains(r, cx + rx, cy + ry, 10i64) {
+                            issues.push("circle $cx $cy $rx $ry extends outside bounds rect=(${r.left},${r.top})-(${r.right},${r.bottom})")
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            Cmd.Arc { cx, cy, rx, ry, .. } => {
+                let bound: Option<SnapRect> = match snap.content_rect {
+                    .Some(cr) => .Some(cr),
+                    .None => snap.window_rect,
+                }
+                match bound {
+                    .Some(r) => {
+                        if !rect_contains(r, cx, cy, 16i64) || rx > (r.right - r.left) || ry > (r.bottom - r.top) {
+                            issues.push("arc $cx $cy $rx $ry extends outside bounds rect=(${r.left},${r.top})-(${r.right},${r.bottom})")
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            Cmd.Poly { pts } => {
+                let bound: Option<SnapRect> = match snap.content_rect {
+                    .Some(cr) => .Some(cr),
+                    .None => snap.window_rect,
+                }
+                match bound {
+                    .Some(r) => {
+                        let pi = 0u64
+                        let out_of = false
+                        while (pi + 1u64) < pts.len() {
+                            if !rect_contains(r, pts[pi], pts[pi + 1u64], 8i64) {
+                                out_of = true
+                                break
+                            }
+                            pi = pi + 2u64
+                        }
+                        if out_of {
+                            issues.push("poly extends outside bounds rect=(${r.left},${r.top})-(${r.right},${r.bottom})")
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            Cmd.Click { x, y } => {
+                match snap.window_rect {
+                    .Some(wr) => {
+                        if !rect_contains(wr, x, y, 12i64) {
+                            issues.push("click $x $y is outside Window rect=(${wr.left},${wr.top})-(${wr.right},${wr.bottom})")
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            _ => {},
+        }
+        if issues.len() >= 6u64 {
+            break
+        }
+    }
+    VerifyReport { issues: move issues }
+}
+
+// Delta-only UIA snapshot compressor for multi-hop warm sessions.
+// Drops redundant unchanged Controls: lines (~60-95% token reduction on hop 2+ in the same window)
+// while returning the full snapshot whenever the window changed or >=40% of controls changed.
+pub fn compress_ui_snapshot_delta(prev_snap: str, cur_snap: str, prev_win: str, cur_win: str) -> str {
+    if prev_snap.is_empty() || cur_snap.is_empty() || prev_win.is_empty() || prev_win != cur_win {
+        return cur_snap.clone()
+    }
+    if cur_snap.len() < 320u64 {
+        return cur_snap.clone()
+    }
+    if prev_snap == cur_snap {
+        return "Window: \"$cur_win\"\nUI unchanged (all Regions, Content, and #1..#N Controls identical to previous turn — reuse exact #N IDs).\n"
+    }
+    let prev_lines: Vec<str> = Vec.new()
+    for pl in prev_snap.lines() {
+        prev_lines.push(pl.clone())
+    }
+    let out = ""
+    let unchanged_ctrls = 0u64
+    let changed_ctrls = 0u64
+    let saw_controls_hdr = false
+    for cl in cur_snap.lines() {
+        let trimmed = cl.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        if trimmed.starts_with("#") {
+            let found = false
+            for pl in prev_lines {
+                if pl == cl {
+                    found = true
+                    break
+                }
+            }
+            if found {
+                unchanged_ctrls = unchanged_ctrls + 1u64
+            } else {
+                if !saw_controls_hdr {
+                    out.push("Controls (delta — unchanged #N from previous turn remain valid):\n")
+                    saw_controls_hdr = true
+                }
+                out.push("$cl\n")
+                changed_ctrls = changed_ctrls + 1u64
+            }
+        } else if trimmed == "Controls:" {
+            // Delay emitting header unless we actually have changed controls.
+        } else if trimmed.starts_with("Window:") || trimmed.starts_with("Focused:") || trimmed.starts_with("Content:") {
+            out.push("$cl\n")
+        }
+    }
+    if unchanged_ctrls == 0u64 {
+        return cur_snap.clone()
+    }
+    if !saw_controls_hdr {
+        out.push("Controls: ($unchanged_ctrls #N controls unchanged from previous turn — reuse exact #N IDs)\n")
+    } else {
+        out.push("  (+$unchanged_ctrls unchanged #N controls from previous turn still valid; $changed_ctrls updated)\n")
+    }
+    // Only use delta if it saves at least 35% bytes vs full snapshot.
+    if out.len() * 100u64 < cur_snap.len() * 65u64 {
+        out
+    } else {
+        cur_snap.clone()
+    }
+}

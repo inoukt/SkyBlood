@@ -1,0 +1,285 @@
+namespace skyblood
+
+// Capability-aware safety gate for every planned command.
+// Default mode is DryRun: plan and inspect everything, execute nothing.
+@derive(Copy, Eq)
+pub enum Mode {
+    DryRun,
+    Confirm,
+    Live,
+}
+
+@derive(Copy, Eq)
+pub enum Risk {
+    Safe,
+    Confirm,
+    Deny,
+}
+
+pub struct Verdict {
+    pub risk: Risk,
+    pub reason: str,
+}
+
+pub fn mode_str(m: Mode) -> str {
+    match m {
+        Mode.DryRun => "dry-run",
+        Mode.Confirm => "confirm",
+        Mode.Live => "live",
+    }
+}
+
+pub fn parse_mode(s: str) -> Option<Mode> {
+    let low = std.text.ascii_lower_str(s.trim())
+    if low == "dry-run" || low == "dryrun" || low == "dry" {
+        return .Some(Mode.DryRun)
+    }
+    if low == "confirm" || low == "ask" {
+        return .Some(Mode.Confirm)
+    }
+    if low == "live" || low == "auto" {
+        return .Some(Mode.Live)
+    }
+    .None
+}
+
+pub fn risk_tag(r: Risk) -> str {
+    match r {
+        Risk.Safe => "SAFE",
+        Risk.Confirm => "CONFIRM",
+        Risk.Deny => "DENY",
+    }
+}
+
+fn contains_any_hard_deny(low: str) -> Option<str> {
+    if low.contains("rm -rf /") || low.contains("rm -rf ~") || low.contains("rm -rf *") {
+        return .Some("destructive recursive delete")
+    }
+    if low.contains("format c:") || low.contains("format d:") || low.contains("diskpart") || low.contains("cipher /w") {
+        return .Some("disk formatting/wiping command")
+    }
+    if low.contains("del /f /s /q") || low.contains("rd /s /q") || low.contains("remove-item -recurse -force") {
+        return .Some("destructive bulk delete")
+    }
+    if low.contains("reg delete") || low.contains("bcdedit") || low.contains("shutdown /s") || low.contains("shutdown -s") || low.contains("shutdown /r") {
+        return .Some("system registry, boot, or shutdown command")
+    }
+    if low.contains("invoke-expression") || low.contains("| iex") || low.contains("| sh") || low.contains("| bash") {
+        return .Some("remote code execution pipe")
+    }
+    if low.contains("mimikatz") || low.contains("credential") && low.contains("dump") {
+        return .Some("credential dumping pattern")
+    }
+    .None
+}
+
+fn contains_sensitive_text(low: str) -> Option<str> {
+    if low.contains("password") || low.contains("passwd") || low.contains("passcode") || low.contains("mot de passe") {
+        return .Some("looks like credential entry")
+    }
+    if low.contains("api_key") || low.contains("api key") || low.contains("sk-") || low.contains("ghp_") {
+        return .Some("looks like a secret or API key")
+    }
+    if low.contains("credit card") || low.contains("cvv") || low.contains("ssn") || low.contains("carte bancaire") {
+        return .Some("looks like payment or identity data")
+    }
+    if low.contains("delete") || low.contains("supprimer") || low.contains("drop table") || low.contains("sudo ") {
+        return .Some("potentially destructive text")
+    }
+    if low.contains("send") || low.contains("envoyer") || low.contains("purchase") || low.contains("buy now") || low.contains("payer") || low.contains("acheter") || low.contains("transfer") {
+        return .Some("may send, buy, or transfer")
+    }
+    .None
+}
+
+fn check_combo(combo: str) -> Verdict {
+    let low = std.text.ascii_lower_str(combo.trim())
+    if low == "ctrl+alt+del" || low == "ctrl+alt+delete" || low == "win+x" || low == "win+l" {
+        return Verdict { risk: Risk.Deny, reason: "OS security or lock shortcut blocked" }
+    }
+    if low == "alt+f4" || low == "cmd+q" || low == "ctrl+q" || low == "ctrl+shift+q" {
+        return Verdict { risk: Risk.Confirm, reason: "closes window or application" }
+    }
+    if low == "shift+delete" || low == "shift+del" || low == "delete" || low == "ctrl+d" || low == "ctrl+shift+del" || low == "ctrl+shift+delete" {
+        return Verdict { risk: Risk.Confirm, reason: "may permanently delete or clear data" }
+    }
+    if low == "win+r" || low == "ctrl+w" || low == "ctrl+shift+w" {
+        return Verdict { risk: Risk.Confirm, reason: "launches run dialog or closes tab/window" }
+    }
+    if low == "enter" || low == "return" || low == "ctrl+enter" {
+        return Verdict { risk: Risk.Confirm, reason: "submits or sends current input" }
+    }
+    Verdict { risk: Risk.Safe, reason: "standard key combo" }
+}
+
+fn is_alpha_num_u8(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+}
+
+fn has_safe_word(hay_low: str, word_low: str) -> bool {
+    let hb = std.bytes.of_str(hay_low)
+    let wb = std.bytes.of_str(word_low)
+    let hn = hb.len()
+    let wn = wb.len()
+    if wn == 0u64 || wn > hn { return false }
+    let i = 0u64
+    while i + wn <= hn {
+        let ok = true
+        let j = 0u64
+        while j < wn {
+            if hb[i + j] != wb[j] { ok = false; break }
+            j = j + 1u64
+        }
+        if ok {
+            let l_ok = (i == 0u64) || !is_alpha_num_u8(hb[i - 1u64])
+            let r_ok = (i + wn == hn) || !is_alpha_num_u8(hb[i + wn])
+            if l_ok && r_ok { return true }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn is_risky_control_label(label: str) -> bool {
+    let low = std.text.ascii_lower_str(label)
+    has_safe_word(low, "delete") || has_safe_word(low, "remove") || has_safe_word(low, "send")
+        || has_safe_word(low, "pay") || has_safe_word(low, "buy") || has_safe_word(low, "uninstall")
+        || has_safe_word(low, "submit") || has_safe_word(low, "supprimer") || has_safe_word(low, "envoyer")
+        || has_safe_word(low, "payer") || has_safe_word(low, "acheter")
+        || low.contains("désinstaller") || has_safe_word(low, "desinstaller")
+        || has_safe_word(low, "vider")
+}
+
+pub fn evaluate_cmd_with_label(cmd: Cmd, resolved_elem_label: str) -> Verdict {
+    let base = evaluate_cmd(cmd)
+    if base.risk == Risk.Safe {
+        match cmd {
+            Cmd.ClickElement { .. } => {
+                if !resolved_elem_label.is_empty() && is_risky_control_label(resolved_elem_label) {
+                    return Verdict { risk: Risk.Confirm, reason: "control \"$resolved_elem_label\" suggests irreversible action" }
+                }
+            },
+            _ => {},
+        }
+    }
+    base
+}
+
+pub fn evaluate_cmd(cmd: Cmd) -> Verdict {
+    match cmd {
+        Cmd.Scroll { .. } => Verdict { risk: Risk.Safe, reason: "read-only scroll" },
+        Cmd.ScrollElement { .. } => Verdict { risk: Risk.Safe, reason: "read-only element scroll" },
+        Cmd.Move { .. } => Verdict { risk: Risk.Safe, reason: "pointer move only" },
+        Cmd.Drag { .. } => Verdict { risk: Risk.Safe, reason: "pointer drag" },
+        Cmd.Path { .. } => Verdict { risk: Risk.Safe, reason: "smooth pointer curve" },
+        Cmd.Circle { .. } => Verdict { risk: Risk.Safe, reason: "smooth circle/ellipse stroke" },
+        Cmd.Arc { .. } => Verdict { risk: Risk.Safe, reason: "smooth arc curve stroke" },
+        Cmd.Poly { .. } => Verdict { risk: Risk.Safe, reason: "closed polygon stroke" },
+        Cmd.Wait { .. } => Verdict { risk: Risk.Safe, reason: "pause" },
+        Cmd.Say { .. } => Verdict { risk: Risk.Safe, reason: "display message" },
+        Cmd.Done { .. } => Verdict { risk: Risk.Safe, reason: "complete turn" },
+        Cmd.Press { combo } => check_combo(combo),
+        Cmd.TypeText { text } => {
+            let low = std.text.ascii_lower_str(text)
+            match contains_any_hard_deny(low) {
+                .Some(why) => return Verdict { risk: Risk.Deny, reason: why },
+                .None => {},
+            }
+            match contains_sensitive_text(low) {
+                .Some(why) => return Verdict { risk: Risk.Confirm, reason: why },
+                .None => {},
+            }
+            Verdict { risk: Risk.Safe, reason: "plain text entry" }
+        },
+        Cmd.PasteText { text } => {
+            let low = std.text.ascii_lower_str(text)
+            match contains_any_hard_deny(low) {
+                .Some(why) => return Verdict { risk: Risk.Deny, reason: why },
+                .None => {},
+            }
+            match contains_sensitive_text(low) {
+                .Some(why) => return Verdict { risk: Risk.Confirm, reason: why },
+                .None => {},
+            }
+            Verdict { risk: Risk.Safe, reason: "clipboard paste" }
+        },
+        Cmd.ClearField => Verdict { risk: Risk.Safe, reason: "clears focused input field" },
+        Cmd.ClickElement { count, .. } => {
+            if count >= 2i64 {
+                Verdict { risk: Risk.Confirm, reason: "double-click may open or run items" }
+            } else {
+                Verdict { risk: Risk.Safe, reason: "indexed ui element click" }
+            }
+        },
+        Cmd.ClickLabel { label } => {
+            if is_risky_control_label(label) {
+                return Verdict { risk: Risk.Confirm, reason: "label suggests irreversible action" }
+            }
+            Verdict { risk: Risk.Safe, reason: "ui element click" }
+        },
+        Cmd.Click { .. } => Verdict { risk: Risk.Safe, reason: "coordinate click" },
+        Cmd.DoubleClick { .. } => Verdict { risk: Risk.Confirm, reason: "double-click may open or run items" },
+        Cmd.RightClick { .. } => Verdict { risk: Risk.Safe, reason: "context menu" },
+        Cmd.FocusWindow { .. } => Verdict { risk: Risk.Safe, reason: "focuses existing window" },
+        Cmd.WindowAction { .. } => Verdict { risk: Risk.Safe, reason: "positions active window" },
+        Cmd.Observe { .. } => Verdict { risk: Risk.Safe, reason: "re-reads live UI tree" },
+        Cmd.AskHuman { .. } => Verdict { risk: Risk.Safe, reason: "pauses for human credentials or verification" },
+        Cmd.AskChoice { .. } => Verdict { risk: Risk.Safe, reason: "asks user a 10s timed choice with safe auto-default" },
+        Cmd.Remember { .. } => Verdict { risk: Risk.Safe, reason: "stores generic app tip in local memory map" },
+        Cmd.OpenApp { name } => {
+            let low = std.text.ascii_lower_str(name.trim())
+            if low.ends_with(".bat") || low.ends_with(".cmd") || low.ends_with(".ps1")
+                || low.ends_with(".vbs") || low.ends_with(".vbe") || low.ends_with(".js")
+                || low.ends_with(".jse") || low.ends_with(".wsf") || low.ends_with(".hta")
+                || low.ends_with(".scr") || low.ends_with(".reg") || low.ends_with(".msi")
+                || low.starts_with("javascript:") || low.starts_with("vbscript:") || low.starts_with("ms-msdt:") {
+                return Verdict { risk: Risk.Deny, reason: "dangerous script, installer, or URI handler blocked" }
+            }
+            if low == "wt" || low == "wt.exe" || low == "pwsh" || low == "pwsh.exe"
+                || low.contains("powershell") || low.contains("cmd") || low.contains("terminal")
+                || low.contains("regedit") || low.contains("diskmgmt") || low.contains("wscript")
+                || low.contains("cscript") || low.contains("mshta") || low.contains("gpedit")
+                || low.contains("taskkill") || low.contains("shutdown") || low.contains("schtasks") {
+                return Verdict { risk: Risk.Confirm, reason: "opens privileged shell or system tool" }
+            }
+            Verdict { risk: Risk.Safe, reason: "opens application" }
+        },
+    }
+}
+
+pub fn should_prompt_cmd(cmd: Cmd, v: Verdict, mode: Mode) -> bool {
+    match mode {
+        Mode.DryRun => false,
+        Mode.Confirm => should_prompt(v, mode),
+        Mode.Live => {
+            // In explicit Live mode, allow plain `press enter` / `press return` without modal spam,
+            // while keeping Confirm prompts active for ctrl+enter, deletes, passwords, sends, and shells.
+            match cmd {
+                Cmd.Press { combo } => {
+                    let low = std.text.ascii_lower_str(combo.trim())
+                    if low == "enter" || low == "return" {
+                        return false
+                    }
+                    should_prompt(v, mode)
+                },
+                _ => should_prompt(v, mode),
+            }
+        },
+    }
+}
+
+pub fn should_prompt(v: Verdict, mode: Mode) -> bool {
+    match mode {
+        Mode.DryRun => false,
+        Mode.Confirm => match v.risk {
+            Risk.Safe => false,
+            Risk.Confirm => true,
+            Risk.Deny => false,
+        },
+        Mode.Live => match v.risk {
+            Risk.Safe => false,
+            Risk.Confirm => true,
+            Risk.Deny => false,
+        },
+    }
+}

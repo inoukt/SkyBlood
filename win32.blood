@@ -1,0 +1,368 @@
+namespace skyblood
+
+// Explicit FFI boundary for native Windows actions and the Win32 GUI.
+// Pure Blood modules never touch raw pointers; all desktop control goes
+// through Win32Bridge (only invoked in --native mode or skyblood gui).
+pub extern service Win32Bridge {
+    fn init_dpi() = "sb_win_init_dpi"
+    fn reset_stop() = "sb_win_reset_stop"
+    fn esc_down() -> i32 = "sb_win_esc_down"
+    fn soft_stop() -> i32 = "sb_win_soft_stop"
+    fn stop_reason() -> i32 = "sb_win_stop_reason"
+    fn is_hung() -> i32 = "sb_win_is_hung"
+    fn target_uipi_blocked() -> i32 = "sb_win_target_uipi_blocked"
+    fn knob_drag(cx: i32, cy: i32, delta_y: i32) -> i32 = "sb_win_knob_drag"
+    fn cli_guard_start() = "sb_cli_guard_start"
+    fn cli_guard_stop() = "sb_cli_guard_stop"
+    fn sleep_ms(ms: i32) = "sb_win_sleep"
+    fn wait_settle(max_ms: i32) -> i32 = "sb_win_wait_settle"
+    fn screen_size_packed() -> i64 = "sb_win_screen_size"
+    fn cursor_pos_packed() -> i64 = "sb_win_cursor_pos"
+    fn active_window_raw(mut buf: [u8]) -> u64 = "sb_win_active_window"
+    fn exe_dir_raw(mut buf: [u8]) -> u64 = "sb_win_exe_dir"
+    fn ui_snapshot_raw(mut buf: [u8]) -> u64 = "sb_win_ui_snapshot"
+    fn visual_hash() -> u64 = "sb_win_window_visual_hash"
+    fn list_windows_raw(mut buf: [u8]) -> u64 = "sb_win_list_windows"
+    fn focus_window_raw(query: [u8]) -> i32 = "sb_win_focus_window"
+    fn window_action_raw(action: [u8]) -> i32 = "sb_win_window_action"
+    fn open_app_raw(name: [u8]) -> i32 = "sb_win_open_app"
+    fn move_xy(x: i32, y: i32) -> i32 = "sb_win_move"
+    fn drag_xy(x1: i32, y1: i32, x2: i32, y2: i32, steps: i32) -> i32 = "sb_win_drag"
+    fn path_str_raw(pts: [u8]) -> i32 = "sb_win_path_str"
+    fn arc_xy(cx: i32, cy: i32, rx: i32, ry: i32, a1: i32, a2: i32) -> i32 = "sb_win_arc"
+    fn poly_str_raw(pts: [u8]) -> i32 = "sb_win_poly_str"
+    fn paste_svg_raw(svg: [u8], w: i32, h: i32) -> i32 = "sb_win_paste_svg"
+    fn draw_svg_raw(svg: [u8], cl: i32, ct: i32, cr: i32, cb: i32) -> i32 = "sb_win_draw_svg"
+    fn draw_svg_ex_raw(svg: [u8], cl: i32, ct: i32, cr: i32, cb: i32, additive: i32) -> i32 = "sb_win_draw_svg_ex"
+    fn canvas_has_art(cl: i32, ct: i32, cr: i32, cb: i32) -> i32 = "sb_win_canvas_has_art"
+    fn click_xy(x: i32, y: i32, button: i32, count: i32) -> i32 = "sb_win_click"
+    fn click_element(id: i32, button: i32, count: i32) -> i32 = "sb_win_click_element"
+    fn scroll_element(id: i32, dx: i32, dy: i32) -> i32 = "sb_win_scroll_element"
+    fn click_label_raw(label: [u8]) -> i32 = "sb_win_click_label"
+    fn scroll_delta(dx: i32, dy: i32) -> i32 = "sb_win_scroll"
+    fn type_text_raw(text: [u8]) -> i32 = "sb_win_type_text"
+    fn paste_text_raw(text: [u8]) -> i32 = "sb_win_paste_text"
+    fn press_combo_raw(combo: [u8]) -> i32 = "sb_win_press_combo"
+    fn capture_bmp_raw(path: [u8], max_edge: i32) -> i32 = "sb_win_capture_bmp"
+    fn capture_window_png_raw(path: [u8], max_edge: i32) -> i32 = "sb_win_capture_window_png"
+    fn capture_rect_png_raw(path: [u8], cl: i32, ct: i32, cr: i32, cb: i32, max_edge: i32) -> i32 = "sb_win_capture_rect_png"
+    fn live_palette_hex_raw(mut buf: [u8]) -> u64 = "sb_win_live_palette_hex"
+    fn paint_image_raw(path: [u8], cl: i32, ct: i32, cr: i32, cb: i32) -> i32 = "sb_win_paint_image"
+    fn stitch_moodboard_raw(paths: [u8], out_path: [u8], max_edge: i32) -> i32 = "sb_win_stitch_moodboard"
+    fn audio_analyze_wav_raw(path: [u8], mut out_buf: [u8]) -> i32 = "sb_audio_analyze_wav"
+    fn midi_write_score_raw(spec: [u8], out_path: [u8]) -> i32 = "sb_midi_write_score"
+
+    fn gui_open(width: i32, height: i32) -> i32 = "sb_gui_open"
+    fn gui_set_controls(backend_idx: i32, mode_idx: i32, native_flag: i32) = "sb_gui_set_controls"
+    fn gui_set_ui_prefs(mini: i32, pinned: i32, vtrig: i32, vtts: i32) = "sb_gui_set_ui_prefs"
+    fn gui_get_ui_prefs() -> i32 = "sb_gui_get_ui_prefs"
+    fn gui_get_persistent() -> i32 = "sb_gui_get_persistent"
+    fn gui_set_persistent(on: i32) = "sb_gui_set_persistent"
+    fn gui_set_persist_pass(pass: i32) = "sb_gui_set_persist_pass"
+    fn gui_set_busy(busy: i32) = "sb_gui_set_busy"
+    fn gui_check_pause() -> i32 = "sb_gui_check_pause"
+    fn gui_pause_for_human_raw(reason: [u8]) -> i32 = "sb_gui_pause_for_human"
+    fn gui_take_redirect_raw(mut buf: [u8]) -> u64 = "sb_gui_take_redirect"
+    fn gui_get_backend() -> i32 = "sb_gui_get_backend"
+    fn gui_get_mode() -> i32 = "sb_gui_get_mode"
+    fn gui_get_native() -> i32 = "sb_gui_get_native"
+    fn gui_get_model_raw(mut buf: [u8]) -> u64 = "sb_gui_get_model"
+    fn gui_set_model_raw(text: [u8]) = "sb_gui_set_model"
+    fn gui_set_last_tokens(pass_tok: i64, total_tok: i64) = "sb_gui_set_last_tokens"
+    fn gui_poll() -> i32 = "sb_gui_poll"
+    fn gui_take_input_raw(mut buf: [u8]) -> u64 = "sb_gui_take_input"
+    fn gui_append_log_raw(text: [u8]) = "sb_gui_append_log"
+    fn gui_clear_log() = "sb_gui_clear_log"
+    fn gui_set_status_raw(text: [u8]) = "sb_gui_set_status"
+    fn gui_set_reasoning_raw(active: i32, text: [u8]) = "sb_gui_set_reasoning"
+    fn gui_speak_thought_raw(text: [u8]) = "sb_gui_speak_thought"
+    fn gui_notify_done_raw(state: i32, text: [u8]) = "sb_gui_notify_done"
+    fn gui_confirm_raw(text: [u8]) -> i32 = "sb_gui_confirm"
+    fn gui_choice_timeout_raw(q: [u8], a: [u8], b: [u8], seconds: i32) -> i32 = "sb_gui_choice_timeout"
+    fn gui_close() = "sb_gui_close"
+}
+
+fn unpack_hi(v: i64) -> i64 {
+    v >> 32i64
+}
+
+fn unpack_lo(v: i64) -> i64 {
+    let low = v & 0xFFFFFFFFi64
+    if low >= 0x80000000i64 { low - 0x100000000i64 } else { low }
+}
+
+pub fn win_screen_size() -> (i64, i64) needs { Win32Bridge } {
+    let p = Win32Bridge.screen_size_packed()
+    (unpack_hi(p), unpack_lo(p))
+}
+
+pub fn win_cursor_pos() -> (i64, i64) needs { Win32Bridge } {
+    let p = Win32Bridge.cursor_pos_packed()
+    (unpack_hi(p), unpack_lo(p))
+}
+
+pub fn win_active_window() -> str needs { Win32Bridge } {
+    let buf: Vec<u8> = Vec.filled(512u64, 0u8)
+    let n = Win32Bridge.active_window_raw(mut buf.items.slice_mut(0u64, 512u64))
+    if n == 0u64 {
+        return ""
+    }
+    let slice = buf.view_of()[0u64..n]
+    try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        _ => "",
+    }
+}
+
+pub fn win_exe_dir() -> str needs { Win32Bridge } {
+    let buf: Vec<u8> = Vec.filled(512u64, 0u8)
+    let n = Win32Bridge.exe_dir_raw(mut buf.items.slice_mut(0u64, 512u64))
+    if n == 0u64 {
+        return "."
+    }
+    let slice = buf.view_of()[0u64..n]
+    try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        _ => ".",
+    }
+}
+
+pub fn win_ui_snapshot() -> str needs { Win32Bridge } {
+    let buf: Vec<u8> = Vec.filled(10240u64, 0u8)
+    let n = Win32Bridge.ui_snapshot_raw(mut buf.items.slice_mut(0u64, 10240u64))
+    if n == 0u64 {
+        return ""
+    }
+    let slice = buf.view_of()[0u64..n]
+    try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        _ => "",
+    }
+}
+
+pub fn win_list_windows() -> str needs { Win32Bridge } {
+    let buf: Vec<u8> = Vec.filled(2048u64, 0u8)
+    let n = Win32Bridge.list_windows_raw(mut buf.items.slice_mut(0u64, 2048u64))
+    if n == 0u64 {
+        return ""
+    }
+    let slice = buf.view_of()[0u64..n]
+    try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        _ => "",
+    }
+}
+
+pub fn win_focus_window(query: str) -> i32 needs { Win32Bridge } {
+    let b = std.bytes.of_str(query)
+    Win32Bridge.focus_window_raw(b.view_of())
+}
+
+pub fn win_window_action(action: str) -> i32 needs { Win32Bridge } {
+    let b = std.bytes.of_str(action)
+    Win32Bridge.window_action_raw(b.view_of())
+}
+
+pub fn win_open_app(name: str) -> i32 needs { Win32Bridge } {
+    let b = std.bytes.of_str(name)
+    Win32Bridge.open_app_raw(b.view_of())
+}
+
+pub fn win_click_label(label: str) -> i32 needs { Win32Bridge } {
+    let b = std.bytes.of_str(label)
+    Win32Bridge.click_label_raw(b.view_of())
+}
+
+pub fn win_type_text(text: str) -> i32 needs { Win32Bridge } {
+    let b = std.bytes.of_str(text)
+    Win32Bridge.type_text_raw(b.view_of())
+}
+
+pub fn win_paste_text(text: str) -> i32 needs { Win32Bridge } {
+    let b = std.bytes.of_str(text)
+    Win32Bridge.paste_text_raw(b.view_of())
+}
+
+pub fn win_press_combo(combo: str) -> i32 needs { Win32Bridge } {
+    let b = std.bytes.of_str(combo)
+    Win32Bridge.press_combo_raw(b.view_of())
+}
+
+pub fn win_path_str(pts: str) -> i32 needs { Win32Bridge } {
+    let b = std.bytes.of_str(pts)
+    Win32Bridge.path_str_raw(b.view_of())
+}
+
+pub fn win_poly_str(pts: str) -> i32 needs { Win32Bridge } {
+    let b = std.bytes.of_str(pts)
+    Win32Bridge.poly_str_raw(b.view_of())
+}
+
+pub fn win_paste_svg(svg: str, w: i32, h: i32) -> i32 needs { Win32Bridge } {
+    let b = std.bytes.of_str(svg)
+    Win32Bridge.paste_svg_raw(b.view_of(), w, h)
+}
+
+pub fn win_draw_svg(svg: str, cl: i32, ct: i32, cr: i32, cb: i32) -> i32 needs { Win32Bridge } {
+    let b = std.bytes.of_str(svg)
+    Win32Bridge.draw_svg_raw(b.view_of(), cl, ct, cr, cb)
+}
+
+pub fn win_draw_svg_ex(svg: str, cl: i32, ct: i32, cr: i32, cb: i32, additive: bool) -> i32 needs { Win32Bridge } {
+    let b = std.bytes.of_str(svg)
+    Win32Bridge.draw_svg_ex_raw(b.view_of(), cl, ct, cr, cb, if additive { 1i32 } else { 0i32 })
+}
+
+pub fn win_capture_bmp(path: str, max_edge: i32) -> i32 needs { Win32Bridge } {
+    let b = std.bytes.of_str(path)
+    Win32Bridge.capture_bmp_raw(b.view_of(), max_edge)
+}
+
+pub fn win_capture_window_png(path: str, max_edge: i32) -> i32 needs { Win32Bridge } {
+    let b = std.bytes.of_str(path)
+    Win32Bridge.capture_window_png_raw(b.view_of(), max_edge)
+}
+
+pub fn win_capture_rect_png(path: str, cl: i32, ct: i32, cr: i32, cb: i32, max_edge: i32) -> i32 needs { Win32Bridge } {
+    let b = std.bytes.of_str(path)
+    Win32Bridge.capture_rect_png_raw(b.view_of(), cl, ct, cr, cb, max_edge)
+}
+
+pub fn win_paint_image(path: str, cl: i32, ct: i32, cr: i32, cb: i32) -> i32 needs { Win32Bridge } {
+    let b = std.bytes.of_str(path)
+    Win32Bridge.paint_image_raw(b.view_of(), cl, ct, cr, cb)
+}
+
+pub fn win_stitch_moodboard(paths_pipe: str, out_path: str, max_edge: i32) -> i32 needs { Win32Bridge } {
+    let bp = std.bytes.of_str(paths_pipe)
+    let bo = std.bytes.of_str(out_path)
+    Win32Bridge.stitch_moodboard_raw(bp.view_of(), bo.view_of(), max_edge)
+}
+
+pub fn win_audio_analyze_wav(path: str) -> str needs { Win32Bridge } {
+    let bp = std.bytes.of_str(path)
+    let buf: Vec<u8> = Vec.filled(512u64, 0u8)
+    let n = Win32Bridge.audio_analyze_wav_raw(bp.view_of(), mut buf.items.slice_mut(0u64, 512u64))
+    if n <= 0i32 {
+        return ""
+    }
+    let slice = buf.view_of()[0u64..n.to_u64()]
+    try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        _ => "",
+    }
+}
+
+pub fn win_midi_write_score(spec: str, out_path: str) -> i32 needs { Win32Bridge } {
+    let bs = std.bytes.of_str(spec)
+    let bo = std.bytes.of_str(out_path)
+    Win32Bridge.midi_write_score_raw(bs.view_of(), bo.view_of())
+}
+
+pub fn win_live_palette_hex() -> str needs { Win32Bridge } {
+    let buf: Vec<u8> = Vec.filled(320u64, 0u8)
+    let n = Win32Bridge.live_palette_hex_raw(mut buf.items.slice_mut(0u64, 320u64))
+    if n == 0u64 {
+        return ""
+    }
+    let slice = buf.view_of()[0u64..n]
+    try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        _ => "",
+    }
+}
+
+pub fn gui_append_log(text: str) needs { Win32Bridge } {
+    let b = std.bytes.of_str(text)
+    Win32Bridge.gui_append_log_raw(b.view_of())
+}
+
+pub fn gui_set_status(text: str) needs { Win32Bridge } {
+    let b = std.bytes.of_str(text)
+    Win32Bridge.gui_set_status_raw(b.view_of())
+}
+
+pub fn gui_set_reasoning(active: bool, text: str) needs { Win32Bridge } {
+    let b = std.bytes.of_str(text)
+    Win32Bridge.gui_set_reasoning_raw(if active { 1i32 } else { 0i32 }, b.view_of())
+}
+
+pub fn gui_speak_thought(text: str) needs { Win32Bridge } {
+    let b = std.bytes.of_str(text)
+    Win32Bridge.gui_speak_thought_raw(b.view_of())
+}
+
+pub fn gui_notify_done(state: i32, text: str) needs { Win32Bridge } {
+    let b = std.bytes.of_str(text)
+    Win32Bridge.gui_notify_done_raw(state, b.view_of())
+}
+
+pub fn gui_confirm(text: str) -> bool needs { Win32Bridge } {
+    let b = std.bytes.of_str(text)
+    Win32Bridge.gui_confirm_raw(b.view_of()) != 0i32
+}
+
+pub fn gui_choice_timeout(question: str, opt_a: str, opt_b: str, seconds: i32) -> i32 needs { Win32Bridge } {
+    let qb = std.bytes.of_str(question)
+    let ab = std.bytes.of_str(opt_a)
+    let bb = std.bytes.of_str(opt_b)
+    Win32Bridge.gui_choice_timeout_raw(qb.view_of(), ab.view_of(), bb.view_of(), seconds)
+}
+
+pub fn gui_take_input() -> str needs { Win32Bridge } {
+    let buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+    let n = Win32Bridge.gui_take_input_raw(mut buf.items.slice_mut(0u64, 4096u64))
+    if n == 0u64 {
+        return ""
+    }
+    let slice = buf.view_of()[0u64..n]
+    try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        _ => "",
+    }
+}
+
+pub fn gui_take_redirect() -> str needs { Win32Bridge } {
+    let buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+    let n = Win32Bridge.gui_take_redirect_raw(mut buf.items.slice_mut(0u64, 4096u64))
+    if n == 0u64 {
+        return ""
+    }
+    let slice = buf.view_of()[0u64..n]
+    try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        _ => "",
+    }
+}
+
+pub fn gui_get_model() -> str needs { Win32Bridge } {
+    let buf: Vec<u8> = Vec.filled(128u64, 0u8)
+    let n = Win32Bridge.gui_get_model_raw(mut buf.items.slice_mut(0u64, 128u64))
+    if n == 0u64 {
+        return ""
+    }
+    let slice = buf.view_of()[0u64..n]
+    try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        _ => "",
+    }
+}
+
+pub fn gui_set_model(model: str) needs { Win32Bridge } {
+    let b = std.bytes.of_str(model)
+    Win32Bridge.gui_set_model_raw(b.view_of())
+}
+
+pub fn gui_pause_for_human(reason: str) -> i32 needs { Win32Bridge } {
+    let b = std.bytes.of_str(reason)
+    Win32Bridge.gui_pause_for_human_raw(b.view_of())
+}

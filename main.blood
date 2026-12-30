@@ -1,0 +1,781 @@
+namespace skyblood
+
+// SkyBlood: Blood computer-agent brain with Codex, Claude, agy, Demo backends,
+// native Win32 actions (--native), screen capture, text mode (default), and Win32 GUI.
+
+fn print_banner() needs { std.sys.Stdio } {
+    print_out("SkyBlood v0.6.0 (Blood)\n")
+    print_out("Safety-gated controller: UIA live states, scroll #N, clipboard-safe paste, auto-hide GUI.\n\n")
+}
+
+fn print_help() needs { std.sys.Stdio } {
+    print_banner()
+    print_out("Usage:\n")
+    print_out("  skyblood doctor\n")
+    print_out("  skyblood windows\n")
+    print_out("  skyblood inspect\n")
+    print_out("  skyblood hints\n")
+    print_out("  skyblood learn <App Name>\n")
+    print_out("  skyblood capture [output.bmp]\n")
+    print_out("  skyblood ask [--backend auto|agy|codex|claude|demo] [--model NAME] [--mode dry-run|confirm|live] [--native] <request...>\n")
+    print_out("  skyblood chat [--backend ...] [--model NAME] [--mode ...] [--native]\n")
+    print_out("  skyblood gui [--backend ...] [--model NAME] [--mode ...] [--native]\n")
+    print_out("  skyblood demo\n")
+    print_out("  skyblood help\n\n")
+    print_out("In text chat mode:\n")
+    print_out("  /doctor                   show detected backends & screen info\n")
+    print_out("  /backend <name>           switch backend (auto, agy, codex, claude, demo)\n")
+    print_out("  /model <name|default>     override model for agy/codex/claude\n")
+    print_out("  /mode <dry-run|confirm|live>\n")
+    print_out("  /native <on|off>          toggle real Win32 actions (hold Esc to stop)\n")
+    print_out("  /capture [path.bmp]       save downscaled desktop screenshot\n")
+    print_out("  /windows                  list visible open windows (state + size)\n")
+    print_out("  /inspect                  dump live UI Automation text tree (no screenshot)\n")
+    print_out("  /hints                    show cached per-app automation hints\n")
+    print_out("  /learn [App Name]         research & cache automation rules for an app\n")
+    print_out("  /state                    show active window / desktop state\n")
+    print_out("  /history                  show past turns\n")
+    print_out("  /help                     show slash commands\n")
+    print_out("  /exit                     quit\n")
+}
+
+fn format_doctor() -> str needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
+    let out = "Backend check:\n"
+    let all = probe_all()
+    for info in all {
+        let state = if info.available { "READY  " } else { "MISSING" }
+        let name = backend_name(info.kind)
+        out.push("  [$state] $name")
+        if !info.path.is_empty() {
+            out.push(" -> ${info.path}")
+        }
+        out.push("\n           ${info.note}\n")
+    }
+    let auto_pick = resolve_backend(BackendKind.Auto)
+    let sz = win_screen_size()
+    let win = win_active_window()
+    out.push("\nDefault auto backend: ${backend_name(auto_pick)}\n")
+    out.push("Native Win32: READY (screen ${sz.0}x${sz.1}, active=\"$win\")\n")
+    out
+}
+
+fn print_doctor() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Win32Bridge } {
+    print_out(format_doctor())
+}
+
+fn format_state(s: Session) -> str needs { Win32Bridge } {
+    let base = "State [${target_str(s.target)}|${mode_str(s.mode)}]: app=\"${s.desktop.active_app}\" cursor=(${s.desktop.cursor_x},${s.desktop.cursor_y}) scroll_y=${s.desktop.scroll_y} run=${s.desktop.actions_run} blocked=${s.desktop.actions_blocked}"
+    match s.target {
+        ExecTarget.Native => {
+            let sz = win_screen_size()
+            let win = win_active_window()
+            let cur = win_cursor_pos()
+            "$base | win=\"$win\" screen=${sz.0}x${sz.1} real_cursor=(${cur.0},${cur.1})"
+        },
+        ExecTarget.Sim => base,
+    }
+}
+
+fn print_state(s: Session) needs { std.sys.Stdio, Win32Bridge } {
+    print_out("${format_state(s)}\n")
+}
+
+fn default_capture_path() -> str needs { std.sys.Env } {
+    let tmp = try { std.os.env("TEMP")? } catch { _ => "." }
+    std.path.join(tmp, "skyblood-capture.bmp")
+}
+
+fn run_capture(path_arg: str) -> (bool, str) needs { std.sys.Env, Win32Bridge } {
+    let path = if path_arg.trim().is_empty() { default_capture_path() } else { path_arg.trim() }
+    let rc = win_capture_bmp(path, 1280i32)
+    if rc == 0i32 {
+        (true, "Saved screenshot -> $path (max edge 1280)")
+    } else {
+        (false, "Screenshot failed (code $rc)")
+    }
+}
+
+fn parse_flags_and_rest(args: Vec<str>, start: u64) -> (BackendKind, Mode, str, ExecTarget, Vec<str>) {
+    let backend = BackendKind.Auto
+    let mode = Mode.DryRun
+    let model = ""
+    let target = ExecTarget.Sim
+    let rest: Vec<str> = Vec.new()
+    let i = start
+    while i < args.len() {
+        let a = args[i]
+        if (a == "--backend" || a == "-b") && (i + 1u64) < args.len() {
+            match parse_backend(args[i + 1u64]) {
+                .Some(b) => backend = b,
+                .None => {},
+            }
+            i = i + 2u64
+        } else if (a == "--mode" || a == "-m") && (i + 1u64) < args.len() {
+            match parse_mode(args[i + 1u64]) {
+                .Some(m) => mode = m,
+                .None => {},
+            }
+            i = i + 2u64
+        } else if a == "--model" && (i + 1u64) < args.len() {
+            model = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--native" || a == "-n" {
+            target = ExecTarget.Native
+            i = i + 1u64
+        } else if a == "--sim" {
+            target = ExecTarget.Sim
+            i = i + 1u64
+        } else {
+            rest.push(a.clone())
+            i = i + 1u64
+        }
+    }
+    (backend, mode, model, target, move rest)
+}
+
+fn backend_to_idx(b: BackendKind) -> i32 {
+    match b {
+        BackendKind.Auto => 0i32,
+        BackendKind.Agy => 1i32,
+        BackendKind.Codex => 2i32,
+        BackendKind.Claude => 3i32,
+        BackendKind.Demo => 4i32,
+    }
+}
+
+fn idx_to_backend(idx: i32) -> BackendKind {
+    if idx == 1i32 { return BackendKind.Agy }
+    if idx == 2i32 { return BackendKind.Codex }
+    if idx == 3i32 { return BackendKind.Claude }
+    if idx == 4i32 { return BackendKind.Demo }
+    BackendKind.Auto
+}
+
+fn mode_to_idx(m: Mode) -> i32 {
+    match m {
+        Mode.DryRun => 0i32,
+        Mode.Confirm => 1i32,
+        Mode.Live => 2i32,
+    }
+}
+
+fn idx_to_mode(idx: i32) -> Mode {
+    if idx == 1i32 { return Mode.Confirm }
+    if idx == 2i32 { return Mode.Live }
+    Mode.DryRun
+}
+
+fn sync_session_from_gui(mut s: Session) needs { Win32Bridge } {
+    s.backend = idx_to_backend(Win32Bridge.gui_get_backend())
+    s.mode = idx_to_mode(Win32Bridge.gui_get_mode())
+    s.target = if Win32Bridge.gui_get_native() != 0i32 { ExecTarget.Native } else { ExecTarget.Sim }
+    s.model = gui_get_model()
+    let ui_bits = Win32Bridge.gui_get_ui_prefs()
+    s.vision_mode = ((ui_bits >> 6i32) & 3i32).to_i64()
+    s.prefer_no_login = ((ui_bits >> 9i32) & 1i32) != 0i32
+}
+
+// Persistent UI/chat preferences (non-secret: no API keys ever stored here).
+@derive(std.Json)
+pub struct AppPrefs {
+    pub backend: str = "auto",
+    pub model: str = "",
+    pub mode: str = "dry-run",
+    pub target: str = "sim",
+    pub mini: bool = false,
+    pub pinned: bool = false,
+    pub voice_trigger: i64 = 0i64,
+    pub voice_tts: i64 = 0i64,
+    pub vision_mode: i64 = 0i64,
+    pub persistent: bool = false,
+    pub prefer_no_login: bool = true,
+}
+
+fn prefs_path() -> str needs { std.sys.Env, Win32Bridge } {
+    let custom = try { std.os.env("SKYBLOOD_PREFS")? } catch { _ => "" }
+    if !custom.is_empty() {
+        return custom
+    }
+    std.path.join(win_exe_dir(), "skyblood-prefs.json")
+}
+
+pub fn load_prefs() -> AppPrefs needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
+    let text = try { std.sys.Fs.read_text(prefs_path())? } catch { _ => return AppPrefs {} }
+    try {
+        std.json.decode<AppPrefs>(text)?
+    } catch {
+        _ => AppPrefs {},
+    }
+}
+
+pub fn save_prefs_ex(s: Session, mini: bool, pinned: bool, vtrig: i64, vtts: i64, persistent: bool) needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
+    let p = AppPrefs {
+        backend: backend_name(s.backend),
+        model: s.model.clone(),
+        mode: mode_str(s.mode),
+        target: target_str(s.target),
+        mini: mini,
+        pinned: pinned,
+        voice_trigger: vtrig,
+        voice_tts: vtts,
+        vision_mode: s.vision_mode,
+        persistent: persistent,
+        prefer_no_login: s.prefer_no_login,
+    }
+    let text = std.json.encode(p)
+    try { std.sys.write_text(prefs_path(), text)? } catch { _ => {} }
+}
+
+pub fn save_prefs(s: Session) needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
+    let bits = Win32Bridge.gui_get_ui_prefs()
+    let mini = (bits & 1i32) != 0i32
+    let pinned = ((bits >> 1i32) & 1i32) != 0i32
+    let vtrig = ((bits >> 2i32) & 3i32).to_i64()
+    let vtts = ((bits >> 4i32) & 3i32).to_i64()
+    let persistent = ((bits >> 8i32) & 1i32) != 0i32
+    save_prefs_ex(s, mini, pinned, vtrig, vtts, persistent)
+}
+
+fn apply_prefs_to_session(mut s: Session, p: AppPrefs) {
+    match parse_backend(p.backend) {
+        .Some(b) => s.backend = b,
+        .None => {},
+    }
+    if !p.model.is_empty() {
+        s.model = p.model.clone()
+    }
+    match parse_mode(p.mode) {
+        .Some(m) => s.mode = m,
+        .None => {},
+    }
+    let tl = std.text.ascii_lower_str(p.target.trim())
+    if tl == "native" {
+        s.target = ExecTarget.Native
+    } else {
+        s.target = ExecTarget.Sim
+    }
+    s.vision_mode = p.vision_mode
+    s.prefer_no_login = p.prefer_no_login
+}
+
+fn format_elapsed_short(ms: u64) -> str {
+    if ms < 1000u64 {
+        return "${ms}ms"
+    }
+    let secs = ms / 1000u64
+    let tenths = (ms % 1000u64) / 100u64
+    "${secs}.${tenths}s"
+}
+
+fn summarize_turn_done(rec: TurnRecord, session_tokens: u64) -> (i32, str) needs { Win32Bridge } {
+    let dur = format_elapsed_short(rec.elapsed_ms)
+    let tok = format_tokens_pair(rec.total_tokens, session_tokens)
+    let meta = "$dur · $tok"
+    if !rec.error.is_empty() {
+        return (3i32, "Failed ($meta) — ${rec.error}")
+    }
+    let stopped = false
+    let failed = 0u64
+    let ok = 0u64
+    let done_msg = ""
+    for st in rec.steps {
+        if st.status == ExecStatus.StoppedEsc {
+            stopped = true
+        } else if st.status == ExecStatus.Failed {
+            failed = failed + 1u64
+        } else if st.status == ExecStatus.Executed || st.status == ExecStatus.DryRun {
+            ok = ok + 1u64
+        }
+        if st.cmd_text.starts_with("done ") {
+            done_msg = unquote(st.cmd_text[5u64..st.cmd_text.len()].trim())
+        }
+    }
+    let sr = Win32Bridge.stop_reason()
+    if stopped || sr != 0i32 {
+        if sr == 3i32 {
+            return (2i32, "Stopped ($meta) — manual mouse move (>100px) after $ok step(s)")
+        } else if sr == 2i32 {
+            return (2i32, "Stopped cleanly after current move [Q] ($meta, $ok step(s))")
+        } else if sr == 1i32 {
+            return (2i32, "Killed immediately [K] ($meta, $ok step(s))")
+        }
+        return (2i32, "Stopped ($meta) — aborted after $ok step(s)")
+    }
+    if failed > 0u64 {
+        return (3i32, "Finished with $failed failed step(s) ($meta)")
+    }
+    if !done_msg.is_empty() {
+        return (1i32, "✓ Done ($meta) — $done_msg")
+    }
+    (1i32, "✓ Done ($meta) — $ok step(s) completed")
+}
+
+fn format_gui_status(s: Session) -> str needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
+    let scr = win_screen_size()
+    let b = backend_name(resolve_backend(s.backend))
+    let m = if s.model.is_empty() { "default" } else { s.model.clone() }
+    let tok_part = if s.session_tokens > 0u64 { "  |  tot ${format_tok_num(s.session_tokens)} tok" } else { "" }
+    "Ready  |  $b ($m)  |  ${mode_str(s.mode)}  |  ${target_str(s.target)}  |  ${s.desktop.actions_run} ok, ${s.desktop.actions_blocked} blocked$tok_part  |  ${scr.0}x${scr.1}"
+}
+
+fn run_gui(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, use_saved: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, Win32Bridge } {
+    let s = new_session(backend, mode)
+    let loaded_prefs = load_prefs()
+    if use_saved {
+        apply_prefs_to_session(mut s, loaded_prefs)
+    }
+    if !model.is_empty() {
+        s.model = model.clone()
+    }
+    if !use_saved {
+        s.target = target
+    }
+
+    if Win32Bridge.gui_open(1040i32, 690i32) != 0i32 {
+        print_out("Failed to open SkyBlood GUI window.\n")
+        close_session(move s)
+        return 1u8
+    }
+    let init_native = if s.target == ExecTarget.Native { 1i32 } else { 0i32 }
+    Win32Bridge.gui_set_controls(backend_to_idx(s.backend), mode_to_idx(s.mode), init_native)
+    gui_set_model(s.model)
+    if use_saved {
+        let m_i = if loaded_prefs.mini { 1i32 } else { 0i32 }
+        let p_i = if loaded_prefs.pinned { 1i32 } else { 0i32 }
+        let vt_i = loaded_prefs.voice_trigger.to_i32()
+        let pers_i = if loaded_prefs.persistent { 1i32 } else { 0i32 }
+        let nl_i = if loaded_prefs.prefer_no_login { 1i32 } else { 0i32 }
+        let vtts_vis = (loaded_prefs.voice_tts.to_i32() & 3i32) | ((loaded_prefs.vision_mode.to_i32() & 3i32) << 8i32) | (pers_i << 10i32) | (nl_i << 11i32)
+        Win32Bridge.gui_set_ui_prefs(m_i, p_i, vt_i, vtts_vis)
+    }
+    merge_seed_hints_once()
+    let st_hints = load_hints()
+    let scr = win_screen_size()
+    gui_append_log("SkyBlood v0.6.0 — Blood Computer-Agent Brain\n")
+    gui_append_log("  [READY] Display ${scr.0}x${scr.1} | Backend: ${backend_name(s.backend)} -> ${backend_name(resolve_backend(s.backend))} | Mode: ${mode_str(s.mode)} | Cached app hints: ${st_hints.hints.len()}\n")
+    gui_append_log("  note: Click Doctor for full CLI paths, Inspect for live UI tree, or Pin to stay on top during runs.\n")
+    gui_set_status("Warming planner worker...")
+    let warmed = warm_session(mut s)
+    if warmed {
+        gui_append_log("Planner worker pre-warmed (agy stream-json ready).\n\n")
+    } else {
+        gui_append_log("\n")
+    }
+    gui_set_status(format_gui_status(s))
+
+    while true {
+        let ev = Win32Bridge.gui_poll()
+        if ev == 0i32 {
+            save_prefs(s)
+            break
+        } else if ev == 6i32 {
+            sync_session_from_gui(mut s)
+            save_prefs(s)
+            gui_set_status(format_gui_status(s))
+        } else if ev == 2i32 {
+            gui_append_log("${format_doctor()}\n")
+            gui_set_status(format_gui_status(s))
+        } else if ev == 7i32 {
+            gui_append_log("Open windows:\n${win_list_windows()}\n${win_ui_snapshot()}\n")
+            gui_set_status(format_gui_status(s))
+        } else if ev == 8i32 {
+            let st = load_hints()
+            gui_append_log("${format_memory_map(st)}\n")
+            gui_set_status(format_gui_status(s))
+        } else if ev == 3i32 {
+            Win32Bridge.gui_set_busy(1i32)
+            sync_session_from_gui(mut s)
+            let saved_target = s.target
+            let saved_backend = s.backend
+            let saved_mode = s.mode
+            s.target = ExecTarget.Sim
+            s.backend = BackendKind.Demo
+            s.mode = Mode.Confirm
+            gui_append_log("> [demo] scroll down | browser search | rm -rf /\n")
+            let demo_opts = ExecOpts { ask_user: false, gui_mode: true }
+            let r1 = run_turn_with(mut s, "scroll down", demo_opts)
+            gui_append_log(format_turn_summary(r1))
+            let r2 = run_turn_with(mut s, "open browser and search for blood language", demo_opts)
+            gui_append_log(format_turn_summary(r2))
+            let r3 = run_turn_with(mut s, "rm -rf /", demo_opts)
+            gui_append_log(format_turn_summary(r3))
+            gui_append_log("\n")
+            s.target = saved_target
+            s.backend = saved_backend
+            s.mode = saved_mode
+            Win32Bridge.gui_set_busy(0i32)
+            gui_set_status(format_gui_status(s))
+            gui_notify_done(1i32, "✓ Done — Demo completed (3 turns)")
+        } else if ev == 4i32 {
+            let cap = run_capture("")
+            gui_append_log("${cap.1}\n\n")
+            gui_set_status(format_gui_status(s))
+        } else if ev == 5i32 {
+            Win32Bridge.gui_clear_log()
+            gui_set_status(format_gui_status(s))
+        } else if ev == 1i32 {
+            sync_session_from_gui(mut s)
+            let req = gui_take_input().trim()
+            if !req.is_empty() {
+                Win32Bridge.gui_set_persist_pass(0i32)
+                Win32Bridge.gui_set_busy(1i32)
+                gui_append_log("> $req\n")
+                let pass_no = 1i32
+                let last_done_code = 1i32
+                let last_done_msg = "✓ Done"
+                while true {
+                    let is_pers = Win32Bridge.gui_get_persistent() != 0i32
+                    Win32Bridge.gui_set_persist_pass(if is_pers { pass_no } else { 0i32 })
+                    let status_prefix = if is_pers { "∞ Persistent #$pass_no — " } else { "" }
+                    gui_set_status("${status_prefix}Working via ${backend_name(resolve_backend(s.backend))} (${target_str(s.target)}|${mode_str(s.mode)})... [Space] Pause  [Q] Stop move  [K] Kill  [Esc] Stop")
+                    let rec = run_turn_with(mut s, req.clone(), ExecOpts { ask_user: true, gui_mode: true, persist_followup: pass_no > 1i32 })
+                    Win32Bridge.gui_set_last_tokens(rec.total_tokens.to_i64(), s.session_tokens.to_i64())
+                    let done_info = summarize_turn_done(rec, s.session_tokens)
+                    last_done_code = done_info.0
+                    last_done_msg = done_info.1.clone()
+                    gui_append_log("${format_turn_summary_totals(rec, s.session_tokens)}")
+                    gui_append_log("${done_info.1}\n\n")
+                    if is_pers {
+                        gui_set_status("∞ Pass #$pass_no · ${format_tokens_pair(rec.total_tokens, s.session_tokens)}")
+                    }
+                    let user_stopped = done_info.0 == 2i32 || Win32Bridge.esc_down() != 0i32 || Win32Bridge.soft_stop() != 0i32 || Win32Bridge.stop_reason() != 0i32
+                    if user_stopped || Win32Bridge.gui_get_persistent() == 0i32 || !rec.error.is_empty() {
+                        break
+                    }
+                    // Interruptible breather before next persistent pass (respects Space pause, Q, K, Mouse >100px, or turning Persistent OFF)
+                    gui_set_status("∞ Pass #$pass_no done (${format_tokens_pair(rec.total_tokens, s.session_tokens)}) — next in 1.5s... [Space] Pause  [Q] Stop  [K] Kill")
+                    Win32Bridge.sleep_ms(1500i32)
+                    let prc = Win32Bridge.gui_check_pause()
+                    if prc == -1i32 || Win32Bridge.esc_down() != 0i32 || Win32Bridge.soft_stop() != 0i32 || Win32Bridge.stop_reason() != 0i32 || Win32Bridge.gui_get_persistent() == 0i32 {
+                        last_done_code = 2i32
+                        last_done_msg = "Stopped persistent mode after pass #$pass_no (${format_tokens_pair(rec.total_tokens, s.session_tokens)})"
+                        break
+                    }
+                    pass_no = pass_no + 1i32
+                }
+                Win32Bridge.gui_set_persist_pass(0i32)
+                Win32Bridge.gui_set_busy(0i32)
+                gui_set_status(format_gui_status(s))
+                gui_notify_done(last_done_code, last_done_msg)
+            }
+        }
+    }
+    close_session(move s)
+    Win32Bridge.gui_close()
+    0u8
+}
+
+fn run_chat(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, use_saved: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, Win32Bridge } {
+    let s = new_session(backend, mode)
+    if use_saved {
+        apply_prefs_to_session(mut s, load_prefs())
+    }
+    if !model.is_empty() {
+        s.model = model.clone()
+    }
+    if !use_saved {
+        s.target = target
+    }
+    let resolved = resolve_backend(s.backend)
+    print_banner()
+    print_out("Text chat ready (backend=${backend_name(s.backend)} -> ${backend_name(resolved)}, mode=${mode_str(s.mode)}, target=${target_str(s.target)}).\n")
+    print_out("Type /help, /native on, /capture, or /exit.\n\n")
+    let reader = std.io.StdinLineReader.new(std.io.Options.bounded(16384u64))
+    while true {
+        print_out("skyblood [${backend_name(s.backend)}|${mode_str(s.mode)}|${target_str(s.target)}]> ")
+        let line_opt = try {
+            reader.next_line()?
+        } catch {
+            _ => .None,
+        }
+        let line = match line_opt {
+            .Some(l) => l.trim(),
+            .None => break,
+        }
+        if line.is_empty() {
+            continue
+        }
+        if line == "/exit" || line == "/quit" || line == "exit" || line == "quit" {
+            break
+        } else if line == "/help" {
+            print_help()
+        } else if line == "/doctor" {
+            print_doctor()
+        } else if line == "/state" {
+            print_state(s)
+        } else if line == "/windows" {
+            print_out("Open windows:\n${win_list_windows()}")
+        } else if line == "/inspect" {
+            print_out("${win_ui_snapshot()}\n")
+        } else if line == "/hints" {
+            let st = load_hints()
+            print_out(format_memory_map(st))
+        } else if line == "/learn" || line.starts_with("/learn ") {
+            let app = if line.len() > 7u64 { line[7u64..line.len()].trim() } else { "" }
+            let res = research_app(mut s, app)
+            print_out("${res.1}\n")
+        } else if line == "/capture" || line.starts_with("/capture ") {
+            let p = if line.len() > 9u64 { line[9u64..line.len()].trim() } else { "" }
+            let res = run_capture(p)
+            print_out("${res.1}\n")
+        } else if line == "/history" {
+            if s.history.is_empty() {
+                print_out("(no turns yet)\n")
+            } else {
+                let idx = 1u64
+                for h in s.history {
+                    print_out("$idx. ${h.request} [${h.backend_used}, ${h.steps.len()} steps]\n")
+                    idx = idx + 1u64
+                }
+            }
+        } else if line.starts_with("/backend ") {
+            let arg = line[9u64..line.len()].trim()
+            match parse_backend(arg) {
+                .Some(b) => {
+                    s.backend = b
+                    save_prefs(s)
+                    let r = resolve_backend(b)
+                    print_out("Switched backend to ${backend_name(b)} (resolves to ${backend_name(r)})\n")
+                },
+                .None => print_out("Unknown backend '$arg'. Use: auto, agy, codex, claude, demo\n"),
+            }
+        } else if line.starts_with("/model ") {
+            let arg = line[7u64..line.len()].trim()
+            if arg == "default" || arg == "auto" {
+                s.model = ""
+                save_prefs(s)
+                print_out("Cleared model override (using CLI default)\n")
+            } else {
+                s.model = arg.clone()
+                save_prefs(s)
+                print_out("Set model override to '$arg'\n")
+            }
+        } else if line.starts_with("/mode ") {
+            let arg = line[6u64..line.len()].trim()
+            match parse_mode(arg) {
+                .Some(m) => {
+                    s.mode = m
+                    save_prefs(s)
+                    print_out("Switched mode to ${mode_str(m)}\n")
+                },
+                .None => print_out("Unknown mode '$arg'. Use: dry-run, confirm, live\n"),
+            }
+        } else if line.starts_with("/nologin ") {
+            let arg = std.text.ascii_lower_str(line[9u64..line.len()].trim())
+            if arg == "on" || arg == "true" || arg == "1" {
+                s.prefer_no_login = true
+                save_prefs(s)
+                print_out("No-Login website favoritism ON (default).\n")
+            } else if arg == "off" || arg == "false" || arg == "0" {
+                s.prefer_no_login = false
+                save_prefs(s)
+                print_out("No-Login website favoritism OFF.\n")
+            } else {
+                print_out("Use: /nologin on or /nologin off\n")
+            }
+        } else if line.starts_with("/native ") {
+            let arg = std.text.ascii_lower_str(line[8u64..line.len()].trim())
+            if arg == "on" || arg == "true" || arg == "1" {
+                s.target = ExecTarget.Native
+                save_prefs(s)
+                print_out("Native Win32 executor ON (hold Esc to stop any running action).\n")
+            } else if arg == "off" || arg == "false" || arg == "0" || arg == "sim" {
+                s.target = ExecTarget.Sim
+                save_prefs(s)
+                print_out("Native Win32 executor OFF (simulated desktop).\n")
+            } else {
+                print_out("Use: /native on or /native off\n")
+            }
+        } else {
+            let show_guard = s.target == ExecTarget.Native && s.mode != Mode.DryRun
+            if show_guard { Win32Bridge.cli_guard_start() }
+            let rec = run_turn(mut s, line, true)
+            if show_guard { Win32Bridge.cli_guard_stop() }
+            print_out(format_turn(rec))
+        }
+    }
+    close_session(move s)
+    print_out("Bye.\n")
+}
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, Win32Bridge } {
+    if args.is_empty() {
+        print_help()
+        print_out("\n")
+        print_doctor()
+        return 0u8
+    }
+    let cmd = std.text.ascii_lower_str(args[0u64].trim())
+    if cmd == "hints" || cmd == "gui" || cmd == "ask" || cmd == "chat" {
+        merge_seed_hints_once()
+    }
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        print_help()
+        return 0u8
+    }
+    if cmd == "doctor" || cmd == "status" {
+        print_doctor()
+        return 0u8
+    }
+    if cmd == "windows" || cmd == "wins" {
+        print_out("Open windows:\n${win_list_windows()}")
+        return 0u8
+    }
+    if cmd == "inspect" || cmd == "ui-tree" || cmd == "tree" {
+        print_out(win_ui_snapshot())
+        return 0u8
+    }
+    if cmd == "hints" {
+        let st = load_hints()
+        print_out(format_memory_map(st))
+        return 0u8
+    }
+    if cmd == "learn" || cmd == "research" {
+        let parsed = parse_flags_and_rest(args, 1u64)
+        let app = std.text.join(parsed.4, " ")
+        let s = new_session(parsed.0, parsed.1)
+        s.model = parsed.2
+        let res = research_app(mut s, app)
+        print_out("${res.1}\n")
+        close_session(move s)
+        return if res.0 { 0u8 } else { 1u8 }
+    }
+    if cmd == "capture" || cmd == "screenshot" {
+        let p = if args.len() > 1u64 { args[1u64].clone() } else { "" }
+        let res = run_capture(p)
+        print_out("${res.1}\n")
+        return if res.0 { 0u8 } else { 1u8 }
+    }
+    if cmd == "audio-stats" {
+        if args.len() < 2u64 {
+            print_out("Usage: skyblood audio-stats <file.wav>\n")
+            return 2u8
+        }
+        let stats = win_audio_analyze_wav(args[1u64])
+        if stats.is_empty() {
+            print_out("Could not analyze WAV (missing or unsupported format): ${args[1u64]}\n")
+            return 1u8
+        }
+        print_out("$stats\n")
+        return 0u8
+    }
+    if cmd == "midi-write" {
+        if args.len() < 3u64 {
+            print_out("Usage: skyblood midi-write \"bpm=120;C4:0:1:90,E4:1:1:90\" <out.mid>\n")
+            return 2u8
+        }
+        let n = win_midi_write_score(args[1u64], args[2u64])
+        if n <= 0i32 {
+            print_out("midi-write failed (rc=$n)\n")
+            return 1u8
+        }
+        print_out("Wrote $n note(s) -> ${args[2u64]}\n")
+        return 0u8
+    }
+    if cmd == "moodboard" {
+        if args.len() < 3u64 {
+            print_out("Usage: skyblood moodboard <img1|img2|...> <out.jpg>\n")
+            return 2u8
+        }
+        let rc = win_stitch_moodboard(args[1u64], args[2u64], 768i32)
+        if rc == 0i32 {
+            print_out("Saved moodboard -> ${args[2u64]}\n")
+            return 0u8
+        }
+        print_out("Moodboard failed (rc=$rc)\n")
+        return 1u8
+    }
+    if cmd == "paint-image" {
+        if args.len() < 2u64 {
+            print_out("Usage: skyblood paint-image <path-to-image>\n")
+            return 2u8
+        }
+        let snap = win_ui_snapshot()
+        let parsed = parse_snapshot(snap)
+        let cr = match parsed.content_rect {
+            .Some(r) => r,
+            .None => {
+                print_out("No Paint Content: rect found in active window.\n")
+                return 1u8
+            },
+        }
+        let rc = win_paint_image(args[1u64], cr.left.to_i32(), cr.top.to_i32(), cr.right.to_i32(), cr.bottom.to_i32())
+        print_out("paint-image rc=$rc\n")
+        return if rc == 0i32 { 0u8 } else { 1u8 }
+    }
+    if cmd == "demo" {
+        let s = new_session(BackendKind.Demo, Mode.Confirm)
+        print_out("Running offline demo turn...\n")
+        let r1 = run_turn(mut s, "scroll down", false)
+        print_out(format_turn(r1))
+        let r2 = run_turn(mut s, "open browser and search for blood language", false)
+        print_out(format_turn(r2))
+        let r3 = run_turn(mut s, "rm -rf /", false)
+        print_out(format_turn(r3))
+        print_state(s)
+        close_session(move s)
+        return 0u8
+    }
+    if cmd == "gui" || cmd == "ui" {
+        let parsed = parse_flags_and_rest(args, 1u64)
+        let use_saved = args.len() == 1u64
+        return run_gui(parsed.0, parsed.1, parsed.2, parsed.3, use_saved)
+    }
+    if cmd == "ask" {
+        let parsed = parse_flags_and_rest(args, 1u64)
+        if parsed.4.is_empty() {
+            print_out("Usage: skyblood ask [--backend ...] [--model NAME] [--mode ...] [--native] <request>\n")
+            return 2u8
+        }
+        let req = std.text.join(parsed.4, " ")
+        let s = new_session(parsed.0, parsed.1)
+        s.model = parsed.2
+        s.target = parsed.3
+        let show_guard = s.target == ExecTarget.Native && s.mode != Mode.DryRun
+        if show_guard {
+            print_out("[LIVE] HUD overlay + cursor ring active — press K / Q / Esc to stop!\n")
+            Win32Bridge.cli_guard_start()
+        }
+        let rec = run_turn(mut s, req, true)
+        if show_guard { Win32Bridge.cli_guard_stop() }
+        print_out(format_turn(rec))
+        close_session(move s)
+        if !rec.error.is_empty() {
+            return 1u8
+        }
+        return 0u8
+    }
+    if cmd == "chat" {
+        let parsed = parse_flags_and_rest(args, 1u64)
+        let use_saved = args.len() == 1u64
+        run_chat(parsed.0, parsed.1, parsed.2, parsed.3, use_saved)
+        return 0u8
+    }
+    // Convenience: treat unknown first token as a direct request
+    let parsed = parse_flags_and_rest(args, 0u64)
+    let req = std.text.join(parsed.4, " ")
+    let s = new_session(parsed.0, parsed.1)
+    s.model = parsed.2
+    s.target = parsed.3
+    let show_guard = s.target == ExecTarget.Native && s.mode != Mode.DryRun
+    if show_guard {
+        print_out("[LIVE] HUD overlay + cursor ring active — press K / Q / Esc to stop!\n")
+        Win32Bridge.cli_guard_start()
+    }
+    let rec = run_turn(mut s, req, true)
+    if show_guard { Win32Bridge.cli_guard_stop() }
+    print_out(format_turn(rec))
+    close_session(move s)
+    if !rec.error.is_empty() {
+        return 1u8
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Win32Bridge } {
+        Win32Bridge.init_dpi()
+        let args = std.os.args()
+        run_cli(args)
+    }
+}

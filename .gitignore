@@ -1,8 +1,22 @@
+# Blood build cache & intermediates
+.blood/
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/skyblood
+
 # Runtime and user-specific files
 app-hints.json
 skyblood-prefs.json
 skyblood-vision.jpg
 skyblood.log
-
-# Local backups
 *.bak
+
+# Local shortcuts & demo artifacts
+SkyBlood.lnk
+x_post_drafts.txt
+*.mid
+skyblood_arch.*

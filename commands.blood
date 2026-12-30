@@ -1,0 +1,784 @@
+namespace skyblood
+
+// Structured action grammar inspired by Freefall/Skydive.
+// Every model reply is reduced to one command per line before safety gating.
+@derive(Copy, Eq)
+pub enum ScrollDir {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+@derive(Eq)
+pub enum Cmd {
+    Click { x: i64, y: i64 },
+    DoubleClick { x: i64, y: i64 },
+    RightClick { x: i64, y: i64 },
+    Move { x: i64, y: i64 },
+    Drag { x1: i64, y1: i64, x2: i64, y2: i64 },
+    Path { pts: Vec<i64> },
+    Circle { cx: i64, cy: i64, rx: i64, ry: i64 },
+    Arc { cx: i64, cy: i64, rx: i64, ry: i64, a1: i64, a2: i64 },
+    Poly { pts: Vec<i64> },
+    ClickElement { id: i64, button: i64, count: i64 },
+    ClickLabel { label: str },
+    TypeText { text: str },
+    PasteText { text: str },
+    ClearField,
+    Press { combo: str },
+    Scroll { dir: ScrollDir, amount: i64 },
+    ScrollElement { id: i64, dir: ScrollDir, amount: i64 },
+    OpenApp { name: str },
+    FocusWindow { title: str },
+    WindowAction { action: str },
+    Observe { reason: str },
+    AskHuman { reason: str },
+    AskChoice { question: str, opt_a: str, opt_b: str },
+    Remember { lesson: str },
+    Wait { ms: i64 },
+    Say { message: str },
+    Done { summary: str },
+}
+
+pub struct ParseError {
+    pub line: str,
+    pub reason: str,
+}
+
+pub fn scroll_dir_str(d: ScrollDir) -> str {
+    match d {
+        ScrollDir.Up => "up",
+        ScrollDir.Down => "down",
+        ScrollDir.Left => "left",
+        ScrollDir.Right => "right",
+    }
+}
+
+pub fn format_cmd(cmd: Cmd) -> str {
+    match cmd {
+        Cmd.Click { x, y } => "click $x $y",
+        Cmd.DoubleClick { x, y } => "double-click $x $y",
+        Cmd.RightClick { x, y } => "right-click $x $y",
+        Cmd.Move { x, y } => "move $x $y",
+        Cmd.Drag { x1, y1, x2, y2 } => "drag $x1 $y1 $x2 $y2",
+        Cmd.Path { pts } => {
+            let out = "path"
+            for v in pts {
+                out.push(" $v")
+            }
+            out
+        },
+        Cmd.Circle { cx, cy, rx, ry } => {
+            if rx == ry { "circle $cx $cy $rx" } else { "circle $cx $cy $rx $ry" }
+        },
+        Cmd.Arc { cx, cy, rx, ry, a1, a2 } => "arc $cx $cy $rx $ry $a1 $a2",
+        Cmd.Poly { pts } => {
+            let out = "poly"
+            for v in pts {
+                out.push(" $v")
+            }
+            out
+        },
+        Cmd.ClickElement { id, button, count } => {
+            if button == 1i64 {
+                "right-click #$id"
+            } else if count >= 2i64 {
+                "double-click #$id"
+            } else {
+                "click #$id"
+            }
+        },
+        Cmd.ClickLabel { label } => "click \"$label\"",
+        Cmd.TypeText { text } => "type \"$text\"",
+        Cmd.PasteText { text } => "paste \"$text\"",
+        Cmd.ClearField => "clear",
+        Cmd.Press { combo } => "press $combo",
+        Cmd.Scroll { dir, amount } => "scroll ${scroll_dir_str(dir)} $amount",
+        Cmd.ScrollElement { id, dir, amount } => "scroll #$id ${scroll_dir_str(dir)} $amount",
+        Cmd.OpenApp { name } => "open \"$name\"",
+        Cmd.FocusWindow { title } => "focus \"$title\"",
+        Cmd.WindowAction { action } => "window $action",
+        Cmd.Observe { reason } => if reason.is_empty() { "observe" } else { "observe \"$reason\"" },
+        Cmd.AskHuman { reason } => if reason.is_empty() { "ask-human" } else { "ask-human \"$reason\"" },
+        Cmd.AskChoice { question, opt_a, opt_b } => "ask-choice \"$question\" \"$opt_a\" \"$opt_b\"",
+        Cmd.Remember { lesson } => "remember \"$lesson\"",
+        Cmd.Wait { ms } => "wait $ms",
+        Cmd.Say { message } => "say \"$message\"",
+        Cmd.Done { summary } => "done \"$summary\"",
+    }
+}
+
+pub fn unquote(raw: str) -> str {
+    let t = raw.trim()
+    let n = t.len()
+    if n >= 2u64 {
+        let first = t.byte(0u64)
+        let last = t.byte(n - 1u64)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            return t[1u64..(n - 1u64)].clone()
+        }
+    }
+    t
+}
+
+pub fn parse_i64_or(s: str, fallback: i64) -> i64 {
+    try {
+        std.num.parse_i64(s.trim())?
+    } catch {
+        _ => fallback,
+    }
+}
+
+fn first_space(s: str) -> Option<u64> {
+    try {
+        let i = s.find(" ")?
+        .Some(i)
+    } catch {
+        _ => .None,
+    }
+}
+
+fn split_verb(line: str) -> (str, str) {
+    match first_space(line) {
+        .Some(i) => (
+            std.text.ascii_lower_str(line[0u64..i].clone()),
+            line[(i + 1u64)..line.len()].trim(),
+        ),
+        .None => (std.text.ascii_lower_str(line), ""),
+    }
+}
+
+fn parse_pair_xy(rest: str) -> Option<(i64, i64)> {
+    let cleaned = rest.replace(",", " ")
+    let raw_parts = cleaned.split(" ")
+    let nums: Vec<i64> = Vec.new()
+    for p in raw_parts {
+        let t = p.trim()
+        if !t.is_empty() {
+            try {
+                let v = std.num.parse_i64(t)?
+                nums.push(v)
+            } catch {
+                _ => return .None,
+            }
+        }
+    }
+    if nums.len() == 2u64 {
+        return .Some((nums[0u64], nums[1u64]))
+    }
+    .None
+}
+
+fn parse_quad_xy(rest: str) -> Option<(i64, i64, i64, i64)> {
+    let cleaned = rest.replace(",", " ").replace("->", " ").replace(" to ", " ")
+    let raw_parts = cleaned.split(" ")
+    let nums: Vec<i64> = Vec.new()
+    for p in raw_parts {
+        let t = p.trim()
+        if !t.is_empty() {
+            try {
+                let v = std.num.parse_i64(t)?
+                nums.push(v)
+            } catch {
+                _ => return .None,
+            }
+        }
+    }
+    if nums.len() == 4u64 {
+        return .Some((nums[0u64], nums[1u64], nums[2u64], nums[3u64]))
+    }
+    .None
+}
+
+fn parse_elem_id(rest: str) -> Option<i64> {
+    let t = rest.trim()
+    if !t.starts_with("#") || t.len() < 2u64 {
+        return .None
+    }
+    try {
+        let id = std.num.parse_i64(t[1u64..t.len()].trim())?
+        if id >= 1i64 && id <= 128i64 { .Some(id) } else { .None }
+    } catch {
+        _ => .None,
+    }
+}
+
+fn parse_scroll_dir(token: str) -> Option<ScrollDir> {
+    let low = std.text.ascii_lower_str(token.trim())
+    if low == "up" {
+        return .Some(ScrollDir.Up)
+    }
+    if low == "down" {
+        return .Some(ScrollDir.Down)
+    }
+    if low == "left" {
+        return .Some(ScrollDir.Left)
+    }
+    if low == "right" {
+        return .Some(ScrollDir.Right)
+    }
+    .None
+}
+
+pub fn parse_line(raw: str) -> Option<Cmd> fails { ParseError } {
+    let line = raw.trim()
+    if line.is_empty() {
+        return .None
+    }
+    // Skip markdown fences, bullet prefixes, and comments
+    if line.starts_with("```") || line.starts_with("#") || line.starts_with("//") {
+        return .None
+    }
+    let body = if line.starts_with("- ") || line.starts_with("* ") {
+        line[2u64..line.len()].trim()
+    } else {
+        line
+    }
+    if body.is_empty() {
+        return .None
+    }
+
+    let pair = split_verb(body)
+    let verb = pair.0
+    let rest = pair.1
+
+    if verb == "click" {
+        if rest.is_empty() {
+            fail ParseError { line: body, reason: "click needs #id, x y, or \"label\"" }
+        }
+        match parse_elem_id(rest) {
+            .Some(id) => return .Some(Cmd.ClickElement { id: id, button: 0i64, count: 1i64 }),
+            .None => {},
+        }
+        match parse_pair_xy(rest) {
+            .Some(xy) => return .Some(Cmd.Click { x: xy.0, y: xy.1 }),
+            .None => return .Some(Cmd.ClickLabel { label: unquote(rest) }),
+        }
+    }
+    if verb == "double-click" || verb == "doubleclick" || verb == "dblclick" {
+        match parse_elem_id(rest) {
+            .Some(id) => return .Some(Cmd.ClickElement { id: id, button: 0i64, count: 2i64 }),
+            .None => {},
+        }
+        match parse_pair_xy(rest) {
+            .Some(xy) => return .Some(Cmd.DoubleClick { x: xy.0, y: xy.1 }),
+            .None => fail ParseError { line: body, reason: "double-click needs #id or x y" },
+        }
+    }
+    if verb == "right-click" || verb == "rightclick" {
+        match parse_elem_id(rest) {
+            .Some(id) => return .Some(Cmd.ClickElement { id: id, button: 1i64, count: 1i64 }),
+            .None => {},
+        }
+        match parse_pair_xy(rest) {
+            .Some(xy) => return .Some(Cmd.RightClick { x: xy.0, y: xy.1 }),
+            .None => fail ParseError { line: body, reason: "right-click needs #id or x y" },
+        }
+    }
+    if verb == "move" {
+        match parse_pair_xy(rest) {
+            .Some(xy) => return .Some(Cmd.Move { x: xy.0, y: xy.1 }),
+            .None => fail ParseError { line: body, reason: "move needs x y" },
+        }
+    }
+    if verb == "drag" || verb == "stroke" {
+        match parse_quad_xy(rest) {
+            .Some(q) => return .Some(Cmd.Drag { x1: q.0, y1: q.1, x2: q.2, y2: q.3 }),
+            .None => fail ParseError { line: body, reason: "drag needs x1 y1 x2 y2" },
+        }
+    }
+    if verb == "path" || verb == "curve" || verb == "polyline" {
+        let cleaned = rest.replace(",", " ")
+        let raw_toks = cleaned.split(" ")
+        let nums: Vec<i64> = Vec.new()
+        for t in raw_toks {
+            let s = t.trim()
+            if !s.is_empty() {
+                let v = try { std.num.parse_i64(s)? } catch { _ => fail ParseError { line: body, reason: "path expects integer x y pairs" } }
+                nums.push(v)
+            }
+        }
+        if nums.len() < 4u64 || (nums.len() % 2u64) != 0u64 || nums.len() > 64u64 {
+            fail ParseError { line: body, reason: "path needs 2..32 x y coordinate pairs" }
+        }
+        return .Some(Cmd.Path { pts: move nums })
+    }
+    if verb == "circle" || verb == "ellipse" || verb == "oval" {
+        let cleaned = rest.replace(",", " ")
+        let raw_toks = cleaned.split(" ")
+        let nums: Vec<i64> = Vec.new()
+        for t in raw_toks {
+            let s = t.trim()
+            if !s.is_empty() {
+                let v = try { std.num.parse_i64(s)? } catch { _ => fail ParseError { line: body, reason: "circle expects integer cx cy r [ry]" } }
+                nums.push(v)
+            }
+        }
+        if nums.len() == 3u64 {
+            return .Some(Cmd.Circle { cx: nums[0u64], cy: nums[1u64], rx: nums[2u64], ry: nums[2u64] })
+        }
+        if nums.len() == 4u64 {
+            return .Some(Cmd.Circle { cx: nums[0u64], cy: nums[1u64], rx: nums[2u64], ry: nums[3u64] })
+        }
+        fail ParseError { line: body, reason: "circle needs cx cy r (or cx cy rx ry)" }
+    }
+    if verb == "arc" {
+        let cleaned = rest.replace(",", " ")
+        let raw_toks = cleaned.split(" ")
+        let nums: Vec<i64> = Vec.new()
+        for t in raw_toks {
+            let s = t.trim()
+            if !s.is_empty() {
+                let v = try { std.num.parse_i64(s)? } catch { _ => fail ParseError { line: body, reason: "arc expects integer cx cy rx ry a1 a2" } }
+                nums.push(v)
+            }
+        }
+        if nums.len() == 5u64 {
+            return .Some(Cmd.Arc { cx: nums[0u64], cy: nums[1u64], rx: nums[2u64], ry: nums[2u64], a1: nums[3u64], a2: nums[4u64] })
+        }
+        if nums.len() == 6u64 {
+            return .Some(Cmd.Arc { cx: nums[0u64], cy: nums[1u64], rx: nums[2u64], ry: nums[3u64], a1: nums[4u64], a2: nums[5u64] })
+        }
+        fail ParseError { line: body, reason: "arc needs cx cy rx ry start_deg end_deg" }
+    }
+    if verb == "poly" || verb == "polygon" {
+        let cleaned = rest.replace(",", " ")
+        let raw_toks = cleaned.split(" ")
+        let nums: Vec<i64> = Vec.new()
+        for t in raw_toks {
+            let s = t.trim()
+            if !s.is_empty() {
+                let v = try { std.num.parse_i64(s)? } catch { _ => fail ParseError { line: body, reason: "poly expects integer x y pairs" } }
+                nums.push(v)
+            }
+        }
+        if nums.len() < 6u64 || (nums.len() % 2u64) != 0u64 || nums.len() > 64u64 {
+            fail ParseError { line: body, reason: "poly needs 3..32 x y coordinate pairs" }
+        }
+        return .Some(Cmd.Poly { pts: move nums })
+    }
+    if verb == "type" {
+        if rest.is_empty() {
+            fail ParseError { line: body, reason: "type needs text" }
+        }
+        return .Some(Cmd.TypeText { text: unquote(rest) })
+    }
+    if verb == "paste" {
+        if rest.is_empty() {
+            fail ParseError { line: body, reason: "paste needs text" }
+        }
+        return .Some(Cmd.PasteText { text: unquote(rest) })
+    }
+    if verb == "clear" || verb == "clear-field" {
+        return .Some(Cmd.ClearField)
+    }
+    if verb == "press" || verb == "hotkey" || verb == "key" {
+        if rest.is_empty() {
+            fail ParseError { line: body, reason: "press needs a key combo" }
+        }
+        return .Some(Cmd.Press { combo: std.text.ascii_lower_str(unquote(rest)) })
+    }
+    if verb == "scroll" {
+        let sp = split_verb(rest)
+        let first_tok = sp.0
+        let tail = sp.1
+        match parse_elem_id(first_tok) {
+            .Some(id) => {
+                let sp2 = split_verb(tail)
+                match parse_scroll_dir(sp2.0) {
+                    .Some(d) => {
+                        let amt = if sp2.1.is_empty() { 3i64 } else { parse_i64_or(sp2.1, 3i64) }
+                        let clamped = std.num.clamp(amt, 1i64, 50i64)
+                        return .Some(Cmd.ScrollElement { id: id, dir: d, amount: clamped })
+                    },
+                    .None => fail ParseError { line: body, reason: "scroll #id needs up|down|left|right [amount]" },
+                }
+            },
+            .None => {},
+        }
+        match parse_scroll_dir(first_tok) {
+            .Some(d) => {
+                let amt = if tail.is_empty() { 3i64 } else { parse_i64_or(tail, 3i64) }
+                let clamped = std.num.clamp(amt, 1i64, 50i64)
+                return .Some(Cmd.Scroll { dir: d, amount: clamped })
+            },
+            .None => fail ParseError { line: body, reason: "scroll needs up|down|left|right [amount]" },
+        }
+    }
+    if verb == "open" || verb == "launch" {
+        if rest.is_empty() {
+            fail ParseError { line: body, reason: "open needs an app name" }
+        }
+        return .Some(Cmd.OpenApp { name: unquote(rest) })
+    }
+    if verb == "focus" || verb == "switch" || verb == "activate" {
+        if rest.is_empty() {
+            fail ParseError { line: body, reason: "focus needs a window title" }
+        }
+        return .Some(Cmd.FocusWindow { title: unquote(rest) })
+    }
+    if verb == "window" || verb == "win" {
+        let sub = split_verb(rest)
+        if sub.0 == "focus" || sub.0 == "activate" || sub.0 == "switch" {
+            if !sub.1.is_empty() {
+                return .Some(Cmd.FocusWindow { title: unquote(sub.1) })
+            }
+        }
+        if sub.0 == "open" || sub.0 == "launch" {
+            if !sub.1.is_empty() {
+                return .Some(Cmd.OpenApp { name: unquote(sub.1) })
+            }
+        }
+        let act = std.text.ascii_lower_str(unquote(rest))
+        if act == "maximize" || act == "max" || act == "minimize" || act == "min" || act == "restore" || act == "left" || act == "right" || act == "center" {
+            return .Some(Cmd.WindowAction { action: act })
+        }
+        fail ParseError { line: body, reason: "window needs maximize|minimize|restore|left|right|center" }
+    }
+    if verb == "observe" || verb == "reobserve" || verb == "inspect" {
+        return .Some(Cmd.Observe { reason: unquote(rest) })
+    }
+    if verb == "ask-human" || verb == "ask_human" || verb == "pause-user" || verb == "human" {
+        return .Some(Cmd.AskHuman { reason: unquote(rest) })
+    }
+    if verb == "ask-choice" || verb == "ask_choice" || verb == "choice" {
+        let qparts = rest.split("\"")
+        if qparts.len() >= 6u64 {
+            return .Some(Cmd.AskChoice {
+                question: qparts[1u64].trim(),
+                opt_a: qparts[3u64].trim(),
+                opt_b: qparts[5u64].trim(),
+            })
+        }
+        let bar = rest.split("|")
+        if bar.len() >= 3u64 {
+            return .Some(Cmd.AskChoice {
+                question: unquote(bar[0u64].trim()),
+                opt_a: unquote(bar[1u64].trim()),
+                opt_b: unquote(bar[2u64].trim()),
+            })
+        }
+        fail ParseError { line: body, reason: "ask-choice needs \"Question\" \"Default\" \"Alternative\"" }
+    }
+    if verb == "remember" || verb == "learn-note" || verb == "memo" {
+        let lesson = unquote(rest).trim()
+        if lesson.is_empty() {
+            return .None
+        }
+        return .Some(Cmd.Remember { lesson: lesson })
+    }
+    if verb == "wait" || verb == "sleep" {
+        let ms = if rest.is_empty() { 500i64 } else { parse_i64_or(rest, 500i64) }
+        return .Some(Cmd.Wait { ms: std.num.clamp(ms, 0i64, 10000i64) })
+    }
+    if verb == "say" {
+        return .Some(Cmd.Say { message: unquote(rest) })
+    }
+    if verb == "done" {
+        return .Some(Cmd.Done { summary: unquote(rest) })
+    }
+
+    fail ParseError { line: body, reason: "unknown command verb" }
+}
+
+pub struct ParsedPlan {
+    pub cmds: Vec<Cmd>,
+    pub skipped: Vec<str>,
+}
+
+pub fn parse_plan(text: str) -> ParsedPlan {
+    let cmds: Vec<Cmd> = Vec.new()
+    let skipped: Vec<str> = Vec.new()
+    let lines = text.lines()
+    let in_fence = false
+    let saw_cmd_fence = false
+    for raw in lines {
+        let t = raw.trim()
+        if t.starts_with("```") {
+            in_fence = !in_fence
+            if in_fence {
+                saw_cmd_fence = true
+            }
+            continue
+        }
+        if t.is_empty() {
+            continue
+        }
+        try {
+            let maybe = parse_line(t)?
+            match move maybe {
+                .Some(c) => cmds.push(move c),
+                .None => {},
+            }
+        } catch {
+            _ => {
+                // Keep non-command prose visible as skipped notes
+                if !saw_cmd_fence || in_fence {
+                    skipped.push(t)
+                }
+            },
+        }
+    }
+    ParsedPlan { cmds: move cmds, skipped: move skipped }
+}
+
+fn strip_polite_prefix(low: str) -> str {
+    let s = low.trim()
+    // Strip trailing punctuation like "!" or "?" or "."
+    while s.ends_with("!") || s.ends_with("?") || s.ends_with(".") {
+        s = s[0u64..(s.len() - 1u64)].trim()
+    }
+    let prefixes = [
+        "hey skyblood ", "skyblood ", "please ", "can you ", "could you ",
+        "just ", "peux-tu ", "peux tu ", "s'il te plait ", "s'il te plaît ", "svp ",
+    ]
+    let changed = true
+    while changed {
+        changed = false
+        for p in prefixes {
+            if s.starts_with(p) {
+                s = s[p.len()..s.len()].trim()
+                changed = true
+            }
+        }
+    }
+    if s.ends_with(" please") {
+        s = s[0u64..(s.len() - 7u64)].trim()
+    } else if s.ends_with(" svp") {
+        s = s[0u64..(s.len() - 4u64)].trim()
+    }
+    s
+}
+
+// Fast local grammar: handles common natural EN/FR voice & text phrases with zero LLM call.
+pub fn instant_match(input: str) -> Option<Cmd> {
+    let low = strip_polite_prefix(std.text.ascii_lower_str(input.trim()))
+    if low.is_empty() {
+        return .None
+    }
+    // Never hijack multi-step compound requests (let the planner handle them).
+    let has_compound_sep = low.contains(" and ")
+        || low.contains(" then ")
+        || low.contains(" et ")
+        || low.contains(" puis ")
+        || low.contains(",")
+        || low.contains(";")
+    if !has_compound_sep {
+        if low == "scroll down" || low == "page down" || low == "scroll down a bit" || low == "go down" || low == "descends" || low == "descendre" {
+            return .Some(Cmd.Scroll { dir: ScrollDir.Down, amount: 5i64 })
+        }
+        if low == "scroll up" || low == "page up" || low == "scroll up a bit" || low == "go up" || low == "monte" || low == "monter" {
+            return .Some(Cmd.Scroll { dir: ScrollDir.Up, amount: 5i64 })
+        }
+        if low == "scroll left" {
+            return .Some(Cmd.Scroll { dir: ScrollDir.Left, amount: 5i64 })
+        }
+        if low == "scroll right" {
+            return .Some(Cmd.Scroll { dir: ScrollDir.Right, amount: 5i64 })
+        }
+        if low == "undo" || low == "undo that" || low == "undo it" || low == "undo last" || low == "oops undo" || low == "revert" || low == "annule" || low == "annuler" || low == "annule ça" || low == "annule ca" || low == "ctrl z" {
+            return .Some(Cmd.Press { combo: "ctrl+z" })
+        }
+        if low == "redo" || low == "redo that" || low == "redo it" || low == "refais" || low == "refaire" || low == "rétablis" || low == "retablis" || low == "ctrl y" {
+            return .Some(Cmd.Press { combo: "ctrl+y" })
+        }
+        if low == "copy" || low == "copy that" || low == "copy this" || low == "copie" || low == "copier" || low == "copie ça" || low == "copie ca" {
+            return .Some(Cmd.Press { combo: "ctrl+c" })
+        }
+        if low == "cut" || low == "cut that" || low == "coupe" || low == "couper" {
+            return .Some(Cmd.Press { combo: "ctrl+x" })
+        }
+        if low == "paste" || low == "paste it" || low == "paste that" || low == "paste here" || low == "colle" || low == "coller" || low == "colle ça" || low == "colle ca" {
+            return .Some(Cmd.Press { combo: "ctrl+v" })
+        }
+        if low == "save" || low == "save this" || low == "save it" || low == "save file" || low == "sauvegarde" || low == "sauvegarder" || low == "enregistre" || low == "enregistrer" {
+            return .Some(Cmd.Press { combo: "ctrl+s" })
+        }
+        if low == "select all" || low == "select everything" || low == "tout sélectionner" || low == "tout selectionner" {
+            return .Some(Cmd.Press { combo: "ctrl+a" })
+        }
+        if low == "find" || low == "search page" || low == "rechercher" || low == "cherche dans la page" {
+            return .Some(Cmd.Press { combo: "ctrl+f" })
+        }
+        if low == "new tab" || low == "open a new tab" || low == "open new tab" || low == "nouvel onglet" || low == "ouvre un onglet" {
+            return .Some(Cmd.Press { combo: "ctrl+t" })
+        }
+        if low == "close tab" || low == "close this tab" || low == "ferme l'onglet" || low == "fermer l'onglet" {
+            return .Some(Cmd.Press { combo: "ctrl+w" })
+        }
+        if low == "reopen tab" || low == "reopen closed tab" || low == "rouvre l'onglet" || low == "rouvrir l'onglet" {
+            return .Some(Cmd.Press { combo: "ctrl+shift+t" })
+        }
+        if low == "next tab" || low == "onglet suivant" {
+            return .Some(Cmd.Press { combo: "ctrl+tab" })
+        }
+        if low == "previous tab" || low == "prev tab" || low == "onglet précédent" || low == "onglet precedent" {
+            return .Some(Cmd.Press { combo: "ctrl+shift+tab" })
+        }
+        if low == "refresh" || low == "reload" || low == "reload page" || low == "reload the page" || low == "refresh page" || low == "rafraîchis" || low == "rafraichis" || low == "actualise" {
+            return .Some(Cmd.Press { combo: "ctrl+r" })
+        }
+        if low == "go back" || low == "browser back" || low == "back a page" || low == "go back a page" || low == "previous page" || low == "page précédente" || low == "page precedente" || low == "reviens en arrière" || low == "reviens en arriere" {
+            return .Some(Cmd.Press { combo: "alt+left" })
+        }
+        if low == "go forward" || low == "browser forward" || low == "forward a page" || low == "next page" || low == "page suivante" {
+            return .Some(Cmd.Press { combo: "alt+right" })
+        }
+        if low == "zoom in" || low == "zoom in a little" || low == "make text bigger" || low == "plus gros" || low == "zoom avant" {
+            return .Some(Cmd.Press { combo: "ctrl+plus" })
+        }
+        if low == "zoom out" || low == "zoom out a little" || low == "make text smaller" || low == "plus petit" || low == "zoom arrière" || low == "zoom arriere" {
+            return .Some(Cmd.Press { combo: "ctrl+minus" })
+        }
+        if low == "reset zoom" || low == "zoom 100" || low == "zoom normal" {
+            return .Some(Cmd.Press { combo: "ctrl+0" })
+        }
+        if low == "maximize" || low == "maximize window" || low == "make it bigger" || low == "make this bigger" || low == "full screen" || low == "fullscreen" || low == "agrandis" || low == "agrandir" || low == "maximise" || low == "maximiser" || low == "plein écran" || low == "plein ecran" {
+            return .Some(Cmd.WindowAction { action: "maximize" })
+        }
+        if low == "minimize" || low == "minimize window" || low == "hide this" || low == "hide window" || low == "shrink it" || low == "réduis" || low == "reduis" || low == "minimise" || low == "minimiser" {
+            return .Some(Cmd.WindowAction { action: "minimize" })
+        }
+        if low == "restore" || low == "restore window" || low == "normal size" || low == "taille normale" || low == "restaure" {
+            return .Some(Cmd.WindowAction { action: "restore" })
+        }
+        if low == "snap left" || low == "window left" || low == "put it on the left" || low == "move left" || low == "à gauche" || low == "a gauche" {
+            return .Some(Cmd.WindowAction { action: "left" })
+        }
+        if low == "snap right" || low == "window right" || low == "put it on the right" || low == "move right" || low == "à droite" || low == "a droite" {
+            return .Some(Cmd.WindowAction { action: "right" })
+        }
+        if low == "center window" || low == "window center" || low == "centre la fenêtre" || low == "centre la fenetre" {
+            return .Some(Cmd.WindowAction { action: "center" })
+        }
+    }
+    let raw_low = std.text.ascii_lower_str(input.trim())
+    if raw_low.starts_with("focus ") || raw_low.starts_with("switch to ") {
+        let raw_t = input.trim()
+        let p_len = if raw_low.starts_with("focus ") { 6u64 } else { 10u64 }
+        let target = raw_t[p_len..raw_t.len()].trim()
+        let t_low = std.text.ascii_lower_str(target)
+        let is_compound = t_low.contains(" and ")
+            || t_low.contains(" then ")
+            || t_low.contains(" et ")
+            || t_low.contains(" puis ")
+            || t_low.contains(",")
+            || t_low.contains(";")
+            || t_low.split(" ").len() > 3u64
+        if !target.is_empty() && !is_compound {
+            return .Some(Cmd.FocusWindow { title: unquote(target) })
+        }
+    }
+    if raw_low.starts_with("press ") {
+        let combo = raw_low[6u64..raw_low.len()].trim()
+        if !combo.is_empty() && !combo.contains(" ") {
+            return .Some(Cmd.Press { combo: combo })
+        }
+    }
+    if raw_low.starts_with("type ") {
+        let raw_t = input.trim()
+        let txt = raw_t[5u64..raw_t.len()].trim()
+        let txt_low = std.text.ascii_lower_str(txt)
+        let is_compound = txt_low.contains(" and ") || txt_low.contains(" then ") || txt_low.contains(" press ")
+        if !txt.is_empty() && !is_compound {
+            return .Some(Cmd.TypeText { text: unquote(txt) })
+        }
+    }
+    if raw_low.starts_with("open ") || raw_low.starts_with("ouvre ") {
+        let raw_t = input.trim()
+        let p_len = if raw_low.starts_with("open ") { 5u64 } else { 6u64 }
+        let app = raw_t[p_len..raw_t.len()].trim()
+        let app_low = std.text.ascii_lower_str(app)
+        let is_compound = app_low.contains(" and ")
+            || app_low.contains(" then ")
+            || app_low.contains(" et ")
+            || app_low.contains(" puis ")
+            || app_low.contains(",")
+            || app_low.contains(";")
+            || app_low.split(" ").len() > 3u64
+        if !app.is_empty() && !is_compound {
+            return .Some(Cmd.OpenApp { name: unquote(app) })
+        }
+    }
+    .None
+}
+
+// Fast-path detector for compound "open/focus/switch to <app> and/then/, <task>".
+// Lets SkyBlood open/focus the window deterministically (0 ms LLM) and jump straight
+// into ONE single LLM call with the opened window's live Regions, Content, and Controls.
+pub fn extract_safe_preopen(input: str) -> Option<(str, str)> {
+    let raw = input.trim()
+    let low = std.text.ascii_lower_str(raw)
+    let prefix_len = if low.starts_with("open ") {
+        5u64
+    } else if low.starts_with("ouvre ") {
+        6u64
+    } else if low.starts_with("focus ") {
+        6u64
+    } else if low.starts_with("switch to ") {
+        10u64
+    } else {
+        return .None
+    }
+    let after = raw[prefix_len..raw.len()].trim()
+    let after_low = std.text.ascii_lower_str(after)
+
+    // Pick the earliest separator among " and ", " then ", ", " so phrases like
+    // "open notepad, clear, and paste ..." extract "notepad" (not "notepad, clear,").
+    let best_pos = 0u64
+    let best_len = 0u64
+    let found_sep = false
+
+    let p_and: Option<u64> = try { .Some(after_low.find(" and ")?) } catch { NotFound => .None }
+    match p_and {
+        .Some(i) => {
+            best_pos = i
+            best_len = 5u64
+            found_sep = true
+        },
+        .None => {},
+    }
+    let p_then: Option<u64> = try { .Some(after_low.find(" then ")?) } catch { NotFound => .None }
+    match p_then {
+        .Some(i) => {
+            if !found_sep || i < best_pos {
+                best_pos = i
+                best_len = 6u64
+                found_sep = true
+            }
+        },
+        .None => {},
+    }
+    let p_comma: Option<u64> = try { .Some(after_low.find(", ")?) } catch { NotFound => .None }
+    match p_comma {
+        .Some(i) => {
+            if !found_sep || i < best_pos {
+                best_pos = i
+                best_len = 2u64
+                found_sep = true
+            }
+        },
+        .None => {},
+    }
+
+    if found_sep {
+        let raw_app = after[0u64..best_pos].trim()
+        // Strip trailing parenthetical annotations like "msinfo32 (System Information)"
+        let p_paren: Option<u64> = try { .Some(raw_app.find(" (")?) } catch { NotFound => .None }
+        let clean_app = match p_paren {
+            .Some(pi) => raw_app[0u64..pi].trim(),
+            .None => raw_app,
+        }
+        let app = unquote(clean_app)
+        let rest = after[(best_pos + best_len)..after.len()].trim()
+        if app.is_empty() || rest.is_empty() {
+            return .None
+        }
+        if app.split(" ").len() > 3u64 {
+            return .None
+        }
+        return .Some((app, rest))
+    }
+    .None
+}

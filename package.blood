@@ -1,0 +1,49 @@
+Package {
+    name: "skyblood"
+    version: "0.6.0"
+    entry: "skyblood.main"
+    windows: Windows {
+        icon: "assets/skyblood.ico"
+        product: "SkyBlood"
+        description: "SkyBlood — Blood Computer-Agent Brain"
+        company: "SkyBlood"
+    }
+    ffi: Ffi {
+        symbols: [
+            "sb_win_*",
+            "sb_gui_*",
+            "sb_audio_*",
+            "sb_midi_*",
+            "sb_cli_*",
+        ]
+        windows: Link {
+            c_sources: [
+                "native/win32_bridge.c",
+                "native/win32_gui.c",
+                "native/win32_voice.c",
+                "native/win32_remote.c",
+                "native/win32_qr.c",
+                "native/win32_sound.c",
+                "native/win32_cursor.c",
+                "native/win32_hud.c",
+                "native/win32_svg.c",
+                "native/win32_painter.c",
+                "native/win32_media.c",
+            ]
+            libs: [
+                "user32",
+                "gdi32",
+                "shell32",
+                "ole32",
+                "oleaut32",
+                "uuid",
+                "dwmapi",
+                "uxtheme",
+                "ws2_32",
+                "bcrypt",
+                "winmm",
+                "windowscodecs",
+            ]
+        }
+    }
+}

@@ -1,0 +1,1414 @@
+namespace skyblood
+
+// Unified planner backend abstraction with local CLI discovery and adapters
+// for Codex (OpenAI), Claude Code (Anthropic), Antigravity (agy), and Demo.
+// Each CLI uses the user's own login; SkyBlood never reads or stores API keys.
+
+@derive(Copy, Eq)
+pub enum BackendKind {
+    Auto,
+    Codex,
+    Claude,
+    Agy,
+    Demo,
+}
+
+pub struct BackendInfo {
+    pub kind: BackendKind,
+    pub available: bool,
+    pub path: str,
+    pub runner: str,
+    pub note: str,
+}
+
+pub struct BackendReply {
+    pub kind: BackendKind,
+    pub ok: bool,
+    pub raw_text: str,
+    pub error: str,
+    pub elapsed_ms: u64,
+    pub input_tokens: u64 = 0u64,
+    pub output_tokens: u64 = 0u64,
+    pub cached_tokens: u64 = 0u64,
+    pub total_tokens: u64 = 0u64,
+}
+
+pub fn backend_name(k: BackendKind) -> str {
+    match k {
+        BackendKind.Auto => "auto",
+        BackendKind.Codex => "codex",
+        BackendKind.Claude => "claude",
+        BackendKind.Agy => "agy",
+        BackendKind.Demo => "demo",
+    }
+}
+
+pub fn parse_backend(s: str) -> Option<BackendKind> {
+    let low = std.text.ascii_lower_str(s.trim())
+    if low == "auto" {
+        return .Some(BackendKind.Auto)
+    }
+    if low == "codex" || low == "openai" || low == "chatgpt" {
+        return .Some(BackendKind.Codex)
+    }
+    if low == "claude" || low == "clause" || low == "anthropic" {
+        return .Some(BackendKind.Claude)
+    }
+    if low == "agy" || low == "antigravity" || low == "gemini" {
+        return .Some(BackendKind.Agy)
+    }
+    if low == "demo" || low == "fake" || low == "offline" {
+        return .Some(BackendKind.Demo)
+    }
+    .None
+}
+
+fn env_or_empty(name: str) -> str needs { std.sys.Env } {
+    try {
+        std.os.env(name)?
+    } catch {
+        _ => "",
+    }
+}
+
+fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        _ => false,
+    }
+}
+
+fn find_on_path(candidates: [str]) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let raw_path = env_or_empty("PATH")
+    if raw_path.is_empty() {
+        return .None
+    }
+    let sep = if std.os.windows() { ";" } else { ":" }
+    let dirs = raw_path.split(sep)
+    for dir_raw in dirs {
+        let dir = dir_raw.trim()
+        if !dir.is_empty() {
+            for name in candidates {
+                let candidate = std.path.join(dir, name)
+                if fs_exists(candidate) {
+                    return .Some(candidate)
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn find_node() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.os.windows() {
+        let c1 = "C:\\Program Files\\nodejs\\node.exe"
+        if fs_exists(c1) {
+            return c1
+        }
+    }
+    match find_on_path(["node.exe", "node"]) {
+        .Some(p) => p,
+        .None => "",
+    }
+}
+
+pub fn probe_codex() -> BackendInfo needs { std.sys.Env, std.sys.Fs } {
+    let override_bin = env_or_empty("SKYBLOOD_CODEX_BIN")
+    if !override_bin.is_empty() && fs_exists(override_bin) {
+        return BackendInfo {
+            kind: BackendKind.Codex,
+            available: true,
+            path: override_bin,
+            runner: "",
+            note: "override via SKYBLOOD_CODEX_BIN",
+        }
+    }
+    let local = env_or_empty("LOCALAPPDATA")
+    if !local.is_empty() {
+        let p = std.path.join(local, "Programs\\OpenAI\\Codex\\bin\\codex.exe")
+        if fs_exists(p) {
+            return BackendInfo {
+                kind: BackendKind.Codex,
+                available: true,
+                path: p,
+                runner: "",
+                note: "OpenAI Codex CLI (uses your ChatGPT login)",
+            }
+        }
+    }
+    match find_on_path(["codex.exe", "codex"]) {
+        .Some(p) => BackendInfo {
+            kind: BackendKind.Codex,
+            available: true,
+            path: p,
+            runner: "",
+            note: "found on PATH",
+        },
+        .None => BackendInfo {
+            kind: BackendKind.Codex,
+            available: false,
+            path: "",
+            runner: "",
+            note: "not found (install Codex CLI and run `codex login`)",
+        },
+    }
+}
+
+pub fn probe_claude() -> BackendInfo needs { std.sys.Env, std.sys.Fs } {
+    let override_bin = env_or_empty("SKYBLOOD_CLAUDE_BIN")
+    if !override_bin.is_empty() && fs_exists(override_bin) {
+        return BackendInfo {
+            kind: BackendKind.Claude,
+            available: true,
+            path: override_bin,
+            runner: "",
+            note: "override via SKYBLOOD_CLAUDE_BIN",
+        }
+    }
+    // Prefer running cli.js directly via node.exe on Windows to avoid cmd.exe quoting issues.
+    let appdata = env_or_empty("APPDATA")
+    let node = find_node()
+    if !appdata.is_empty() && !node.is_empty() {
+        let cli_js = std.path.join(appdata, "npm\\node_modules\\@anthropic-ai\\claude-code\\cli.js")
+        if fs_exists(cli_js) {
+            return BackendInfo {
+                kind: BackendKind.Claude,
+                available: true,
+                path: cli_js,
+                runner: node,
+                note: "Claude Code CLI via node.exe (avoids cmd.exe quoting)",
+            }
+        }
+    }
+    match find_on_path(["claude.exe", "claude", "claude.cmd"]) {
+        .Some(p) => BackendInfo {
+            kind: BackendKind.Claude,
+            available: true,
+            path: p,
+            runner: "",
+            note: "found on PATH",
+        },
+        .None => BackendInfo {
+            kind: BackendKind.Claude,
+            available: false,
+            path: "",
+            runner: "",
+            note: "not found (install Claude Code CLI and sign in)",
+        },
+    }
+}
+
+pub fn probe_agy() -> BackendInfo needs { std.sys.Env, std.sys.Fs } {
+    let override_bin = env_or_empty("SKYBLOOD_AGY_BIN")
+    if !override_bin.is_empty() && fs_exists(override_bin) {
+        return BackendInfo {
+            kind: BackendKind.Agy,
+            available: true,
+            path: override_bin,
+            runner: "",
+            note: "override via SKYBLOOD_AGY_BIN",
+        }
+    }
+    let local = env_or_empty("LOCALAPPDATA")
+    if !local.is_empty() {
+        let p = std.path.join(local, "agy\\bin\\agy.exe")
+        if fs_exists(p) {
+            return BackendInfo {
+                kind: BackendKind.Agy,
+                available: true,
+                path: p,
+                runner: "",
+                note: "Antigravity CLI (uses your Google login)",
+            }
+        }
+    }
+    match find_on_path(["agy.exe", "agy", "agy.cmd"]) {
+        .Some(p) => BackendInfo {
+            kind: BackendKind.Agy,
+            available: true,
+            path: p,
+            runner: "",
+            note: "Antigravity CLI found on PATH",
+        },
+        .None => BackendInfo {
+            kind: BackendKind.Agy,
+            available: false,
+            path: "",
+            runner: "",
+            note: "agy CLI not installed (run official Antigravity CLI installer)",
+        },
+    }
+}
+
+pub fn probe_demo() -> BackendInfo {
+    BackendInfo {
+        kind: BackendKind.Demo,
+        available: true,
+        path: "builtin",
+        runner: "",
+        note: "offline scripted planner (no network, no login)",
+    }
+}
+
+pub fn probe_all() -> Vec<BackendInfo> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<BackendInfo> = Vec.new()
+    out.push(probe_codex())
+    out.push(probe_claude())
+    out.push(probe_agy())
+    out.push(probe_demo())
+    out
+}
+
+pub fn resolve_backend(requested: BackendKind) -> BackendKind needs { std.sys.Env, std.sys.Fs } {
+    match requested {
+        BackendKind.Auto => {
+            if probe_agy().available {
+                return BackendKind.Agy
+            }
+            if probe_codex().available {
+                return BackendKind.Codex
+            }
+            if probe_claude().available {
+                return BackendKind.Claude
+            }
+            BackendKind.Demo
+        },
+        other => other,
+    }
+}
+
+// Parse Claude Code's `--output-format json` payload.
+// Returns (is_error, text) so auth/org errors surface as BackendReply.ok = false.
+pub fn parse_claude_json(json_text: str) -> (bool, str) {
+    let trimmed = json_text.trim()
+    if trimmed.is_empty() {
+        return (false, "")
+    }
+    try {
+        let raw_bytes = std.bytes.of_str(trimmed)
+        let cur = std.json.Cursor.new(raw_bytes.view_of())
+        let is_err = cur.bool_or("is_error", false)?
+        match cur.opt_str("result")? {
+            .Some(res) => return (is_err, res),
+            .None => return (is_err, trimmed),
+        }
+    } catch {
+        std.json.Bad { .. } => (false, trimmed),
+    }
+}
+
+pub fn demo_reply(user_request: str) -> BackendReply {
+    let low = std.text.ascii_lower_str(user_request)
+    let text = if low.contains("browser") || low.contains("search") || low.contains("google") {
+        "open \"Browser\"\npress ctrl+t\ntype \"${user_request}\"\npress enter\ndone \"Planned browser search (demo)\""
+    } else if low.contains("note") || low.contains("write") || low.contains("hello") {
+        "open \"Notepad\"\ntype \"Hello from SkyBlood!\"\ndone \"Drafted note (demo)\""
+    } else if low.contains("delete") || low.contains("rm -rf") || low.contains("format") {
+        "type \"${user_request}\"\ndone \"Tested safety gate (demo)\""
+    } else {
+        "say \"SkyBlood demo planner received: ${user_request}\"\nscroll down 3\ndone \"Demo plan complete\""
+    }
+    BackendReply {
+        kind: BackendKind.Demo,
+        ok: true,
+        raw_text: text,
+        error: "",
+        elapsed_ms: 0u64,
+    }
+}
+
+fn temp_output_path() -> str needs { std.sys.Env, std.sys.Process } {
+    let base = env_or_empty("TEMP")
+    let dir = if base.is_empty() { "." } else { base }
+    let pid = std.sys.Process.pid()
+    std.path.join(dir, "skyblood-codex-$pid.txt")
+}
+
+fn fmt_io_err(e: std.sys.IoError) -> str {
+    let k = match e.kind {
+        std.sys.IoKind.NotFound => "not found",
+        std.sys.IoKind.Denied => "permission denied",
+        std.sys.IoKind.TimedOut => "timed out",
+        std.sys.IoKind.Invalid => "invalid",
+        _ => "io error",
+    }
+    if e.path.is_empty() { k } else { "$k (${e.path})" }
+}
+
+fn read_text_or_empty(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => "",
+    }
+}
+
+fn run_with_null_stdin(cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts)?
+    child.close()?
+}
+
+fn call_codex(prompt: str, model: str, timeout_ns: u64) -> BackendReply needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
+    let info = probe_codex()
+    if !info.available {
+        return BackendReply {
+            kind: BackendKind.Codex,
+            ok: false,
+            raw_text: "",
+            error: info.note,
+            elapsed_ms: 0u64,
+        }
+    }
+    let out_file = temp_output_path()
+    let cmd = std.sys.command(info.path)
+    std.sys.arg(mut cmd, "exec")
+    if !model.is_empty() {
+        std.sys.arg(mut cmd, "--model")
+        std.sys.arg(mut cmd, model)
+    } else {
+        let env_model = env_or_empty("SKYBLOOD_CODEX_MODEL")
+        if !env_model.is_empty() {
+            std.sys.arg(mut cmd, "--model")
+            std.sys.arg(mut cmd, env_model)
+        }
+    }
+    std.sys.arg(mut cmd, "--sandbox")
+    std.sys.arg(mut cmd, "read-only")
+    std.sys.arg(mut cmd, "--ephemeral")
+    std.sys.arg(mut cmd, "--skip-git-repo-check")
+    std.sys.arg(mut cmd, "--color")
+    std.sys.arg(mut cmd, "never")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, out_file)
+    std.sys.arg(mut cmd, prompt)
+    std.sys.timeout(mut cmd, timeout_ns)
+
+    try {
+        let out = run_with_null_stdin(cmd)?
+        let text = if fs_exists(out_file) {
+            let t = read_text_or_empty(out_file)
+            try { std.sys.Fs.remove(out_file)? } catch { _ => {} }
+            t
+        } else {
+            out.stdout
+        }
+        if out.timed_out {
+            return BackendReply {
+                kind: BackendKind.Codex,
+                ok: false,
+                raw_text: text,
+                error: "codex timed out",
+                elapsed_ms: out.elapsed_ms,
+            }
+        }
+        match out.status {
+            std.sys.Exit.Code { code } => {
+                if code != 0u8 {
+                    let msg = if out.stderr.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() }
+                    return BackendReply {
+                        kind: BackendKind.Codex,
+                        ok: false,
+                        raw_text: text,
+                        error: "codex exit $code: $msg",
+                        elapsed_ms: out.elapsed_ms,
+                    }
+                }
+            },
+            _ => {
+                return BackendReply {
+                    kind: BackendKind.Codex,
+                    ok: false,
+                    raw_text: text,
+                    error: "codex terminated abnormally",
+                    elapsed_ms: out.elapsed_ms,
+                }
+            },
+        }
+        BackendReply {
+            kind: BackendKind.Codex,
+            ok: true,
+            raw_text: text.trim(),
+            error: "",
+            elapsed_ms: out.elapsed_ms,
+        }
+    } catch {
+        e => BackendReply {
+            kind: BackendKind.Codex,
+            ok: false,
+            raw_text: "",
+            error: "codex spawn failed: ${fmt_io_err(e)}",
+            elapsed_ms: 0u64,
+        },
+    }
+}
+
+fn call_claude(system_prompt: str, user_prompt: str, model: str, timeout_ns: u64) -> BackendReply needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
+    let info = probe_claude()
+    if !info.available {
+        return BackendReply {
+            kind: BackendKind.Claude,
+            ok: false,
+            raw_text: "",
+            error: info.note,
+            elapsed_ms: 0u64,
+        }
+    }
+    let cmd = if info.runner.is_empty() {
+        std.sys.command(info.path)
+    } else {
+        let c = std.sys.command(info.runner)
+        std.sys.arg(mut c, info.path)
+        c
+    }
+    std.sys.arg(mut cmd, "-p")
+    if !model.is_empty() {
+        std.sys.arg(mut cmd, "--model")
+        std.sys.arg(mut cmd, model)
+    } else {
+        let env_model = env_or_empty("SKYBLOOD_CLAUDE_MODEL")
+        if !env_model.is_empty() {
+            std.sys.arg(mut cmd, "--model")
+            std.sys.arg(mut cmd, env_model)
+        }
+    }
+    std.sys.arg(mut cmd, "--output-format")
+    std.sys.arg(mut cmd, "json")
+    std.sys.arg(mut cmd, "--no-session-persistence")
+    std.sys.arg(mut cmd, "--system-prompt")
+    std.sys.arg(mut cmd, system_prompt)
+    std.sys.arg(mut cmd, user_prompt)
+    std.sys.timeout(mut cmd, timeout_ns)
+
+    try {
+        let out = run_with_null_stdin(cmd)?
+        if out.timed_out {
+            return BackendReply {
+                kind: BackendKind.Claude,
+                ok: false,
+                raw_text: "",
+                error: "claude timed out",
+                elapsed_ms: out.elapsed_ms,
+            }
+        }
+        let parsed = parse_claude_json(out.stdout)
+        if parsed.0 {
+            return BackendReply {
+                kind: BackendKind.Claude,
+                ok: false,
+                raw_text: "",
+                error: "claude error: ${parsed.1}",
+                elapsed_ms: out.elapsed_ms,
+            }
+        }
+        match out.status {
+            std.sys.Exit.Code { code } => {
+                if code != 0u8 {
+                    let msg = if out.stderr.trim().is_empty() { parsed.1.trim() } else { out.stderr.trim() }
+                    return BackendReply {
+                        kind: BackendKind.Claude,
+                        ok: false,
+                        raw_text: "",
+                        error: "claude exit $code: $msg",
+                        elapsed_ms: out.elapsed_ms,
+                    }
+                }
+            },
+            _ => {
+                return BackendReply {
+                    kind: BackendKind.Claude,
+                    ok: false,
+                    raw_text: "",
+                    error: "claude terminated abnormally",
+                    elapsed_ms: out.elapsed_ms,
+                }
+            },
+        }
+        let cl_in = extract_json_u64(out.stdout, "\"input_tokens\":")
+        let cl_out = extract_json_u64(out.stdout, "\"output_tokens\":")
+        let cl_cache = extract_json_u64(out.stdout, "\"cache_read_input_tokens\":")
+        let cl_tot = cl_in + cl_out + cl_cache
+        BackendReply {
+            kind: BackendKind.Claude,
+            ok: true,
+            raw_text: parsed.1.trim(),
+            error: "",
+            elapsed_ms: out.elapsed_ms,
+            input_tokens: cl_in,
+            output_tokens: cl_out,
+            cached_tokens: cl_cache,
+            total_tokens: cl_tot,
+        }
+    } catch {
+        e => BackendReply {
+            kind: BackendKind.Claude,
+            ok: false,
+            raw_text: "",
+            error: "claude spawn failed: ${fmt_io_err(e)}",
+            elapsed_ms: 0u64,
+        },
+    }
+}
+
+pub const DEFAULT_AGY_MODEL: str = "gemini-4-hydrogen-low"
+pub const HIGH_REASONING_AGY_MODEL: str = "gemini-4-hydrogen-medium"
+
+pub fn high_reasoning_agy_model() -> str needs { std.sys.Env } {
+    let custom = env_or_empty("SKYBLOOD_REASONING_MODEL")
+    if !custom.is_empty() {
+        return custom
+    }
+    HIGH_REASONING_AGY_MODEL
+}
+
+fn extract_json_u64(text: str, key_pat: str) -> u64 {
+    let pos_opt: Option<u64> = try { .Some(text.find(key_pat)?) } catch { NotFound => .None }
+    let start = match pos_opt {
+        .Some(p) => p + key_pat.len(),
+        .None => return 0u64,
+    }
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    let i = start
+    while i < n && (bytes[i] == 32u8 || bytes[i] == 9u8) {
+        i = i + 1u64
+    }
+    let val = 0u64
+    let any = false
+    while i < n && bytes[i] >= 48u8 && bytes[i] <= 57u8 {
+        val = val * 10u64 + (bytes[i] - 48u8).to_u64()
+        any = true
+        i = i + 1u64
+    }
+    if any { val } else { 0u64 }
+}
+
+// Parse exact token counts from `agy --output-format stream-json` result/step_update line.
+// Returns (input_tokens, output_tokens, cache_read_tokens, total_tokens).
+pub fn parse_agy_stream_usage(line: str) -> (u64, u64, u64, u64) {
+    if !line.contains("\"usage\"") {
+        return (0u64, 0u64, 0u64, 0u64)
+    }
+    let in_tok = extract_json_u64(line, "\"input_tokens\":")
+    let out_tok = extract_json_u64(line, "\"output_tokens\":")
+    let cache_tok = extract_json_u64(line, "\"cache_read_tokens\":")
+    let tot_tok = extract_json_u64(line, "\"total_tokens\":")
+    let total = if tot_tok > 0u64 { tot_tok } else { in_tok + out_tok }
+    (in_tok, out_tok, cache_tok, total)
+}
+
+pub fn format_tok_num(n: u64) -> str {
+    if n == 0u64 {
+        return "0"
+    }
+    if n < 1000u64 {
+        return "$n"
+    }
+    if n < 1000000u64 {
+        let k = n / 1000u64
+        let tenths = (n % 1000u64) / 100u64
+        return "${k}.${tenths}k"
+    }
+    let m = n / 1000000u64
+    let tenths = (n % 1000000u64) / 100000u64
+    "${m}.${tenths}M"
+}
+
+pub fn format_tokens_short(n: u64) -> str {
+    "${format_tok_num(n)} tok"
+}
+
+pub fn format_tokens_pair(last_tok: u64, total_tok: u64) -> str {
+    "last ${format_tok_num(last_tok)} · tot ${format_tok_num(total_tok)}"
+}
+
+// Parse a single line of `agy --output-format stream-json`.
+// Returns .Some((is_ok, response_text)) when the line is the terminal "result" event.
+pub fn parse_agy_stream_result(line: str) -> Option<(bool, str)> {
+    let trimmed = line.trim()
+    if !trimmed.contains("\"event\"") || !trimmed.contains("\"result\"") {
+        return .None
+    }
+    try {
+        let raw_bytes = std.bytes.of_str(trimmed)
+        let cur = std.json.Cursor.new(raw_bytes.view_of())
+        let ev = cur.opt_str("event")?
+        match ev {
+            .Some(e) => {
+                if e != "result" {
+                    return .None
+                }
+            },
+            .None => return .None,
+        }
+        let res_cur = cur.field("result")?
+        let status = res_cur.str_or("status", "")?
+        let resp = res_cur.str_or("response", "")?
+        if resp.trim().is_empty() && trimmed.contains("\"denied_actions\"") && trimmed.contains("read_file") {
+            return .Some((false, "agy denied read_file (vision path outside --add-dir)"))
+        }
+        let ok = status == "SUCCESS"
+        .Some((ok, resp))
+    } catch {
+        _ => .None,
+    }
+}
+
+// Parse an incremental `text_delta` chunk from `agy --output-format stream-json`.
+// Enables live streaming execution of commands while the model is still generating!
+pub fn parse_agy_stream_delta(line: str) -> Option<str> {
+    let trimmed = line.trim()
+    if !trimmed.contains("\"step_update\"") || !trimmed.contains("\"text_delta\"") {
+        return .None
+    }
+    try {
+        let raw_bytes = std.bytes.of_str(trimmed)
+        let cur = std.json.Cursor.new(raw_bytes.view_of())
+        let ev = cur.opt_str("event")?
+        match ev {
+            .Some(e) => {
+                if e != "step_update" {
+                    return .None
+                }
+            },
+            .None => return .None,
+        }
+        let su = cur.field("step_update")?
+        let st = su.str_or("step_type", "")?
+        if st != "agent_response" {
+            return .None
+        }
+        let delta = su.str_or("text_delta", "")?
+        if delta.is_empty() {
+            return .None
+        }
+        .Some(delta)
+    } catch {
+        _ => .None,
+    }
+}
+
+pub fn effective_agy_model(model: str) -> str needs { std.sys.Env } {
+    if !model.is_empty() {
+        if std.text.ascii_lower_str(model.trim()) == "default" {
+            return ""
+        }
+        return model.clone()
+    }
+    let env_model = env_or_empty("SKYBLOOD_AGY_MODEL")
+    if !env_model.is_empty() {
+        if std.text.ascii_lower_str(env_model.trim()) == "default" {
+            return ""
+        }
+        return env_model
+    }
+    DEFAULT_AGY_MODEL
+}
+
+// Persistent warm `agy` stream-json session (~1.9s warm turns vs ~6s cold spawn).
+pub struct AgyWorker {
+    pub child: Option<std.sys.IoChild>,
+    pub model: str,
+    pub path: str,
+    pub pending: std.bytes.Bytes,
+    pub turns: u64,
+    pub stream_active: bool,
+    pub stream_t0: u64,
+    pub stream_deadline: u64,
+    pub stream_line_buf: str,
+    pub stream_has_result: bool,
+    pub stream_res_ok: bool,
+    pub stream_res_text: str,
+    pub stream_in_tok: u64 = 0u64,
+    pub stream_out_tok: u64 = 0u64,
+    pub stream_cache_tok: u64 = 0u64,
+    pub stream_tot_tok: u64 = 0u64,
+}
+
+pub enum StreamPoll {
+    Line { text: str },
+    Done { reply: BackendReply },
+    Wait,
+}
+
+pub fn new_agy_worker() -> AgyWorker {
+    AgyWorker {
+        child: .None,
+        model: "",
+        path: "",
+        pending: std.bytes.Bytes.new(),
+        turns: 0u64,
+        stream_active: false,
+        stream_t0: 0u64,
+        stream_deadline: 0u64,
+        stream_line_buf: "",
+        stream_has_result: false,
+        stream_res_ok: false,
+        stream_res_text: "",
+    }
+}
+
+pub fn stop_agy_worker(mut w: AgyWorker) needs { std.sys.Process } {
+    let old = std.mem.replace(mut w.child, .None)
+    match move old {
+        .Some(c) => {
+            c.abort()
+        },
+        .None => {},
+    }
+    w.pending.clear()
+    w.turns = 0u64
+    w.stream_active = false
+    w.stream_line_buf = ""
+    w.stream_has_result = false
+}
+
+pub fn close_agy_worker(move w: AgyWorker) needs { std.sys.Process } {
+    match move w.child {
+        .Some(c) => c.abort(),
+        .None => {},
+    }
+}
+
+pub fn warm_agy_worker(mut w: AgyWorker, model: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
+    ensure_agy_worker(mut w, model)
+}
+
+fn ensure_agy_worker(mut w: AgyWorker, model: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
+    let info = probe_agy()
+    if !info.available {
+        return false
+    }
+    let want_model = effective_agy_model(model)
+    let needs_restart = match w.child {
+        .None => true,
+        .Some(_) => w.model != want_model || w.path != info.path || w.turns >= 24u64,
+    }
+    if !needs_restart {
+        return true
+    }
+    stop_agy_worker(mut w)
+    let cmd = std.sys.command(info.path)
+    std.sys.arg(mut cmd, "--disable-slash-commands")
+    std.sys.arg(mut cmd, "--sandbox")
+    std.sys.arg(mut cmd, "--add-dir")
+    let add_dir_w = win_exe_dir()
+    std.sys.arg(mut cmd, if add_dir_w.is_empty() { "." } else { add_dir_w })
+    if !want_model.is_empty() {
+        std.sys.arg(mut cmd, "--model")
+        std.sys.arg(mut cmd, want_model)
+    }
+    std.sys.arg(mut cmd, "--input-format")
+    std.sys.arg(mut cmd, "stream-json")
+    std.sys.arg(mut cmd, "--output-format")
+    std.sys.arg(mut cmd, "stream-json")
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    try {
+        let child = std.sys.spawn_io(cmd, opts)?
+        let prev = std.mem.replace(mut w.child, .Some(move child))
+        match move prev {
+            .Some(old_c) => old_c.abort(),
+            .None => {},
+        }
+        w.model = want_model
+        w.path = info.path
+        w.pending.clear()
+        w.turns = 0u64
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+fn pop_next_line(mut pending: std.bytes.Bytes) -> Option<str> {
+    let view = pending.view_of()
+    let n = view.len()
+    let i = 0u64
+    let found = false
+    let nl_pos = 0u64
+    while i < n {
+        if view[i] == 10u8 {
+            found = true
+            nl_pos = i
+            break
+        }
+        i = i + 1u64
+    }
+    if !found {
+        return .None
+    }
+    let line_end = if nl_pos > 0u64 && view[nl_pos - 1u64] == 13u8 { nl_pos - 1u64 } else { nl_pos }
+    let line_bytes = view[0u64..line_end]
+    let line = try {
+        std.text.from_utf8_slice(line_bytes)?
+    } catch {
+        _ => "",
+    }
+    let rest_start = nl_pos + 1u64
+    let new_buf = std.bytes.Bytes.new()
+    if rest_start < n {
+        new_buf.push_bytes(view[rest_start..n])
+    }
+    pending = move new_buf
+    .Some(line)
+}
+
+fn pop_str_line(mut buf: str) -> Option<str> {
+    let bytes = std.bytes.of_str(buf)
+    let n = bytes.len()
+    let i = 0u64
+    while i < n {
+        if bytes[i] == 10u8 {
+            let end = if i > 0u64 && bytes[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            let line = buf[0u64..end].clone()
+            let rest = if i + 1u64 < n { buf[(i + 1u64)..n].clone() } else { "" }
+            buf = rest
+            return .Some(line)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+// Start a non-blocking streaming turn on the warm `agy` worker.
+pub fn agy_stream_start(
+    mut w: AgyWorker,
+    system_prompt: str,
+    user_prompt: str,
+    model: str,
+    timeout_ns: u64,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
+    if !ensure_agy_worker(mut w, model) {
+        return false
+    }
+    let t0 = std.perf.now_ns()
+    let content = if w.turns == 0u64 {
+        "${system_prompt}\n\n${user_prompt}"
+    } else {
+        user_prompt
+    }
+    let json_content = std.json.encode(content)
+    let msg = "{\"event\":\"user\",\"message\":{\"content\":$json_content}}\n"
+    let msg_bytes = std.bytes.of_str(msg)
+
+    let child_opt = std.mem.replace(mut w.child, .None)
+    let child = match move child_opt {
+        .Some(c) => move c,
+        .None => return false,
+    }
+    let write_ok = try {
+        child.write_all(msg_bytes.view_of())?
+        true
+    } catch {
+        _ => false,
+    }
+    if !write_ok {
+        child.abort()
+        w.pending.clear()
+        w.turns = 0u64
+        return false
+    }
+    let prev = std.mem.replace(mut w.child, .Some(move child))
+    match move prev {
+        .Some(old_c) => old_c.abort(),
+        .None => {},
+    }
+    w.stream_active = true
+    w.stream_t0 = t0
+    w.stream_deadline = t0 + timeout_ns
+    w.stream_line_buf = ""
+    w.stream_has_result = false
+    w.stream_res_ok = false
+    w.stream_res_text = ""
+    w.stream_in_tok = 0u64
+    w.stream_out_tok = 0u64
+    w.stream_cache_tok = 0u64
+    w.stream_tot_tok = 0u64
+    true
+}
+
+// Poll the active `agy` stream for the next complete generated command line or final result.
+pub fn agy_stream_next(mut w: AgyWorker, wait_ns: u64) -> StreamPoll needs { std.sys.Process } {
+    if !w.stream_active {
+        return StreamPoll.Done {
+            reply: BackendReply { kind: BackendKind.Agy, ok: false, raw_text: "", error: "stream not active", elapsed_ms: 0u64 },
+        }
+    }
+    // 1. Drain any already-buffered complete command line immediately.
+    match pop_str_line(mut w.stream_line_buf) {
+        .Some(cmd_line) => return StreamPoll.Line { text: cmd_line },
+        .None => {},
+    }
+    // 2. If final result already arrived, flush any trailing partial line, then finish cleanly.
+    if w.stream_has_result {
+        let rem_line = w.stream_line_buf.trim()
+        if !rem_line.is_empty() {
+            w.stream_line_buf = ""
+            return StreamPoll.Line { text: rem_line }
+        }
+        let elapsed_ms = (std.perf.now_ns() - w.stream_t0) / 1_000_000u64
+        w.stream_active = false
+        w.stream_has_result = false
+        w.turns = w.turns + 1u64
+        if w.stream_res_ok {
+            return StreamPoll.Done {
+                reply: BackendReply {
+                    kind: BackendKind.Agy,
+                    ok: true,
+                    raw_text: w.stream_res_text.trim(),
+                    error: "",
+                    elapsed_ms: elapsed_ms,
+                    input_tokens: w.stream_in_tok,
+                    output_tokens: w.stream_out_tok,
+                    cached_tokens: w.stream_cache_tok,
+                    total_tokens: w.stream_tot_tok,
+                },
+            }
+        }
+        return StreamPoll.Done {
+            reply: BackendReply {
+                kind: BackendKind.Agy,
+                ok: false,
+                raw_text: "",
+                error: "agy error: ${w.stream_res_text}",
+                elapsed_ms: elapsed_ms,
+                input_tokens: w.stream_in_tok,
+                output_tokens: w.stream_out_tok,
+                cached_tokens: w.stream_cache_tok,
+                total_tokens: w.stream_tot_tok,
+            },
+        }
+    }
+
+    // 3. Drain already-buffered NDJSON lines from `w.pending` before reading more bytes.
+    while true {
+        match pop_next_line(mut w.pending) {
+            .Some(line) => {
+                match parse_agy_stream_delta(line) {
+                    .Some(delta) => {
+                        w.stream_line_buf.push(delta)
+                        match pop_str_line(mut w.stream_line_buf) {
+                            .Some(cmd_line) => return StreamPoll.Line { text: cmd_line },
+                            .None => continue,
+                        }
+                    },
+                    .None => {},
+                }
+                match parse_agy_stream_result(line) {
+                    .Some(res) => {
+                        let u = parse_agy_stream_usage(line)
+                        w.stream_has_result = true
+                        w.stream_res_ok = res.0
+                        w.stream_res_text = res.1
+                        w.stream_in_tok = u.0
+                        w.stream_out_tok = u.1
+                        w.stream_cache_tok = u.2
+                        w.stream_tot_tok = u.3
+                        return agy_stream_next(mut w, 0u64)
+                    },
+                    .None => continue,
+                }
+            },
+            .None => break,
+        }
+    }
+
+    let now = std.perf.now_ns()
+    if now >= w.stream_deadline {
+        let elapsed_ms = (now - w.stream_t0) / 1_000_000u64
+        stop_agy_worker(mut w)
+        return StreamPoll.Done {
+            reply: BackendReply { kind: BackendKind.Agy, ok: false, raw_text: "", error: "agy warm session timed out", elapsed_ms: elapsed_ms },
+        }
+    }
+
+    let child_opt = std.mem.replace(mut w.child, .None)
+    let child = match move child_opt {
+        .Some(c) => move c,
+        .None => {
+            w.stream_active = false
+            return StreamPoll.Done {
+                reply: BackendReply { kind: BackendKind.Agy, ok: false, raw_text: "", error: "agy worker missing", elapsed_ms: 0u64 },
+            }
+        },
+    }
+    let rem = w.stream_deadline - now
+    let slice_ns = if wait_ns < rem { wait_ns } else { rem }
+    let chunk = std.bytes.Bytes.new()
+    let timed_out_slice = false
+    let read_err = ""
+    let got = try {
+        child.read_stdout_within(mut chunk, slice_ns)?
+    } catch {
+        e => {
+            match e.kind {
+                std.sys.IoKind.TimedOut => {
+                    timed_out_slice = true
+                    0u64
+                },
+                _ => {
+                    read_err = "agy warm read failed: ${fmt_io_err(e)}"
+                    0u64
+                },
+            }
+        },
+    }
+    if !read_err.is_empty() || (!timed_out_slice && got == 0u64) {
+        child.abort()
+        w.pending.clear()
+        w.turns = 0u64
+        w.stream_active = false
+        let elapsed_ms = (std.perf.now_ns() - w.stream_t0) / 1_000_000u64
+        return StreamPoll.Done {
+            reply: BackendReply {
+                kind: BackendKind.Agy,
+                ok: false,
+                raw_text: "",
+                error: if read_err.is_empty() { "agy warm session closed unexpectedly" } else { read_err },
+                elapsed_ms: elapsed_ms,
+            },
+        }
+    }
+    if got > 0u64 {
+        w.pending.push_bytes(chunk.view_of())
+    }
+    let prev = std.mem.replace(mut w.child, .Some(move child))
+    match move prev {
+        .Some(old_c) => old_c.abort(),
+        .None => {},
+    }
+    if got > 0u64 {
+        // Immediately parse any newly arrived lines without forcing an extra wait cycle.
+        return agy_stream_next(mut w, 0u64)
+    }
+    StreamPoll.Wait
+}
+
+pub fn call_agy_warm(
+    mut w: AgyWorker,
+    system_prompt: str,
+    user_prompt: str,
+    model: str,
+    timeout_ns: u64,
+) -> BackendReply needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
+    if !ensure_agy_worker(mut w, model) {
+        return call_agy("${system_prompt}\n\n${user_prompt}", model, timeout_ns)
+    }
+    let t0 = std.perf.now_ns()
+    // Send full system prompt only on turn 1; subsequent warm turns reuse cached context.
+    let content = if w.turns == 0u64 {
+        "${system_prompt}\n\n${user_prompt}"
+    } else {
+        user_prompt
+    }
+    let json_content = std.json.encode(content)
+    let msg = "{\"event\":\"user\",\"message\":{\"content\":$json_content}}\n"
+    let msg_bytes = std.bytes.of_str(msg)
+
+    let child_opt = std.mem.replace(mut w.child, .None)
+    let child = match move child_opt {
+        .Some(c) => move c,
+        .None => return call_agy("${system_prompt}\n\n${user_prompt}", model, timeout_ns),
+    }
+
+    let write_ok = try {
+        child.write_all(msg_bytes.view_of())?
+        true
+    } catch {
+        _ => false,
+    }
+    if !write_ok {
+        child.abort()
+        w.pending.clear()
+        w.turns = 0u64
+        // Fallback once to cold call if the warm pipe died.
+        return call_agy("${system_prompt}\n\n${user_prompt}", model, timeout_ns)
+    }
+
+    let deadline_ns = t0 + timeout_ns
+    let chunk = std.bytes.Bytes.new()
+    let reply_opt: Option<(bool, str)> = .None
+    let reply_usage = (0u64, 0u64, 0u64, 0u64)
+    let read_err = ""
+    while true {
+        match pop_next_line(mut w.pending) {
+            .Some(line) => {
+                match parse_agy_stream_result(line) {
+                    .Some(res) => {
+                        reply_usage = parse_agy_stream_usage(line)
+                        reply_opt = .Some(res)
+                        break
+                    },
+                    .None => continue,
+                }
+            },
+            .None => {},
+        }
+        let now = std.perf.now_ns()
+        if now >= deadline_ns {
+            read_err = "agy warm session timed out"
+            break
+        }
+        let rem = deadline_ns - now
+        let wait_ns = if rem > 2_000_000_000u64 { 2_000_000_000u64 } else { rem }
+        chunk.clear()
+        let timed_out_slice = false
+        let got = try {
+            child.read_stdout_within(mut chunk, wait_ns)?
+        } catch {
+            e => {
+                match e.kind {
+                    std.sys.IoKind.TimedOut => {
+                        timed_out_slice = true
+                        0u64
+                    },
+                    _ => {
+                        read_err = "agy warm read failed: ${fmt_io_err(e)}"
+                        break
+                    },
+                }
+            },
+        }
+        if timed_out_slice {
+            continue
+        }
+        if got == 0u64 {
+            read_err = "agy warm session closed unexpectedly"
+            break
+        }
+        w.pending.push_bytes(chunk.view_of())
+    }
+
+    let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    match move reply_opt {
+        .Some(res) => {
+            let prev = std.mem.replace(mut w.child, .Some(move child))
+            match move prev {
+                .Some(old_c) => old_c.abort(),
+                .None => {},
+            }
+            w.turns = w.turns + 1u64
+            if res.0 {
+                BackendReply {
+                    kind: BackendKind.Agy,
+                    ok: true,
+                    raw_text: res.1.trim(),
+                    error: "",
+                    elapsed_ms: elapsed_ms,
+                    input_tokens: reply_usage.0,
+                    output_tokens: reply_usage.1,
+                    cached_tokens: reply_usage.2,
+                    total_tokens: reply_usage.3,
+                }
+            } else {
+                BackendReply {
+                    kind: BackendKind.Agy,
+                    ok: false,
+                    raw_text: "",
+                    error: "agy error: ${res.1}",
+                    elapsed_ms: elapsed_ms,
+                    input_tokens: reply_usage.0,
+                    output_tokens: reply_usage.1,
+                    cached_tokens: reply_usage.2,
+                    total_tokens: reply_usage.3,
+                }
+            }
+        },
+        .None => {
+            child.abort()
+            w.pending.clear()
+            w.turns = 0u64
+            BackendReply {
+                kind: BackendKind.Agy,
+                ok: false,
+                raw_text: "",
+                error: if read_err.is_empty() { "agy warm session failed" } else { read_err },
+                elapsed_ms: elapsed_ms,
+            }
+        },
+    }
+}
+
+fn call_agy_ex(prompt: str, model: str, effort: str, timeout_ns: u64) -> BackendReply needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
+    let info = probe_agy()
+    if !info.available {
+        return BackendReply {
+            kind: BackendKind.Agy,
+            ok: false,
+            raw_text: "",
+            error: info.note,
+            elapsed_ms: 0u64,
+        }
+    }
+    let want_model = effective_agy_model(model)
+    let cmd = std.sys.command(info.path)
+    std.sys.arg(mut cmd, "--disable-slash-commands")
+    std.sys.arg(mut cmd, "--sandbox")
+    std.sys.arg(mut cmd, "--add-dir")
+    let add_dir_w = win_exe_dir()
+    std.sys.arg(mut cmd, if add_dir_w.is_empty() { "." } else { add_dir_w })
+    if !want_model.is_empty() {
+        std.sys.arg(mut cmd, "--model")
+        std.sys.arg(mut cmd, want_model)
+    }
+    if !effort.is_empty() {
+        std.sys.arg(mut cmd, "--effort")
+        std.sys.arg(mut cmd, effort)
+    }
+    std.sys.arg(mut cmd, "-p")
+    std.sys.arg(mut cmd, prompt)
+    std.sys.timeout(mut cmd, timeout_ns)
+
+    try {
+        let out = run_with_null_stdin(cmd)?
+        if out.timed_out {
+            return BackendReply {
+                kind: BackendKind.Agy,
+                ok: false,
+                raw_text: "",
+                error: "agy timed out",
+                elapsed_ms: out.elapsed_ms,
+            }
+        }
+        match out.status {
+            std.sys.Exit.Code { code } => {
+                if code != 0u8 {
+                    let msg = if out.stderr.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() }
+                    return BackendReply {
+                        kind: BackendKind.Agy,
+                        ok: false,
+                        raw_text: "",
+                        error: "agy exit $code: $msg",
+                        elapsed_ms: out.elapsed_ms,
+                    }
+                }
+            },
+            _ => {
+                return BackendReply {
+                    kind: BackendKind.Agy,
+                    ok: false,
+                    raw_text: "",
+                    error: "agy terminated abnormally",
+                    elapsed_ms: out.elapsed_ms,
+                }
+            },
+        }
+        BackendReply {
+            kind: BackendKind.Agy,
+            ok: true,
+            raw_text: out.stdout.trim(),
+            error: "",
+            elapsed_ms: out.elapsed_ms,
+        }
+    } catch {
+        e => BackendReply {
+            kind: BackendKind.Agy,
+            ok: false,
+            raw_text: "",
+            error: "agy spawn failed: ${fmt_io_err(e)}",
+            elapsed_ms: 0u64,
+        },
+    }
+}
+
+fn call_agy(prompt: str, model: str, timeout_ns: u64) -> BackendReply needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
+    call_agy_ex(prompt, model, "", timeout_ns)
+}
+
+pub fn call_backend_high_reasoning_warm(
+    requested: BackendKind,
+    mut hr_worker: AgyWorker,
+    system_prompt: str,
+    user_prompt: str,
+    raw_request: str,
+    timeout_ns: u64,
+) -> (BackendReply, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
+    let chosen = resolve_backend(requested)
+    match chosen {
+        BackendKind.Agy => {
+            let hr_model = high_reasoning_agy_model()
+            let hr_timeout = if timeout_ns < 90_000_000_000u64 { 90_000_000_000u64 } else { timeout_ns }
+            let r = call_agy_warm(mut hr_worker, system_prompt, user_prompt, hr_model, hr_timeout)
+            (r, "agy/$hr_model")
+        },
+        BackendKind.Codex => (call_codex("${system_prompt}\n\n${user_prompt}", "", timeout_ns), "codex high-reasoning"),
+        BackendKind.Claude => (call_claude(system_prompt, user_prompt, "", timeout_ns), "claude high-reasoning"),
+        _ => (demo_reply(raw_request), "demo"),
+    }
+}
+
+pub fn call_backend_high_reasoning(
+    requested: BackendKind,
+    system_prompt: str,
+    user_prompt: str,
+    raw_request: str,
+    timeout_ns: u64,
+) -> (BackendReply, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
+    let chosen = resolve_backend(requested)
+    match chosen {
+        BackendKind.Agy => {
+            let hr_model = high_reasoning_agy_model()
+            let hr_timeout = if timeout_ns < 90_000_000_000u64 { 90_000_000_000u64 } else { timeout_ns }
+            let r = call_agy_ex("${system_prompt}\n\n${user_prompt}", hr_model, "", hr_timeout)
+            (r, "agy/$hr_model")
+        },
+        BackendKind.Codex => (call_codex("${system_prompt}\n\n${user_prompt}", "", timeout_ns), "codex high-reasoning"),
+        BackendKind.Claude => (call_claude(system_prompt, user_prompt, "", timeout_ns), "claude high-reasoning"),
+        _ => (demo_reply(raw_request), "demo"),
+    }
+}
+
+pub fn call_backend_warm(
+    requested: BackendKind,
+    model: str,
+    mut agy_worker: AgyWorker,
+    system_prompt: str,
+    user_prompt: str,
+    raw_request: str,
+    timeout_ns: u64,
+) -> BackendReply needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
+    let chosen = resolve_backend(requested)
+    match chosen {
+        BackendKind.Codex => call_codex("${system_prompt}\n\n${user_prompt}", model, timeout_ns),
+        BackendKind.Claude => call_claude(system_prompt, user_prompt, model, timeout_ns),
+        BackendKind.Agy => call_agy_warm(mut agy_worker, system_prompt, user_prompt, model, timeout_ns),
+        BackendKind.Demo => demo_reply(raw_request),
+        BackendKind.Auto => demo_reply(raw_request),
+    }
+}
+
+pub fn call_backend(
+    requested: BackendKind,
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+    raw_request: str,
+    timeout_ns: u64,
+) -> BackendReply needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
+    let chosen = resolve_backend(requested)
+    match chosen {
+        BackendKind.Codex => call_codex("${system_prompt}\n\n${user_prompt}", model, timeout_ns),
+        BackendKind.Claude => call_claude(system_prompt, user_prompt, model, timeout_ns),
+        BackendKind.Agy => call_agy("${system_prompt}\n\n${user_prompt}", model, timeout_ns),
+        BackendKind.Demo => demo_reply(raw_request),
+        BackendKind.Auto => demo_reply(raw_request),
+    }
+}

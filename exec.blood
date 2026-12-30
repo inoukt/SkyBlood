@@ -1,0 +1,353 @@
+namespace skyblood
+
+// Executor layer:
+//   - Sim (default): safe in-memory simulated desktop (no OS input injected).
+//   - Native (--native): real Win32 actions via Win32Bridge (ShellExecuteW,
+//     SendInput, UI Automation click-by-label, GDI screen capture).
+// DryRun ALWAYS blocks execution regardless of target.
+
+@derive(Copy, Eq)
+pub enum ExecTarget {
+    Sim,
+    Native,
+}
+
+pub fn target_str(t: ExecTarget) -> str {
+    match t {
+        ExecTarget.Sim => "sim",
+        ExecTarget.Native => "native",
+    }
+}
+
+pub struct DesktopState {
+    pub active_app: str,
+    pub cursor_x: i64,
+    pub cursor_y: i64,
+    pub scroll_y: i64,
+    pub typed_log: Vec<str>,
+    pub actions_run: u64,
+    pub actions_blocked: u64,
+}
+
+pub fn new_desktop() -> DesktopState {
+    DesktopState {
+        active_app: "Desktop",
+        cursor_x: 0i64,
+        cursor_y: 0i64,
+        scroll_y: 0i64,
+        typed_log: Vec.new(),
+        actions_run: 0u64,
+        actions_blocked: 0u64,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ExecStatus {
+    DryRun,
+    Executed,
+    Denied,
+    SkippedByUser,
+    StoppedEsc,
+    Failed,
+}
+
+pub fn status_tag(s: ExecStatus) -> str {
+    match s {
+        ExecStatus.DryRun => "DRY-RUN",
+        ExecStatus.Executed => "OK",
+        ExecStatus.Denied => "BLOCKED",
+        ExecStatus.SkippedByUser => "SKIPPED",
+        ExecStatus.StoppedEsc => "STOP-ESC",
+        ExecStatus.Failed => "FAIL",
+    }
+}
+
+fn clamp_i32(v: i64) -> i32 {
+    std.num.clamp(v, -32768i64, 32767i64).to_i32()
+}
+
+fn exec_sim_cmd(mut d: DesktopState, cmd: Cmd) -> ExecStatus {
+    match cmd {
+        Cmd.Click { x, y } => {
+            d.cursor_x = x
+            d.cursor_y = y
+        },
+        Cmd.DoubleClick { x, y } => {
+            d.cursor_x = x
+            d.cursor_y = y
+        },
+        Cmd.RightClick { x, y } => {
+            d.cursor_x = x
+            d.cursor_y = y
+        },
+        Cmd.Move { x, y } => {
+            d.cursor_x = x
+            d.cursor_y = y
+        },
+        Cmd.Drag { x2, y2, .. } => {
+            d.cursor_x = x2
+            d.cursor_y = y2
+        },
+        Cmd.Path { pts } => {
+            if pts.len() >= 2u64 {
+                d.cursor_x = pts[pts.len() - 2u64]
+                d.cursor_y = pts[pts.len() - 1u64]
+            }
+        },
+        Cmd.Circle { cx, cy, .. } => {
+            d.cursor_x = cx
+            d.cursor_y = cy
+        },
+        Cmd.Arc { cx, cy, .. } => {
+            d.cursor_x = cx
+            d.cursor_y = cy
+        },
+        Cmd.Poly { pts } => {
+            if pts.len() >= 2u64 {
+                d.cursor_x = pts[0u64]
+                d.cursor_y = pts[1u64]
+            }
+        },
+        Cmd.ClickElement { .. } => {},
+        Cmd.ClickLabel { .. } => {},
+        Cmd.TypeText { text } => {
+            d.typed_log.push(text.clone())
+        },
+        Cmd.PasteText { text } => {
+            d.typed_log.push(text.clone())
+        },
+        Cmd.ClearField => {},
+        Cmd.Press { .. } => {},
+        Cmd.Scroll { dir, amount } => {
+            match dir {
+                ScrollDir.Down => d.scroll_y = d.scroll_y + amount,
+                ScrollDir.Up => d.scroll_y = d.scroll_y - amount,
+                _ => {},
+            }
+        },
+        Cmd.ScrollElement { dir, amount, .. } => {
+            match dir {
+                ScrollDir.Down => d.scroll_y = d.scroll_y + amount,
+                ScrollDir.Up => d.scroll_y = d.scroll_y - amount,
+                _ => {},
+            }
+        },
+        Cmd.OpenApp { name } => {
+            d.active_app = name.clone()
+        },
+        Cmd.FocusWindow { title } => {
+            d.active_app = title.clone()
+        },
+        Cmd.WindowAction { .. } => {},
+        Cmd.Observe { .. } => {},
+        Cmd.AskHuman { .. } => {},
+        Cmd.AskChoice { .. } => {},
+        Cmd.Remember { .. } => {},
+        Cmd.Wait { .. } => {},
+        Cmd.Say { .. } => {},
+        Cmd.Done { .. } => {},
+    }
+    d.actions_run = d.actions_run + 1u64
+    ExecStatus.Executed
+}
+
+fn exec_native_cmd(mut d: DesktopState, cmd: Cmd) -> ExecStatus needs { Win32Bridge } {
+    if Win32Bridge.esc_down() != 0i32 {
+        d.actions_blocked = d.actions_blocked + 1u64
+        return ExecStatus.StoppedEsc
+    }
+    let rc: i32 = match cmd {
+        Cmd.Click { x, y } => {
+            d.cursor_x = x
+            d.cursor_y = y
+            Win32Bridge.click_xy(clamp_i32(x), clamp_i32(y), 0i32, 1i32)
+        },
+        Cmd.DoubleClick { x, y } => {
+            d.cursor_x = x
+            d.cursor_y = y
+            Win32Bridge.click_xy(clamp_i32(x), clamp_i32(y), 0i32, 2i32)
+        },
+        Cmd.RightClick { x, y } => {
+            d.cursor_x = x
+            d.cursor_y = y
+            Win32Bridge.click_xy(clamp_i32(x), clamp_i32(y), 1i32, 1i32)
+        },
+        Cmd.Move { x, y } => {
+            d.cursor_x = x
+            d.cursor_y = y
+            Win32Bridge.move_xy(clamp_i32(x), clamp_i32(y))
+        },
+        Cmd.Drag { x1, y1, x2, y2 } => {
+            d.cursor_x = x2
+            d.cursor_y = y2
+            Win32Bridge.drag_xy(clamp_i32(x1), clamp_i32(y1), clamp_i32(x2), clamp_i32(y2), 12i32)
+        },
+        Cmd.Path { pts } => {
+            if pts.len() >= 2u64 {
+                d.cursor_x = pts[pts.len() - 2u64]
+                d.cursor_y = pts[pts.len() - 1u64]
+            }
+            let s = ""
+            for v in pts {
+                if !s.is_empty() { s.push(" ") }
+                s.push("$v")
+            }
+            win_path_str(s)
+        },
+        Cmd.Circle { cx, cy, rx, ry } => {
+            d.cursor_x = cx
+            d.cursor_y = cy
+            Win32Bridge.arc_xy(clamp_i32(cx), clamp_i32(cy), clamp_i32(rx), clamp_i32(ry), 0i32, 360i32)
+        },
+        Cmd.Arc { cx, cy, rx, ry, a1, a2 } => {
+            d.cursor_x = cx
+            d.cursor_y = cy
+            Win32Bridge.arc_xy(clamp_i32(cx), clamp_i32(cy), clamp_i32(rx), clamp_i32(ry), clamp_i32(a1), clamp_i32(a2))
+        },
+        Cmd.Poly { pts } => {
+            if pts.len() >= 2u64 {
+                d.cursor_x = pts[0u64]
+                d.cursor_y = pts[1u64]
+            }
+            let s = ""
+            for v in pts {
+                if !s.is_empty() { s.push(" ") }
+                s.push("$v")
+            }
+            win_poly_str(s)
+        },
+        Cmd.ClickElement { id, button, count } => {
+            Win32Bridge.click_element(clamp_i32(id), clamp_i32(button), clamp_i32(count))
+        },
+        Cmd.ClickLabel { label } => win_click_label(label),
+        Cmd.TypeText { text } => {
+            d.typed_log.push(text.clone())
+            win_type_text(text)
+        },
+        Cmd.PasteText { text } => {
+            d.typed_log.push(text.clone())
+            win_paste_text(text)
+        },
+        Cmd.ClearField => {
+            let r1 = win_press_combo("ctrl+a")
+            if r1 != 0i32 {
+                r1
+            } else {
+                Win32Bridge.sleep_ms(30i32)
+                win_press_combo("backspace")
+            }
+        },
+        Cmd.Press { combo } => win_press_combo(combo),
+        Cmd.Scroll { dir, amount } => {
+            let amt = clamp_i32(amount)
+            match dir {
+                ScrollDir.Down => {
+                    d.scroll_y = d.scroll_y + amount
+                    Win32Bridge.scroll_delta(0i32, -amt)
+                },
+                ScrollDir.Up => {
+                    d.scroll_y = d.scroll_y - amount
+                    Win32Bridge.scroll_delta(0i32, amt)
+                },
+                ScrollDir.Left => Win32Bridge.scroll_delta(-amt, 0i32),
+                ScrollDir.Right => Win32Bridge.scroll_delta(amt, 0i32),
+            }
+        },
+        Cmd.ScrollElement { id, dir, amount } => {
+            let amt = clamp_i32(amount)
+            let eid = clamp_i32(id)
+            match dir {
+                ScrollDir.Down => {
+                    d.scroll_y = d.scroll_y + amount
+                    Win32Bridge.scroll_element(eid, 0i32, -amt)
+                },
+                ScrollDir.Up => {
+                    d.scroll_y = d.scroll_y - amount
+                    Win32Bridge.scroll_element(eid, 0i32, amt)
+                },
+                ScrollDir.Left => Win32Bridge.scroll_element(eid, -amt, 0i32),
+                ScrollDir.Right => Win32Bridge.scroll_element(eid, amt, 0i32),
+            }
+        },
+        Cmd.OpenApp { name } => {
+            d.active_app = name.clone()
+            win_open_app(name)
+        },
+        Cmd.FocusWindow { title } => {
+            d.active_app = title.clone()
+            win_focus_window(title)
+        },
+        Cmd.WindowAction { action } => win_window_action(action),
+        Cmd.Observe { .. } => {
+            Win32Bridge.wait_settle(900i32)
+        },
+        Cmd.AskHuman { .. } => 0i32,
+        Cmd.AskChoice { .. } => 0i32,
+        Cmd.Remember { .. } => 0i32,
+        Cmd.Wait { ms } => {
+            Win32Bridge.sleep_ms(clamp_i32(ms))
+            0i32
+        },
+        Cmd.Say { .. } => 0i32,
+        Cmd.Done { .. } => 0i32,
+    }
+    if rc == -99i32 {
+        d.actions_blocked = d.actions_blocked + 1u64
+        return ExecStatus.StoppedEsc
+    }
+    if rc != 0i32 {
+        d.actions_blocked = d.actions_blocked + 1u64
+        return ExecStatus.Failed
+    }
+    d.actions_run = d.actions_run + 1u64
+    ExecStatus.Executed
+}
+
+// Pure simulated entry point (used by unit tests and Sim mode).
+pub fn apply_cmd(mut d: DesktopState, cmd: Cmd, mode: Mode, verdict: Verdict, approved: bool) -> ExecStatus {
+    match verdict.risk {
+        Risk.Deny => {
+            d.actions_blocked = d.actions_blocked + 1u64
+            return ExecStatus.Denied
+        },
+        _ => {},
+    }
+    match mode {
+        Mode.DryRun => return ExecStatus.DryRun,
+        _ => {},
+    }
+    if verdict.risk == Risk.Confirm && !approved {
+        d.actions_blocked = d.actions_blocked + 1u64
+        return ExecStatus.SkippedByUser
+    }
+    exec_sim_cmd(mut d, cmd)
+}
+
+pub fn apply_cmd_target(
+    mut d: DesktopState,
+    cmd: Cmd,
+    mode: Mode,
+    target: ExecTarget,
+    verdict: Verdict,
+    approved: bool,
+) -> ExecStatus needs { Win32Bridge } {
+    match verdict.risk {
+        Risk.Deny => {
+            d.actions_blocked = d.actions_blocked + 1u64
+            return ExecStatus.Denied
+        },
+        _ => {},
+    }
+    match mode {
+        Mode.DryRun => return ExecStatus.DryRun,
+        _ => {},
+    }
+    if verdict.risk == Risk.Confirm && !approved {
+        d.actions_blocked = d.actions_blocked + 1u64
+        return ExecStatus.SkippedByUser
+    }
+    match target {
+        ExecTarget.Sim => apply_cmd(mut d, cmd, mode, verdict, approved),
+        ExecTarget.Native => exec_native_cmd(mut d, cmd),
+    }
+}

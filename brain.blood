@@ -1,0 +1,2658 @@
+namespace skyblood
+
+// Base Brain loop:
+//   1. Check instant local command grammar (0 ms, no model call).
+//   2. For safe compound "open/focus/switch to <app> and ..." in Native mode,
+//      pre-open the window deterministically (0 ms LLM) so turn 1 already sees the live UI tree.
+//   3. Auto-learn concise per-app tips organically on first encounter (0 ms cache thereafter).
+//   4. Plan via warm backend (agy / codex / claude / demo), verify against live UI tree (0 ms),
+//      and run 1-shot warm repair if verifier finds missing controls or out-of-bounds coords.
+//   5. Multi-step `observe` loop (up to 4 hops): if a batch opens a new window/dialog/page
+//      or emits `observe`, pause, grab a fresh UI snapshot (~25 ms text), and continue.
+//   6. Local 1 ms visual-hash check detects no-op turns and refines app hints automatically.
+
+@derive(Copy, Eq)
+pub struct ExecOpts {
+    pub ask_user: bool,
+    pub gui_mode: bool,
+    pub persist_followup: bool = false,
+}
+
+pub struct StepResult {
+    pub cmd_text: str,
+    pub verdict: Verdict,
+    pub status: ExecStatus,
+    pub elem_label: str = "",
+}
+
+pub struct TurnRecord {
+    pub request: str,
+    pub target_window: str = "",
+    pub backend_used: str,
+    pub instant: bool,
+    pub elapsed_ms: u64,
+    pub input_tokens: u64 = 0u64,
+    pub output_tokens: u64 = 0u64,
+    pub cached_tokens: u64 = 0u64,
+    pub total_tokens: u64 = 0u64,
+    pub steps: Vec<StepResult>,
+    pub notes: Vec<str>,
+    pub error: str,
+}
+
+pub struct Session {
+    pub backend: BackendKind,
+    pub model: str,
+    pub mode: Mode,
+    pub target: ExecTarget,
+    pub vision_mode: i64,
+    pub prefer_no_login: bool = true,
+    pub session_tokens: u64 = 0u64,
+    pub last_svg_text: str = "",
+    pub last_plan_sig: str = "",
+    pub last_choice_note: str = "",
+    pub vision_retry_used: bool = false,
+    pub persist_art_round: u64 = 0u64,
+    pub last_vision_hash: u64,
+    pub last_snap_text: str,
+    pub last_snap_win: str,
+    pub last_snap_worker_turns: u64,
+    pub desktop: DesktopState,
+    pub history: Vec<TurnRecord>,
+    pub timeout_ns: u64,
+    pub agy_worker: AgyWorker,
+    pub hr_worker: AgyWorker,
+}
+
+pub fn new_session(backend: BackendKind, mode: Mode) -> Session {
+    Session {
+        backend: backend,
+        model: "",
+        mode: mode,
+        target: ExecTarget.Sim,
+        vision_mode: 0i64,
+        last_vision_hash: 0u64,
+        last_snap_text: "",
+        last_snap_win: "",
+        last_snap_worker_turns: 0u64,
+        desktop: new_desktop(),
+        history: Vec.new(),
+        timeout_ns: 60_000_000_000u64,
+        agy_worker: new_agy_worker(),
+        hr_worker: new_agy_worker(),
+    }
+}
+
+pub fn warm_session(mut s: Session) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
+    match resolve_backend(s.backend) {
+        BackendKind.Agy => warm_agy_worker(mut s.agy_worker, s.model),
+        _ => false,
+    }
+}
+
+pub fn close_session(move s: Session) needs { std.sys.Process } {
+    close_agy_worker(move s.agy_worker)
+    close_agy_worker(move s.hr_worker)
+}
+
+pub fn build_system_prompt() -> str {
+    "You are SkyBlood, a Windows computer-use planner. Output ONLY one command per line, no prose or fences.\nCommands:\n  open \"App\" | focus \"Title\" | window maximize|minimize|restore|left|right|center\n  click #N | double-click #N | right-click #N  (PREFERRED over coords/labels)\n  click \"Name\" | click x y | double-click x y | right-click x y | move x y | drag x1 y1 x2 y2\n  path x1 y1 x2 y2 x3 y3 ...  (smooth curve) | circle cx cy r [ry] | arc cx cy rx ry a1 a2 | poly x1 y1 ...\n  type \"short\" | paste \"long/URL/UTF8\" | clear | press ctrl+t | scroll [#N] up|down|left|right [n]\n  observe \"reason\" | ask-human \"reason\" | ask-choice \"Q\" \"Default\" \"Alt\" | remember \"generic app tip\" | wait ms | say \"msg\" | done \"summary\"\n  Custom helper (Excel/CSV, MIDI music, WAV audio stats, bulk data, or failing clicks): <helper kind=\"csv|json|txt|mid|ps1|wav-stats\" path=\"file\">...</helper> (confirm-gated).\nRules:\n- Check Open windows first; focus/open and maximize/center target window before acting.\n- Prefer click #N from Controls (#N[Role]\"Name\"(x,y)). Skip [disabled]; check [checked]/[selected]/[expanded] before toggling.\n- Use paste for long/URL/accented text; clear before replacing field text.\n- If Content: rect=(l,t)-(r,b) center=(cx,cy) is present, keep ALL drawings/strokes strictly inside Content: (never center on outer Window).\n- Emit observe after opening dialogs, menus, tabs, URLs, or mode switches instead of guessing unseen controls.\n- If credentials/login/2FA/password or a robot/CAPTCHA/human verification check appears, NEVER guess passwords or click/bypass robot checks — immediately emit ask-human \"Please sign in or complete verification, then click Resume\".\n- When user says \"draw\", use live tools in the requested app (phased passes if big); when user says \"create/make/generate\", pick the cleanest/cheapest method (native <helper> file when complex). If a task is huge or ambiguous, ask-choice \"Question\" \"Default\" \"Alt\" (10s timer auto-picks Default if unanswered).\n- For follow-ups (\"continue\", \"add\", \"undo\"), check Recent and Window — stay in target app and align with prior coords without clearing.\nKeep plans short, accurate, and safe. End with observe \"...\", ask-human \"...\", or done \"...\"."
+}
+
+fn clip_str(s: str, max_len: u64) -> str {
+    if s.len() <= max_len {
+        return s.clone()
+    }
+    let end = s.floor_char_boundary(max_len)
+    "${s[0u64..end]}..."
+}
+
+// Compact multi-turn memory injected on hop 0 only:
+// - Warm agy worker already holds conversation history -> 1 tiny anchor line (<40 tokens).
+// - Stateless backends (codex/claude/fresh worker) -> last 2 compact lines.
+pub fn format_recent_history_n(history: [TurnRecord], max_items: u64) -> str {
+    if history.is_empty() || max_items == 0u64 {
+        return ""
+    }
+    let start = if history.len() > max_items { history.len() - max_items } else { 0u64 }
+    let out = "\nRecent:\n"
+    let i = start
+    while i < history.len() {
+        let h = history[i]
+        let req = if contains_sensitive_data(h.request) { "(redacted sensitive request)" } else { clip_str(h.request, 64u64) }
+        let win = if h.target_window.is_empty() || is_sensitive_window_title(h.target_window) { "unknown" } else { clip_str(h.target_window, 36u64) }
+        let acts = ""
+        let act_count = 0u64
+        let done_sum = ""
+        for st in h.steps {
+            if st.status == ExecStatus.Executed || st.status == ExecStatus.DryRun {
+                if st.cmd_text.starts_with("done ") {
+                    let raw_done = unquote(st.cmd_text[5u64..st.cmd_text.len()].trim())
+                    done_sum = if contains_sensitive_data(raw_done) { "(redacted)" } else { clip_str(raw_done, 70u64) }
+                } else if act_count < 4u64 && (
+                    st.cmd_text.starts_with("drag ")
+                    || st.cmd_text.starts_with("type ")
+                    || st.cmd_text.starts_with("paste ")
+                    || st.cmd_text.starts_with("open ")
+                    || st.cmd_text.starts_with("focus ")
+                ) {
+                    if !acts.is_empty() {
+                        acts.push("; ")
+                    }
+                    let safe_cmd = if contains_sensitive_data(st.cmd_text) { strip_quoted_payloads(st.cmd_text) } else { st.cmd_text.clone() }
+                    acts.push(clip_str(safe_cmd, 38u64))
+                    act_count = act_count + 1u64
+                }
+            }
+        }
+        out.push("  - \"$req\" [$win]")
+        if !acts.is_empty() {
+            out.push(" | $acts")
+        }
+        if !done_sum.is_empty() {
+            out.push(" | done: $done_sum")
+        }
+        out.push("\n")
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn format_recent_history(history: [TurnRecord]) -> str {
+    format_recent_history_n(history, 2u64)
+}
+
+pub fn build_user_prompt_and_snap_ex(mut s: Session, request: str, include_windows: bool, include_recent: bool, force_vision: bool, include_skills: bool) -> (str, str) needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
+    let recent_cap = if s.agy_worker.turns > 0u64 { 1u64 } else { 2u64 }
+    let recent_block = if include_recent { format_recent_history_n(s.history.view_of(), recent_cap) } else { "" }
+    match s.target {
+        ExecTarget.Native => {
+            let snap = win_ui_snapshot()
+            let active = win_active_window()
+            let use_delta = resolve_backend(s.backend) == BackendKind.Agy
+                && s.agy_worker.turns > 0u64
+                && s.agy_worker.turns == s.last_snap_worker_turns
+                && !include_windows
+            let snap_block = if snap.is_empty() {
+                "Window: \"$active\""
+            } else if use_delta {
+                compress_ui_snapshot_delta(s.last_snap_text, snap, s.last_snap_win, active)
+            } else {
+                snap.clone()
+            }
+            let hdr_line = if include_windows {
+                let sz = win_screen_size()
+                let cur = win_cursor_pos()
+                "Screen:${sz.0}x${sz.1} Cursor:(${cur.0},${cur.1}) Mode:${mode_str(s.mode)}\n"
+            } else {
+                ""
+            }
+            let win_block = if !include_windows {
+                ""
+            } else {
+                let wins = win_list_windows()
+                if wins.is_empty() { "" } else { "Open windows:\n$wins\n" }
+            }
+            let hints_block = if use_delta {
+                // Warm worker already has this app's hints in context; skip repeating them!
+                ""
+            } else {
+                let store = load_hints()
+                let matched = matching_hints_for_request(store, active, request, include_skills)
+                if matched.is_empty() {
+                    ""
+                } else {
+                    let hb = "\nHints:\n"
+                    for m in matched {
+                        hb.push("- $m\n")
+                    }
+                    hb
+                }
+            }
+            let parsed_snap = parse_snapshot(snap)
+            let ui_blind = snap.contains("(no exposed controls)")
+                || snap.contains("Sparse/opaque UIA")
+                || snap.contains("Runtime: remote-desktop")
+                || parsed_snap.control_names_lower.len() <= 2u64
+            // Privacy guard: NEVER auto-capture screenshots of sensitive/private windows (password managers, banking, incognito, sign-in).
+            let allow_auto_vis = !is_sensitive_window_title(active)
+            let vh_now = Win32Bridge.visual_hash()
+            let frame_moved = vh_now == 0u64 || vh_now != s.last_vision_hash
+            let want_vision = (force_vision && allow_auto_vis)
+                || s.vision_mode == 2i64
+                || (s.vision_mode == 1i64 && ui_blind && allow_auto_vis && frame_moved)
+            let vision_block = if want_vision {
+                if !force_vision && !frame_moved {
+                    "\nVision: (unchanged from previous frame — 0 vision tokens)\n"
+                } else {
+                    let vpath = std.path.join(win_exe_dir(), "skyblood-vision.jpg").replace("/", "\\")
+                    // 768px max edge JPEG Q68 fits in 1 vision tile (~258 tokens vs 2-4 tiles at 960px PNG)
+                    if win_capture_window_png(vpath, 768i32) == 0i32 {
+                        s.last_vision_hash = vh_now
+                        "\nVision crop (<=768px JPEG of Window rect): $vpath (call read_file on $vpath to inspect the live UI and locate non-UIA controls)\n"
+                    } else {
+                        ""
+                    }
+                }
+            } else {
+                ""
+            }
+            let narrate_hint = if ((Win32Bridge.gui_get_ui_prefs() >> 4i32) & 3i32) == 2i32 && include_recent {
+                "\nVoice narration ON: for multi-step or non-obvious tasks, optionally start with one brief friendly say \"...\" (<=12 words) explaining your plan.\n"
+            } else {
+                ""
+            }
+            let req_low = std.text.ascii_lower_str(request)
+            let is_web_ctx = req_low.contains("site")
+                || req_low.contains("website")
+                || req_low.contains("web")
+                || req_low.contains("online")
+                || req_low.contains("browser")
+                || req_low.contains("http")
+                || req_low.contains("chrome")
+                || req_low.contains("edge")
+                || req_low.contains("firefox")
+                || snap.contains("Runtime: web/")
+            let nologin_hint = if s.prefer_no_login && is_web_ctx && include_recent {
+                "\nWeb preference: favor free, NO-LOGIN websites over signup-gated ones unless the user names a specific account site.\n"
+            } else {
+                ""
+            }
+            let ctx = "$hdr_line$win_block$snap_block$vision_block$hints_block$recent_block$narrate_hint$nologin_hint"
+            ("Context:\n$ctx\nRequest: $request\nCommands:", snap)
+        },
+        ExecTarget.Sim => {
+            let ctx = "App:${s.desktop.active_app} Mode:${mode_str(s.mode)}(sim) Cursor:(${s.desktop.cursor_x},${s.desktop.cursor_y}) ScrollY:${s.desktop.scroll_y}$recent_block"
+            ("Context:\n$ctx\nRequest: $request\nCommands:", "")
+        },
+    }
+}
+
+pub fn build_user_prompt_and_snap(mut s: Session, request: str) -> (str, str) needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
+    build_user_prompt_and_snap_ex(mut s, request, true, true, false, false)
+}
+
+pub fn print_out(text: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+    } catch {
+        std.sys.IoError { .. } => {},
+    }
+}
+
+priv fn emit_gui(opts: ExecOpts, line: str) needs { Win32Bridge } {
+    if opts.gui_mode {
+        gui_append_log(line)
+        let t = line.trim()
+        if t.starts_with("* ") {
+            gui_set_status(t[2u64..t.len()].trim())
+        }
+    }
+}
+
+priv fn push_history(mut s: Session, rec: TurnRecord) {
+    if s.history.len() >= 24u64 {
+        let trimmed: Vec<TurnRecord> = Vec.new()
+        let hi = s.history.len() - 12u64
+        while hi < s.history.len() {
+            trimmed.push(s.history[hi].clone())
+            hi = hi + 1u64
+        }
+        s.history = move trimmed
+    }
+    s.history.push(rec.clone())
+}
+
+priv fn debug_log_path() -> str needs { std.sys.Env, Win32Bridge } {
+    let custom = try { std.os.env("SKYBLOOD_LOG")? } catch { NotFound => "" }
+    if !custom.is_empty() {
+        return custom
+    }
+    std.path.join(win_exe_dir(), "skyblood.log")
+}
+
+priv fn log_debug(section: str, body: str) needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
+    let path = debug_log_path()
+    let verbose = try { std.os.env("SKYBLOOD_DEBUG")? } catch { NotFound => "" }
+    let safe_body = redact_for_log(body)
+    let trimmed_body = if verbose == "1" { safe_body } else { clip_str(safe_body, 360u64) }
+    let prev = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+    let base = if prev.len() > 16384u64 {
+        let start = prev.floor_char_boundary(prev.len() - 8192u64)
+        prev[start..prev.len()].clone()
+    } else {
+        prev
+    }
+    let next = "${base}\n=== $section ===\n$trimmed_body\n"
+    try { std.sys.write_text(path, next)? } catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn read_yes_no(prompt_text: str) -> bool needs { std.sys.Stdio } {
+    print_out(prompt_text)
+    let reader = std.io.StdinLineReader.new(std.io.Options.bounded(1024u64))
+    try {
+        match reader.next_line()? {
+            .Some(line) => {
+                let low = std.text.ascii_lower_str(line.trim())
+                low == "y" || low == "yes"
+            },
+            .None => false,
+        }
+    } catch {
+        _ => false,
+    }
+}
+
+pub fn research_app(mut s: Session, app_name: str) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
+    let raw_target = if app_name.trim().is_empty() {
+        win_active_window()
+    } else {
+        app_name.trim()
+    }
+    let target = extract_app_key(raw_target)
+    if target.is_empty() {
+        return (false, "Skipped learning (sensitive, transient, or unrecognized window).")
+    }
+    let prompt = "[META-QUERY — reply with ONE concise plain-text hint only; resume command-only output on the next User request.] Give 2-3 generic Windows UI automation rules for \"$target\" (keyboard shortcuts, focus/selection quirks, or pitfalls). STRICT PRIVACY: generic UI mechanics ONLY — NEVER include personal names, emails, usernames, file paths, URLs, account numbers, or user data. Remember: in Windows apps, Esc cancels/discards edits — never say Esc commits. Max 260 chars, no markdown, no bullets."
+    let reply = call_backend_warm(
+        s.backend,
+        s.model,
+        mut s.agy_worker,
+        "You are a concise Windows UI automation researcher.",
+        prompt,
+        target,
+        s.timeout_ns,
+    )
+    if !reply.ok {
+        return (false, "Research failed: ${reply.error}")
+    }
+    let clean = sanitize_learned_hint(target, reply.raw_text)
+    if clean.is_empty() {
+        return (false, "Research skipped (empty or contained sensitive/personal data).")
+    }
+    add_or_update_hint(target, clean)
+    log_debug("AUTO-LEARN ($target, ${reply.elapsed_ms}ms)", clean)
+    (true, "Learned \"$target\" (${reply.elapsed_ms}ms): $clean")
+}
+
+priv fn resolve_is_demo(b: BackendKind) -> bool {
+    match b {
+        BackendKind.Demo => true,
+        _ => false,
+    }
+}
+
+priv fn maybe_auto_learn_active(mut s: Session, opts: ExecOpts, mut notes: Vec<str>) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
+    if s.target != ExecTarget.Native || resolve_is_demo(s.backend) {
+        return 0u64
+    }
+    let active = win_active_window()
+    let app_key = extract_app_key(active)
+    if app_key.is_empty() {
+        return 0u64
+    }
+    let store = load_hints()
+    if has_hint_for(store, active) {
+        return 0u64
+    }
+    // 0-token local auto-learn straight from live UI snapshot (avoids ~20k-token mid-task [META-QUERY]!).
+    // Users can still run explicit `skyblood learn <App>` / `/learn <App>` for deep LLM research.
+    let snap = win_ui_snapshot()
+    let local_tip = learn_local_from_snapshot(active, snap)
+    if local_tip.is_empty() {
+        return 0u64
+    }
+    add_or_update_hint(app_key, local_tip)
+    log_debug("LOCAL AUTO-LEARN ($app_key, 0 tok)", local_tip)
+    notes.push("learned local UI profile for \"$app_key\" (0 tok)")
+    emit_gui(opts, "  * learned local profile for \"$app_key\" (0 tok)\n")
+    0u64
+}
+
+priv fn maybe_refine_on_failure(mut s: Session, failed_summary: str, mut notes: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
+    if s.target != ExecTarget.Native || resolve_is_demo(s.backend) || failed_summary.is_empty() {
+        return
+    }
+    let active = win_active_window()
+    let app_key = extract_app_key(active)
+    if app_key.is_empty() {
+        return
+    }
+    let existing = matching_hints_for(load_hints(), active)
+    let prev = if existing.is_empty() { "(none)" } else { existing[0u64].clone() }
+    // Strip all quoted user payloads from failed steps before learning so personal text NEVER enters hints!
+    let safe_failed = strip_quoted_payloads(failed_summary)
+    let prompt = "[META-QUERY — reply with ONE concise plain-text hint only; resume command-only output on the next User request.] App: \"$app_key\"\nPrevious hint: $prev\nStructural steps that failed (user text redacted):\n$safe_failed\nWrite an updated compact plain-text hint (max 260 chars, no markdown) on generic UI mechanics ONLY — NEVER include personal data, emails, file paths, URLs, or user text."
+    let reply = call_backend_warm(
+        s.backend,
+        s.model,
+        mut s.agy_worker,
+        "You refine Windows UI automation tips from observed failures.",
+        prompt,
+        app_key,
+        s.timeout_ns,
+    )
+    if reply.ok {
+        s.session_tokens = s.session_tokens + reply.total_tokens
+        let clean = sanitize_learned_hint(app_key, reply.raw_text)
+        if !clean.is_empty() {
+            add_or_update_hint(app_key, clean)
+            let _ = record_app_memory(active, clean, true)
+            log_debug("REFINED HINT ($app_key, ${reply.elapsed_ms}ms)", clean)
+            notes.push("refined hint & pitfall for \"$app_key\" from failure")
+        }
+    }
+}
+
+priv fn verify_and_maybe_repair(
+    mut s: Session,
+    sys: str,
+    request: str,
+    live_snap: str,
+    move cmds: Vec<Cmd>,
+    opts: ExecOpts,
+    mut notes: Vec<str>,
+) -> (Vec<Cmd>, u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
+    if s.target != ExecTarget.Native || live_snap.is_empty() || resolve_is_demo(s.backend) {
+        return (move cmds, 0u64)
+    }
+    let report = verify_plan(cmds.view_of(), live_snap)
+    if report.issues.is_empty() {
+        return (move cmds, 0u64)
+    }
+    let issue_text = ""
+    for iss in report.issues {
+        issue_text.push("- $iss\n")
+    }
+    log_debug("VERIFY ISSUES", issue_text)
+    emit_gui(opts, "  * verifier caught ${report.issues.len()} issue(s), repairing...\n")
+    let repair_prompt = "Your previous plan had verifier issues against the live window snapshot:\n$issue_text\nOriginal request: $request\nFix ONLY those issues using exact control labels from Controls: and coordinates strictly inside Content:/Window:. Output ONLY the corrected commands ending with observe or done \"...\"."
+    let rep = call_backend_warm(s.backend, s.model, mut s.agy_worker, sys, repair_prompt, request, s.timeout_ns)
+    log_debug("REPAIR REPLY (${rep.elapsed_ms}ms ok=${rep.ok})", if rep.ok { rep.raw_text } else { rep.error })
+    if rep.ok {
+        let parsed = parse_plan(rep.raw_text)
+        if !parsed.cmds.is_empty() {
+            notes.push("verifier repaired ${report.issues.len()} issue(s) (${rep.elapsed_ms}ms)")
+            return (move parsed.cmds, rep.elapsed_ms)
+        }
+    }
+    notes.push("verifier flagged ${report.issues.len()} issue(s); kept original plan")
+    (move cmds, rep.elapsed_ms)
+}
+
+priv fn is_win_setup_cmd(c: Cmd) -> bool {
+    match c {
+        Cmd.OpenApp { .. } => true,
+        Cmd.FocusWindow { .. } => true,
+        Cmd.WindowAction { .. } => true,
+        Cmd.Wait { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn has_done_cmd(cmds: [Cmd]) -> bool {
+    for c in cmds {
+        match c {
+            Cmd.Done { .. } => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn has_observe_cmd(cmds: [Cmd]) -> bool {
+    for c in cmds {
+        match c {
+            Cmd.Observe { .. } => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn split_open_prefix(cmds: [Cmd]) -> (Vec<Cmd>, bool) {
+    let head: Vec<Cmd> = Vec.new()
+    if cmds.is_empty() {
+        return (move head, false)
+    }
+    let starts_win = match cmds[0u64] {
+        Cmd.OpenApp { .. } => true,
+        Cmd.FocusWindow { .. } => true,
+        Cmd.WindowAction { .. } => true,
+        _ => false,
+    }
+    if !starts_win {
+        return (move head, false)
+    }
+    let i = 0u64
+    let saw_wait = false
+    while i < cmds.len() && is_win_setup_cmd(cmds[i]) {
+        match cmds[i] {
+            Cmd.Wait { .. } => saw_wait = true,
+            _ => {},
+        }
+        head.push(cmds[i].clone())
+        i = i + 1u64
+    }
+    if i >= cmds.len() && has_done_cmd(cmds) {
+        return (Vec.new(), false)
+    }
+    if i >= cmds.len() && cmds.len() == 1u64 {
+        match cmds[0u64] {
+            Cmd.OpenApp { .. } => {},
+            Cmd.FocusWindow { .. } => {},
+            _ => return (Vec.new(), false),
+        }
+    }
+    if !saw_wait {
+        head.push(Cmd.Wait { ms: 300i64 })
+    }
+    (move head, true)
+}
+
+priv fn execute_cmds_batch(
+    mut s: Session,
+    move cmds: Vec<Cmd>,
+    opts: ExecOpts,
+    live_snap: str,
+) -> (Vec<StepResult>, bool, bool, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Win32Bridge } {
+    let results: Vec<StepResult> = Vec.new()
+    let aborted = false
+    let hit_observe = false
+    let redirected = false
+    for cmd in move cmds {
+        if opts.gui_mode {
+            let prc = Win32Bridge.gui_check_pause()
+            if prc == -1i32 {
+                emit_gui(opts, "  [STOP-ESC] [SAFE] (cancelled while paused)\n")
+                results.push(StepResult {
+                    cmd_text: "(paused)",
+                    verdict: Verdict { risk: Risk.Safe, reason: "cancelled while paused" },
+                    status: ExecStatus.StoppedEsc,
+                })
+                aborted = true
+                break
+            } else if prc == 2i32 {
+                redirected = true
+                break
+            } else if prc == 1i32 {
+                emit_gui(opts, "  * Resumed paused plan...\n")
+            }
+        }
+        let is_obs = match cmd {
+            Cmd.Observe { .. } => true,
+            _ => false,
+        }
+        let say_msg: Option<str> = match cmd {
+            Cmd.Say { message } => .Some(message.clone()),
+            _ => .None,
+        }
+        let ask_human_reason: Option<str> = match cmd {
+            Cmd.AskHuman { reason } => .Some(reason.clone()),
+            _ => .None,
+        }
+        let ask_choice_info: Option<(str, str, str)> = match cmd {
+            Cmd.AskChoice { question, opt_a, opt_b } => .Some((question.clone(), opt_a.clone(), opt_b.clone())),
+            _ => .None,
+        }
+        let remember_lesson: Option<str> = match cmd {
+            Cmd.Remember { lesson } => .Some(lesson.clone()),
+            _ => .None,
+        }
+        let formatted = format_cmd(cmd)
+        let elem_label = match cmd {
+            Cmd.ClickElement { id, .. } => resolve_element_label(live_snap, id),
+            _ => "",
+        }
+        let verdict = evaluate_cmd_with_label(cmd, elem_label)
+        let approved = if should_prompt_cmd(cmd, verdict, s.mode) {
+            if opts.ask_user {
+                if opts.gui_mode {
+                    gui_confirm("Allow this action?\n\n$formatted\n\nReason: ${verdict.reason}\nTarget: ${target_str(s.target)}")
+                } else {
+                    read_yes_no("  [CONFIRM] $formatted (${verdict.reason}) -- allow? [y/N]: ")
+                }
+            } else {
+                false
+            }
+        } else {
+            true
+        }
+        let status = apply_cmd_target(mut s.desktop, cmd, s.mode, s.target, verdict, approved)
+        emit_gui(opts, "  [${status_tag(status)}] [${risk_tag(verdict.risk)}] $formatted\n")
+        if opts.gui_mode && status == ExecStatus.Executed {
+            match say_msg {
+                .Some(m) => {
+                    let clean_m = m.trim()
+                    if !clean_m.is_empty() && !contains_sensitive_data(clean_m) {
+                        gui_speak_thought(clean_m)
+                    }
+                },
+                .None => {},
+            }
+        }
+        if status == ExecStatus.Executed && s.target == ExecTarget.Native {
+            match remember_lesson {
+                .Some(l) => {
+                    if record_app_memory(win_active_window(), l, false) {
+                        emit_gui(opts, "  * [MEMORY] Added reusable skill to App Memory Map\n")
+                        log_debug("APP MEMORY SKILL", l)
+                    }
+                },
+                .None => {},
+            }
+        }
+        results.push(StepResult {
+            cmd_text: formatted,
+            verdict: verdict,
+            status: status,
+            elem_label: elem_label,
+        })
+        if status == ExecStatus.StoppedEsc || status == ExecStatus.Denied || status == ExecStatus.SkippedByUser {
+            aborted = true
+            break
+        }
+        if s.target == ExecTarget.Native && Win32Bridge.soft_stop() != 0i32 {
+            emit_gui(opts, "  [STOP-Q] [SAFE] Stopped cleanly after current macro move [Q]\n")
+            aborted = true
+            break
+        }
+        match ask_human_reason {
+            .Some(r) => {
+                let hmsg = if r.trim().is_empty() {
+                    "Human action needed — please complete on screen, then click Resume (or say 'resume')"
+                } else {
+                    r.trim()
+                }
+                // Try ONE 768px Vision glance before interrupting the human for non-exposed UI controls
+                // (NEVER bypasses real login / 2FA / CAPTCHA / permission / payment / sensitive gates!).
+                let hm_low = std.text.ascii_lower_str(hmsg)
+                let real_human_gate = hm_low.contains("login")
+                    || hm_low.contains("sign in")
+                    || hm_low.contains("sign-in")
+                    || hm_low.contains("log in")
+                    || hm_low.contains("2fa")
+                    || hm_low.contains("mfa")
+                    || hm_low.contains("otp")
+                    || hm_low.contains("password")
+                    || hm_low.contains("credential")
+                    || hm_low.contains("captcha")
+                    || hm_low.contains("robot")
+                    || hm_low.contains("verif")
+                    || hm_low.contains("permission")
+                    || hm_low.contains("pay")
+                    || hm_low.contains("card")
+                    || hm_low.contains("transfer")
+                    || hm_low.contains("delete")
+                    || hm_low.contains("bank")
+                    || hm_low.contains("tax")
+                    || hm_low.contains("connexion")
+                    || hm_low.contains("mot de passe")
+                if !real_human_gate && !s.vision_retry_used && s.target == ExecTarget.Native {
+                    s.vision_retry_used = true
+                    s.last_vision_hash = 0u64
+                    s.last_choice_note = "VISION FALLBACK: Previous control was not exposed in UIA — inspect the fresh Vision crop (skyblood-vision.jpg) and act directly instead of asking the human."
+                    emit_gui(opts, "  \u{2726} [VISION-RETRY] Non-UIA control — taking 1 Vision glance before asking human...\n")
+                    hit_observe = true
+                    break
+                }
+                emit_gui(opts, "  \u{23F8} [HUMAN-HANDOFF] $hmsg\n")
+                let hrc = if opts.gui_mode {
+                    gui_pause_for_human(hmsg)
+                } else if opts.ask_user {
+                    // Visible topmost Win32 dialog even in CLI mode (never hang silently on stdin!).
+                    if gui_choice_timeout(hmsg, "Resume", "Cancel", 60i32) == 0i32 { 1i32 } else { -1i32 }
+                } else {
+                    1i32
+                }
+                if hrc == -1i32 {
+                    aborted = true
+                    break
+                } else if hrc == 2i32 {
+                    redirected = true
+                    break
+                } else {
+                    emit_gui(opts, "  * Human handoff complete — re-observing screen...\n")
+                    hit_observe = true
+                    break
+                }
+            },
+            .None => {},
+        }
+        match ask_choice_info {
+            .Some(ci) => {
+                emit_gui(opts, "  ? [CHOICE 10s] ${ci.0}  [A=default: \"${ci.1}\" | B: \"${ci.2}\"]\n")
+                let picked_idx = if opts.ask_user {
+                    gui_choice_timeout(ci.0, ci.1, ci.2, 10i32)
+                } else {
+                    0i32
+                }
+                let picked = if picked_idx == 1i32 { ci.2.clone() } else { ci.1.clone() }
+                emit_gui(opts, "  * Choice selected: \"$picked\"\n")
+                s.last_choice_note = "User chose: \"$picked\" (from \"${ci.0}\") — proceed with this choice."
+                hit_observe = true
+                break
+            },
+            .None => {},
+        }
+        if is_obs {
+            hit_observe = true
+            break
+        }
+    }
+    (move results, aborted, hit_observe, redirected)
+}
+
+pub struct HelperBlock {
+    pub kind: str,
+    pub path: str,
+    pub body: str,
+}
+
+fn extract_tag_attr(tag: str, attr_name: str) -> str {
+    let key = "$attr_name=\""
+    let pos_opt: Option<u64> = try { .Some(tag.find(key)?) } catch { NotFound => .None }
+    let start = match pos_opt {
+        .Some(p) => p + key.len(),
+        .None => return "",
+    }
+    let tail = tag[start..tag.len()]
+    let end_opt: Option<u64> = try { .Some(tail.find("\"")?) } catch { NotFound => .None }
+    match end_opt {
+        .Some(e) => tail[0u64..e].trim(),
+        .None => "",
+    }
+}
+
+// Extract a `<helper kind="..." path="...">...</helper>` block emitted by the planner.
+pub fn extract_helper_block(raw: str) -> Option<HelperBlock> {
+    let start_opt: Option<u64> = try { .Some(raw.find("<helper")?) } catch { NotFound => .None }
+    let s_idx = match start_opt {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let from_open = raw[s_idx..raw.len()]
+    let gt_opt: Option<u64> = try { .Some(from_open.find(">")?) } catch { NotFound => .None }
+    let gt = match gt_opt {
+        .Some(g) => g,
+        .None => return .None,
+    }
+    let open_tag = from_open[0u64..(gt + 1u64)]
+    let after_gt = from_open[(gt + 1u64)..from_open.len()]
+    let close_opt: Option<u64> = try { .Some(after_gt.find("</helper>")?) } catch { NotFound => .None }
+    let close_idx = match close_opt {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    let kind = std.text.ascii_lower_str(extract_tag_attr(open_tag, "kind"))
+    let path = extract_tag_attr(open_tag, "path")
+    let body = after_gt[0u64..close_idx].trim()
+    if kind.is_empty() {
+        return .None
+    }
+    .Some(HelperBlock { kind: kind, path: path, body: body })
+}
+
+// Safety Gate for request-specific custom helpers (Excel CSVs, MIDI scores, audio analysis, PowerShell helpers).
+pub fn evaluate_helper_risk(kind: str, path: str, body: str) -> Verdict {
+    let low_k = std.text.ascii_lower_str(kind.trim())
+    let low_p = std.text.ascii_lower_str(path.trim())
+    let low_b = std.text.ascii_lower_str(body)
+
+    if low_p.contains("\\windows\\") || low_p.contains("/windows/") || low_p.contains("system32")
+        || low_p.contains("\\program files") || low_p.contains("..")
+    {
+        return Verdict { risk: Risk.Deny, reason: "helper path targets protected or parent directory" }
+    }
+    if low_k == "wav-stats" || low_k == "audio-stats" {
+        return Verdict { risk: Risk.Safe, reason: "read-only local WAV audio diagnostics" }
+    }
+    if low_k == "ps1" || low_k == "powershell" || low_k == "script" {
+        if low_b.contains("rm -rf")
+            || (low_b.contains("remove-item") && (low_b.contains("-recurse") || low_b.contains("-force")))
+            || low_b.contains("format-volume")
+            || low_b.contains("format ")
+            || low_b.contains("diskpart")
+            || low_b.contains("reg delete")
+            || low_b.contains("bcdedit")
+            || low_b.contains("cipher /w")
+            || low_b.contains("invoke-expression")
+            || low_b.contains("iex ")
+            || low_b.contains("iex(")
+            || low_b.contains("-encodedcommand")
+            || low_b.contains("-enc ")
+            || low_b.contains("invoke-webrequest")
+            || low_b.contains("iwr ")
+            || low_b.contains("invoke-restmethod")
+            || low_b.contains("irm ")
+            || low_b.contains("start-bitstransfer")
+            || low_b.contains("downloadstring")
+            || low_b.contains("downloadfile")
+            || low_b.contains("webclient")
+            || low_b.contains("certutil")
+            || low_b.contains("mshta")
+            || low_b.contains("rundll32")
+            || low_b.contains("schtasks")
+            || low_b.contains("-verb runas")
+            || low_b.contains("net user")
+            || low_b.contains("net localgroup")
+            || low_b.contains("shutdown")
+            || low_b.contains("del /s")
+        {
+            return Verdict { risk: Risk.Deny, reason: "blocked destructive or unsafe helper script pattern" }
+        }
+        return Verdict { risk: Risk.Confirm, reason: "runs custom PowerShell helper script" }
+    }
+    if low_k == "csv" || low_k == "tsv" || low_k == "json" || low_k == "txt"
+        || low_k == "md" || low_k == "html" || low_k == "xml" || low_k == "mid" || low_k == "midi"
+    {
+        return Verdict { risk: Risk.Confirm, reason: "writes structured helper file ($low_k)" }
+    }
+    Verdict { risk: Risk.Deny, reason: "unknown helper kind '$kind'" }
+}
+
+priv fn resolve_helper_path(raw_path: str, kind: str) -> str needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
+    let trimmed = raw_path.trim()
+    let bytes = std.bytes.of_str(trimmed)
+    let has_drive = bytes.len() >= 3u64 && bytes[1u64] == 58u8
+    if has_drive {
+        return trimmed
+    }
+    let fallback_name = if trimmed.is_empty() { "helper.$kind" } else { trimmed }
+    std.path.join(win_exe_dir(), fallback_name)
+}
+
+pub fn safe_v2_path(path: str) -> str {
+    let bytes = std.bytes.of_str(path)
+    let n = bytes.len()
+    let dot_pos = n
+    let i = n
+    while i > 0u64 {
+        let b = bytes[i - 1u64]
+        if b == 46u8 { dot_pos = i - 1u64; break }
+        if b == 92u8 || b == 47u8 { break }
+        i = i - 1u64
+    }
+    if dot_pos < n {
+        return "${path[0u64..dot_pos]}-v2${path[dot_pos..n]}"
+    }
+    "${path}-v2"
+}
+
+priv fn call_agy_fast_fallback(
+    mut s: Session,
+    sys: str,
+    user_prompt: str,
+    request: str,
+    orig_reason: str,
+    opts: ExecOpts,
+) -> BackendReply needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
+    if Win32Bridge.esc_down() != 0i32 || Win32Bridge.soft_stop() != 0i32 {
+        return BackendReply { kind: BackendKind.Agy, ok: false, raw_text: "", error: "stopped by user", elapsed_ms: 0u64 }
+    }
+    emit_gui(opts, "  \u{2726} [FALLBACK] Provider/model failed (${clip_str(orig_reason, 72u64)}) — retrying via agy/$DEFAULT_AGY_MODEL...\n")
+    log_debug("PROVIDER FALLBACK", "orig=$orig_reason -> agy/$DEFAULT_AGY_MODEL")
+    stop_agy_worker(mut s.agy_worker)
+    let saved_backend = s.backend
+    let saved_model = s.model.clone()
+    s.backend = BackendKind.Agy
+    s.model = DEFAULT_AGY_MODEL
+    let fb = call_agy_svg_interruptible(mut s, sys, user_prompt, request)
+    s.backend = saved_backend
+    s.model = saved_model
+    fb
+}
+
+priv fn execute_helper_block(hb: HelperBlock, s: Session, opts: ExecOpts) -> (ExecStatus, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, Win32Bridge } {
+    let v = evaluate_helper_risk(hb.kind, hb.path, hb.body)
+    if v.risk == Risk.Deny {
+        emit_gui(opts, "  [BLOCKED] [DENY] <helper kind=\"${hb.kind}\" path=\"${hb.path}\"> (${v.reason})\n")
+        return (ExecStatus.Denied, "Denied: ${v.reason}")
+    }
+    if s.mode == Mode.DryRun {
+        emit_gui(opts, "  [DRY-RUN] [${risk_tag(v.risk)}] <helper kind=\"${hb.kind}\" path=\"${hb.path}\">\n")
+        return (ExecStatus.DryRun, "Dry-run skipped helper")
+    }
+    if v.risk == Risk.Confirm {
+        let preview = clip_str(hb.body, 280u64)
+        let allowed = if !opts.ask_user {
+            false
+        } else if opts.gui_mode {
+            gui_confirm("Run custom helper?\n\nKind: ${hb.kind}\nPath: ${hb.path}\nReason: ${v.reason}\n\nPreview:\n$preview")
+        } else {
+            read_yes_no("  [CONFIRM HELPER] kind=${hb.kind} path=\"${hb.path}\" (${v.reason})\n$preview\n  Allow? [y/N]: ")
+        }
+        if !allowed {
+            emit_gui(opts, "  [SKIPPED] [CONFIRM] <helper kind=\"${hb.kind}\" path=\"${hb.path}\">\n")
+            return (ExecStatus.SkippedByUser, "Skipped by user")
+        }
+    }
+
+    if hb.kind == "wav-stats" || hb.kind == "audio-stats" {
+        let target_wav = if !hb.path.is_empty() { hb.path.clone() } else { hb.body.clone() }
+        let stats = win_audio_analyze_wav(target_wav)
+        if stats.is_empty() {
+            emit_gui(opts, "  [FAIL] [SAFE] audio-stats \"$target_wav\" (missing or unsupported WAV)\n")
+            return (ExecStatus.Failed, "audio-stats failed for \"$target_wav\"")
+        }
+        emit_gui(opts, "  [OK] [SAFE] audio-stats: $stats\n")
+        return (ExecStatus.Executed, "Audio stats for \"$target_wav\": $stats")
+    }
+
+    let out_path = resolve_helper_path(hb.path, hb.kind)
+    if hb.kind == "mid" || hb.kind == "midi" {
+        let n_notes = win_midi_write_score(hb.body, out_path)
+        if n_notes <= 0i32 {
+            emit_gui(opts, "  [FAIL] [CONFIRM] midi-write \"$out_path\" (rc=$n_notes)\n")
+            return (ExecStatus.Failed, "midi-write failed (rc=$n_notes)")
+        }
+        emit_gui(opts, "  [OK] [CONFIRM] midi-write \"$out_path\" ($n_notes notes)\n")
+        return (ExecStatus.Executed, "Wrote MIDI file \"$out_path\" ($n_notes notes). You can open it in the DAW.")
+    }
+
+    if hb.kind == "ps1" || hb.kind == "powershell" || hb.kind == "script" {
+        let sp = std.path.join(win_exe_dir(), "skyblood-helper.ps1")
+        let write_ok = try {
+            std.sys.write_text(sp, hb.body)?
+            true
+        } catch { _ => false }
+        if !write_ok {
+            return (ExecStatus.Failed, "Could not write temp helper script")
+        }
+        let cmd = std.sys.command("powershell.exe")
+        std.sys.arg(mut cmd, "-NoProfile")
+        std.sys.arg(mut cmd, "-NonInteractive")
+        std.sys.arg(mut cmd, "-ExecutionPolicy")
+        std.sys.arg(mut cmd, "Bypass")
+        std.sys.arg(mut cmd, "-File")
+        std.sys.arg(mut cmd, sp)
+        std.sys.timeout(mut cmd, 15_000_000_000u64)
+        let summary = try {
+            let out = std.sys.Process.run(cmd)?
+            try { std.sys.Fs.remove(sp)? } catch { _ => {} }
+            let stdout_t = clip_str(out.stdout.trim(), 400u64)
+            let stderr_t = clip_str(out.stderr.trim(), 220u64)
+            if out.timed_out {
+                "Helper timed out (15s)"
+            } else if !stderr_t.is_empty() && stdout_t.is_empty() {
+                "Helper stderr: $stderr_t"
+            } else {
+                "Helper output: $stdout_t"
+            }
+        } catch {
+            _ => {
+                try { std.sys.Fs.remove(sp)? } catch { _ => {} }
+                "Helper spawn failed"
+            },
+        }
+        emit_gui(opts, "  [OK] [CONFIRM] ps1 helper: ${clip_str(summary, 180u64)}\n")
+        return (ExecStatus.Executed, summary)
+    }
+
+// Structured data file (csv, tsv, json, txt, md, html, xml) with locked-file safe-save fallback (-v2)
+    let ok_w = try {
+        std.sys.write_text(out_path, hb.body)?
+        true
+    } catch { _ => false }
+    if !ok_w {
+        let alt_path = safe_v2_path(out_path)
+        let ok_alt = try {
+            std.sys.write_text(alt_path, hb.body)?
+            true
+        } catch { _ => false }
+        if !ok_alt {
+            emit_gui(opts, "  [FAIL] [CONFIRM] helper write \"$out_path\" (locked?)\n")
+            return (ExecStatus.Failed, "Failed writing \"$out_path\" and \"$alt_path\"")
+        }
+        emit_gui(opts, "  [OK] [CONFIRM] file was locked — saved copy -> \"$alt_path\" (${hb.body.len()}B)\n")
+        return (ExecStatus.Executed, "Original file locked; wrote safe copy \"$alt_path\" (${hb.body.len()} bytes).")
+    }
+    emit_gui(opts, "  [OK] [CONFIRM] helper wrote \"$out_path\" (${hb.body.len()}B)\n")
+    // Background draft -> 10s quick choice to open now or stay in background without stealing focus!
+    if opts.gui_mode && opts.ask_user {
+        let choice_idx = gui_choice_timeout(
+            "Created \"$out_path\" in the background. Open it now?",
+            "Keep in background",
+            "Open now",
+            10i32,
+        )
+        if choice_idx == 1i32 {
+            let _ = win_open_app(out_path)
+            emit_gui(opts, "  * Opened \"$out_path\" per user choice.\n")
+        } else {
+            emit_gui(opts, "  * Kept \"$out_path\" in background.\n")
+        }
+    }
+    (ExecStatus.Executed, "Wrote \"$out_path\" (${hb.body.len()} bytes). You can open it in the target app now.")
+}
+
+pub fn has_audio_ext(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path.trim())
+    low.ends_with(".wav")
+        || low.ends_with(".mp3")
+        || low.ends_with(".m4a")
+        || low.ends_with(".aac")
+        || low.ends_with(".ogg")
+        || low.ends_with(".opus")
+        || low.ends_with(".flac")
+}
+
+// Extract a local audio file path from a user request (supports quoted or bare Windows paths).
+pub fn extract_local_audio_path(request: str) -> str needs { std.sys.Fs } {
+    let candidates: Vec<str> = Vec.new()
+    let qparts = request.split("\"")
+    let qi = 0u64
+    for qp in qparts {
+        if qi % 2u64 == 1u64 {
+            let t = qp.trim()
+            if !t.is_empty() { candidates.push(t) }
+        }
+        qi = qi + 1u64
+    }
+    for tok in request.split(" ") {
+        let t = tok.trim()
+        if !t.is_empty() { candidates.push(t) }
+    }
+    for c in candidates {
+        if has_audio_ext(c) {
+            let exists = try { std.sys.Fs.exists(c)? } catch { _ => false }
+            if exists { return c.clone() }
+        }
+    }
+    ""
+}
+
+// Extract a local reference image path from a user request (supports quoted or bare Windows paths).
+pub fn extract_local_image_path(request: str) -> str needs { std.sys.Fs } {
+    let candidates: Vec<str> = Vec.new()
+    // 1. Check quoted substrings first (handles spaces in paths)
+    let qparts = request.split("\"")
+    let qi = 0u64
+    for qp in qparts {
+        if qi % 2u64 == 1u64 {
+            let t = qp.trim()
+            if !t.is_empty() { candidates.push(t) }
+        }
+        qi = qi + 1u64
+    }
+    // 2. Check whitespace tokens
+    for tok in request.split(" ") {
+        let t = tok.trim()
+        if !t.is_empty() { candidates.push(t) }
+    }
+    for c in candidates {
+        let low = std.text.ascii_lower_str(c)
+        let is_img = low.ends_with(".png")
+            || low.ends_with(".jpg")
+            || low.ends_with(".jpeg")
+            || low.ends_with(".bmp")
+            || low.ends_with(".webp")
+        if is_img {
+            let exists = try { std.sys.Fs.exists(c)? } catch { _ => false }
+            if exists { return c.clone() }
+        }
+    }
+    ""
+}
+
+// Extract `<svg ...>...</svg>` cleanly from an LLM reply (ignoring optional markdown fences or prose).
+pub fn extract_svg_block(raw: str) -> str {
+    let start: Option<u64> = try { .Some(raw.find("<svg")?) } catch { NotFound => .None }
+    let s_idx = match start {
+        .Some(i) => i,
+        .None => return "",
+    }
+    let tail = raw[s_idx..raw.len()]
+    let end: Option<u64> = try { .Some(tail.find("</svg>")?) } catch { NotFound => .None }
+    match end {
+        .Some(e) => tail[0u64..(e + 6u64)].clone(),
+        .None => "",
+    }
+}
+
+// Universal rotating 4-lens critique focus for ALL persistent workflows (zero subject/app hardcoding).
+priv fn next_persist_lens(mut s: Session, is_art: bool) -> str {
+    let r = s.persist_art_round % 4u64
+    s.persist_art_round = s.persist_art_round + 1u64
+    if is_art {
+        if r == 0u64 {
+            return "THIS PASS FOCUS — PROPORTIONS & STRUCTURE: inspect silhouette, symmetry, posture, and framing against the canvas; replace awkward or stiff shapes cleanly."
+        } else if r == 1u64 {
+            return "THIS PASS FOCUS — CLEAN EDGES & COLOR HARMONY: fix misaligned outlines, floating/stray fragments, or clashing colors using the live app palette."
+        } else if r == 2u64 {
+            return "THIS PASS FOCUS — GROUNDING, DEPTH & CONTRAST: improve figure-ground separation, contact shadows matched to the surface hue, and foreground/background balance."
+        }
+        return "THIS PASS FOCUS — FOCAL DETAILS & POLISH: sharpen the primary subject's key features and remove any remaining visual clutter."
+    }
+    if r == 0u64 {
+        "THIS PASS FOCUS — ERRORS & WRONG STATE: inspect the live screen carefully; spot typos, broken state, wrong values, misplaced elements, or failed steps and FIX them first instead of piling more work on top."
+    } else if r == 1u64 {
+        "THIS PASS FOCUS — COMPLETENESS & GAPS: compare live state against the user's goal; complete the biggest missing or half-finished piece cleanly."
+    } else if r == 2u64 {
+        "THIS PASS FOCUS — CLEANUP & CLARITY: remove clutter, duplicates, stray text/marks, messy layout, or misaligned elements without erasing valid progress."
+    } else {
+        "THIS PASS FOCUS — VERIFY & POLISH: double-check the result closely against every part of the goal, make one sharp final improvement (or wait 1500 + done \"standing by\" if everything genuinely checks out)."
+    }
+}
+
+priv fn call_agy_svg_interruptible(
+    mut s: Session,
+    sys: str,
+    user_prompt: str,
+    request: str,
+) -> BackendReply needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
+    if resolve_backend(s.backend) == BackendKind.Agy
+        && agy_stream_start(mut s.agy_worker, sys, user_prompt, s.model, s.timeout_ns)
+    {
+        let t0 = std.perf.now_ns()
+        while true {
+            if Win32Bridge.esc_down() != 0i32 || Win32Bridge.soft_stop() != 0i32 {
+                stop_agy_worker(mut s.agy_worker)
+                return BackendReply {
+                    kind: BackendKind.Agy,
+                    ok: false,
+                    raw_text: "",
+                    error: "stopped by user",
+                    elapsed_ms: (std.perf.now_ns() - t0) / 1_000_000u64,
+                }
+            }
+            match agy_stream_next(mut s.agy_worker, 60_000_000u64) {
+                StreamPoll.Wait => continue,
+                StreamPoll.Line { .. } => continue,
+                StreamPoll.Done { reply } => return reply,
+            }
+        }
+    }
+    call_backend_warm(s.backend, s.model, mut s.agy_worker, sys, user_prompt, request, s.timeout_ns)
+}
+
+pub fn run_turn_with(
+    mut s: Session,
+    request: str,
+    opts: ExecOpts,
+) -> TurnRecord needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, Win32Bridge } {
+    // Clear any latched Esc/stop flag and loop-breaker history ONLY at the start of a fresh user turn,
+    // never on a persistent follow-up pass (so K/Q/Esc/mouse stops always stick and lenses advance!).
+    if !opts.persist_followup {
+        s.last_plan_sig = ""
+        s.persist_art_round = 0u64
+        if s.target == ExecTarget.Native {
+            Win32Bridge.reset_stop()
+        }
+    }
+    if s.target == ExecTarget.Native && (Win32Bridge.esc_down() != 0i32 || Win32Bridge.soft_stop() != 0i32) {
+        return TurnRecord {
+            request: request.clone(),
+            target_window: win_active_window(),
+            backend_used: backend_name(resolve_backend(s.backend)),
+            instant: false,
+            elapsed_ms: 0u64,
+            steps: Vec.new(),
+            notes: Vec.new(),
+            error: "",
+        }
+    }
+    // 0 ms local fast path
+    match instant_match(request) {
+        .Some(cmd) => {
+            let one: Vec<Cmd> = Vec.new()
+            one.push(move cmd)
+            let batch = execute_cmds_batch(mut s, move one, opts, "")
+            let tw = if s.target == ExecTarget.Native { win_active_window() } else { s.desktop.active_app.clone() }
+            let rec = TurnRecord {
+                request: request.clone(),
+                target_window: tw,
+                backend_used: "instant",
+                instant: true,
+                elapsed_ms: 0u64,
+                steps: move batch.0,
+                notes: Vec.new(),
+                error: "",
+            }
+            push_history(mut s, rec)
+            return rec
+        },
+        .None => {},
+    }
+
+    let sys = build_system_prompt()
+    let all_steps: Vec<StepResult> = Vec.new()
+    let notes: Vec<str> = Vec.new()
+    let audio_req = extract_local_audio_path(request)
+    let req_low_a = std.text.ascii_lower_str(request)
+    let wants_audio_analysis = !audio_req.is_empty() && (
+        req_low_a.contains("listen")
+        || req_low_a.contains("hear")
+        || req_low_a.contains("analy")
+        || req_low_a.contains("audio")
+        || req_low_a.contains("sound")
+        || req_low_a.contains("music")
+        || req_low_a.contains("song")
+        || req_low_a.contains("transcrib")
+        || req_low_a.contains("review")
+        || req_low_a.contains("critique")
+        || req_low_a.contains("describe")
+        || req_low_a.contains("check")
+        || req_low_a.contains("what is")
+        || req_low_a.contains("what's")
+    )
+    if wants_audio_analysis {
+        let dsp = if std.text.ascii_lower_str(audio_req).ends_with(".wav") {
+            win_audio_analyze_wav(audio_req)
+        } else {
+            ""
+        }
+        if !dsp.is_empty() {
+            emit_gui(opts, "  [AUDIO-DSP] $dsp\n")
+            notes.push("audio-dsp (0 tok): $dsp")
+        }
+        if resolve_is_demo(s.backend) {
+            let sum = if dsp.is_empty() { "Demo mode cannot listen to audio files; switch to agy (Gemini)." } else { dsp.clone() }
+            all_steps.push(StepResult {
+                cmd_text: "audio-analyze \"$audio_req\"",
+                verdict: Verdict { risk: Risk.Safe, reason: "0-token WAV DSP analysis" },
+                status: ExecStatus.Executed,
+            })
+            let rec_a = TurnRecord {
+                request: request.clone(),
+                target_window: audio_req,
+                backend_used: "local-dsp",
+                instant: false,
+                elapsed_ms: 0u64,
+                input_tokens: 0u64,
+                output_tokens: 0u64,
+                cached_tokens: 0u64,
+                total_tokens: 0u64,
+                steps: move all_steps,
+                notes: move notes,
+                error: "",
+            }
+            emit_gui(opts, "  [OK] [SAFE] audio-analyze: $sum\n")
+            push_history(mut s, rec_a)
+            return rec_a
+        }
+        let a_model = if resolve_backend(s.backend) == BackendKind.Agy && !s.model.is_empty() {
+            s.model.clone()
+        } else {
+            DEFAULT_AGY_MODEL
+        }
+        let dsp_ctx = if dsp.is_empty() { "(non-WAV format; no local PCM DSP)" } else { dsp.clone() }
+        let a_prompt = "Use your read_file tool on \"$audio_req\" to actually listen to the audio.\nLocal 0-token DSP measurements: $dsp_ctx\nUser request: $request\nReply concisely (plain text, max 5 short lines): what you hear (speech/music/tone/instruments/mood/noise), key quality issues (clipping, silence, EQ balance, pacing), and actionable next steps."
+        emit_gui(opts, "  \u{266B} [AUDIO-LLM] Listening with Gemini ($a_model) + local DSP...\n")
+        if opts.gui_mode { gui_set_reasoning(true, "Audio Analysis — listening with Gemini...") }
+        let ar = call_backend(
+            BackendKind.Agy,
+            a_model,
+            "You are SkyBlood's concise multimodal audio analyst. Always call read_file on the given audio path first.",
+            a_prompt,
+            request,
+            s.timeout_ns,
+        )
+        if opts.gui_mode { gui_set_reasoning(false, "") }
+        s.session_tokens = s.session_tokens + ar.total_tokens
+        if opts.gui_mode {
+            Win32Bridge.gui_set_last_tokens(ar.total_tokens.to_i64(), s.session_tokens.to_i64())
+        }
+        let a_ok = ar.ok && !ar.raw_text.trim().is_empty()
+        let a_txt = if a_ok { ar.raw_text.trim() } else { "Audio LLM analysis failed: ${ar.error}" }
+        emit_gui(opts, "  [${if a_ok { "OK" } else { "FAIL" }}] [SAFE] audio-llm (${ar.elapsed_ms}ms, ${format_tokens_pair(ar.total_tokens, s.session_tokens)})\n$a_txt\n")
+        if opts.gui_mode && a_ok {
+            gui_speak_thought(clip_str(a_txt, 140u64))
+        }
+        all_steps.push(StepResult {
+            cmd_text: "audio-llm \"$audio_req\"",
+            verdict: Verdict { risk: Risk.Safe, reason: "DSP + Gemini multimodal audio listening" },
+            status: if a_ok { ExecStatus.Executed } else { ExecStatus.Failed },
+        })
+        notes.push(clip_str(a_txt, 220u64))
+        let rec_llm = TurnRecord {
+            request: request.clone(),
+            target_window: audio_req,
+            backend_used: "agy-audio",
+            instant: false,
+            elapsed_ms: ar.elapsed_ms,
+            input_tokens: ar.input_tokens,
+            output_tokens: ar.output_tokens,
+            cached_tokens: ar.cached_tokens,
+            total_tokens: ar.total_tokens,
+            steps: move all_steps,
+            notes: move notes,
+            error: if a_ok { "" } else { ar.error },
+        }
+        push_history(mut s, rec_llm)
+        return rec_llm
+    }
+    let total_ms = 0u64
+    let last_backend = backend_name(resolve_backend(s.backend))
+    let extra_ctx = ""
+    let preopened = false
+    log_debug("TURN REQUEST", request)
+
+    // Fast pre-open optimization for safe compound "open/focus/switch to <app> and ..."
+    if s.target == ExecTarget.Native && s.mode != Mode.DryRun && !resolve_is_demo(s.backend) {
+        match extract_safe_preopen(request) {
+            .Some(pair) => {
+                let app_name = pair.0
+                if evaluate_cmd(Cmd.OpenApp { name: app_name.clone() }).risk == Risk.Safe {
+                    let setup: Vec<Cmd> = Vec.new()
+                    setup.push(Cmd.OpenApp { name: app_name.clone() })
+                    setup.push(Cmd.Wait { ms: 150i64 })
+                    let batch = execute_cmds_batch(mut s, move setup, opts, "")
+                    let ok_open = !batch.0.is_empty() && batch.0[0u64].status == ExecStatus.Executed
+                    for st in move batch.0 { all_steps.push(move st) }
+                    log_debug("FAST PRE-OPEN ($app_name ok=$ok_open)", pair.1)
+                    if ok_open && !batch.1 {
+                        preopened = true
+                        notes.push("fast pre-opened \"$app_name\" (0 ms LLM)")
+                        extra_ctx = "\n\nThe target window \"$app_name\" is already open and focused above. Using the fresh Regions, Content, Controls, and App hints above, output ONLY the remaining action commands (you may emit window maximize or observe if a new dialog/page opens) and end with done \"...\"."
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+
+    // 0 ms Smart Request Triage: automatically activate higher reasoning + smooth curves +
+    // full palette + 2-pass Vision polish ONLY when visual/creative effort is needed (and tell the user!).
+    let triage_win = if s.target == ExecTarget.Native { win_active_window() } else { s.desktop.active_app.clone() }
+    let profile = if s.target == ExecTarget.Native && s.mode != Mode.DryRun && !resolve_is_demo(s.backend) {
+        triage_request(request, triage_win)
+    } else {
+        TaskProfile.FastStandard
+    }
+    let creative_pass = 0u64 // 0=not creative, 1=Pass 1 (structure+color), 2=Pass 2 (Vision glance+polish)
+
+    // Hard anti-hijack guard: NEVER silently jump out of another app into MS Paint!
+    // If Paint is NOT already focused and the user didn't explicitly ask for Paint,
+    // pop a 10s quick choice defaulting safely to "Stay in current app".
+    if (profile == TaskProfile.VisualCreate || profile == TaskProfile.VisualCreative)
+        && s.target == ExecTarget.Native
+        && s.mode != Mode.DryRun
+        && !resolve_is_demo(s.backend)
+        && !opts.persist_followup
+    {
+        let aw_low_g = std.text.ascii_lower_str(triage_win)
+        let req_low_g = std.text.ascii_lower_str(request)
+        let explicit_paint_g = req_low_g.contains("in paint")
+            || req_low_g.contains("in ms paint")
+            || req_low_g.contains("in mspaint")
+            || req_low_g.contains("dans paint")
+            || req_low_g.contains("with paint")
+        if !aw_low_g.contains("paint") && !explicit_paint_g {
+            emit_gui(opts, "  ? [SAFETY-GUARD] Triage wanted MS Paint while active window is \"$triage_win\" — asking (10s, default: stay)\n")
+            let pick_p = if opts.ask_user {
+                gui_choice_timeout(
+                    "SkyBlood wants to open MS Paint for this task.\nCurrent window: \"$triage_win\"",
+                    "Stay in current app",
+                    "Open MS Paint",
+                    10i32,
+                )
+            } else {
+                0i32
+            }
+            if pick_p != 1i32 {
+                profile = TaskProfile.FastStandard
+                emit_gui(opts, "  * Staying in current app (unexpected Paint switch blocked).\n")
+                notes.push("anti-hijack guard blocked unexpected MS Paint switch")
+            }
+        }
+    }
+
+    // Multi-step planning + observe loop (up to 6 hops max, respects Esc/Stop between every hop).
+    // If anything breaks (step fail, visual no-op, empty plan, or fast-backend error), automatically
+    // escalates once to Higher Reasoning (high effort + vision crop + live explanation + full log).
+    if opts.persist_followup {
+        // Universal anti-echo-chamber rule: break warm-worker history anchoring & force fresh live observation
+        // across ALL apps (editors, browsers, spreadsheets, settings, games, Paint — everything!).
+        if resolve_backend(s.backend) == BackendKind.Agy && s.agy_worker.turns > 0u64 {
+            stop_agy_worker(mut s.agy_worker)
+        }
+        s.last_snap_text = ""
+        s.last_vision_hash = 0u64
+    }
+    let is_persistent = opts.gui_mode && Win32Bridge.gui_get_persistent() != 0i32
+    let max_hops = if s.target == ExecTarget.Native && s.mode != Mode.DryRun && !resolve_is_demo(s.backend) {
+        if is_persistent { 64u64 } else { 6u64 }
+    } else {
+        1u64
+    }
+    let hop = 0u64
+    let last_error = ""
+    let force_vision_hop = false
+    let escalated_reasoning = false
+    let next_high_reasoning = false
+    let uipi_warned = false
+    let hr_trigger_reason = ""
+    let handoff_resumed = false
+    let did_goal_fix = false
+    s.vision_retry_used = false
+    let turn_aborted = false
+    let turn_ok_actions = 0u64
+    let turn_visual_actions = 0u64
+    let turn_text_actions = 0u64
+    let turn_swatch_clicks = 0u64
+    let turn_visual_changed = false
+    let turn_in_tok = 0u64
+    let turn_out_tok = 0u64
+    let turn_cache_tok = 0u64
+    let turn_tot_tok = 0u64
+
+    // Two-tier Auto Plan-First ("Blueprint -> Fast Execute"):
+    // If a task looks complex/multi-step/opaque AND has no proven saved recipe yet,
+    // spend ONE snappy higher-reasoning Gemini call to map the best path before fast execution!
+    if profile == TaskProfile.FastStandard
+        && s.target == ExecTarget.Native
+        && s.mode != Mode.DryRun
+        && !resolve_is_demo(s.backend)
+        && !opts.persist_followup
+    {
+        let bp_win = win_active_window()
+        let bp_snap = win_ui_snapshot()
+        let bp_store = load_hints()
+        let bp_key = extract_app_key(bp_win)
+        let bp_has_recipe = if bp_key.is_empty() { has_skills_for(bp_store, bp_win) } else { has_skills_for(bp_store, bp_key) }
+        if !is_sensitive_window_title(bp_win) && needs_upfront_blueprint(request, bp_win, bp_snap, bp_has_recipe) {
+            let bp_model = if resolve_backend(s.backend) == BackendKind.Agy {
+                "gemini-4-hydrogen-medium"
+            } else {
+                s.model.clone()
+            }
+            emit_gui(opts, "  \u{2726} [BLUEPRINT] Complex task on unlearned path — planning strategy once ($bp_model)...\n")
+            if opts.gui_mode {
+                gui_set_reasoning(true, "Planning Blueprint — mapping smartest path before acting...")
+                gui_speak_thought("Complex task detected. Planning the best path first.")
+            }
+            let bp_hints = matching_hints_for_request(bp_store, bp_win, request, true)
+            let bp_hint_txt = if bp_hints.is_empty() { "(none)" } else { std.text.join(bp_hints, "\n") }
+            let bp_prompt = "Window: \"$bp_win\"\nSnapshot (clipped):\n${clip_str(bp_snap, 1600u64)}\nKnown hints:\n$bp_hint_txt\nTask: $request\nOutput ONLY a compact 3-4 line execution Blueprint (no commands, no markdown fences, max 320 chars):\n1) Best mechanism (button/modal/hotkey/helper instead of fragile drag-drop)\n2) Ordered milestones\n3) Likely popups/confirmations\n4) Top pitfall to avoid"
+            let bp_reply = call_backend(
+                resolve_backend(s.backend),
+                bp_model,
+                "You are SkyBlood's strategic planner. Return only a concise 3-4 line plain-text Blueprint so the fast executor skips trial-and-error.",
+                bp_prompt,
+                request,
+                s.timeout_ns,
+            )
+            if opts.gui_mode { gui_set_reasoning(false, "") }
+            total_ms = total_ms + bp_reply.elapsed_ms
+            turn_in_tok = turn_in_tok + bp_reply.input_tokens
+            turn_out_tok = turn_out_tok + bp_reply.output_tokens
+            turn_cache_tok = turn_cache_tok + bp_reply.cached_tokens
+            turn_tot_tok = turn_tot_tok + bp_reply.total_tokens
+            s.session_tokens = s.session_tokens + bp_reply.total_tokens
+            if opts.gui_mode {
+                Win32Bridge.gui_set_last_tokens(bp_reply.total_tokens.to_i64(), s.session_tokens.to_i64())
+            }
+            if bp_reply.ok && !bp_reply.raw_text.trim().is_empty() {
+                let bp_clean = clip_str(bp_reply.raw_text.trim(), 380u64)
+                extra_ctx = "${extra_ctx}\nBLUEPRINT (follow this strategy to avoid wasted hops):\n$bp_clean\n"
+                emit_gui(opts, "  [OK] [SAFE] blueprint ($bp_model, ${bp_reply.elapsed_ms}ms, ${format_tokens_pair(bp_reply.total_tokens, s.session_tokens)})\n")
+                notes.push("blueprint ($bp_model, ${bp_reply.elapsed_ms}ms): ${clip_str(bp_clean, 140u64)}")
+                log_debug("BLUEPRINT ($bp_model, ${bp_reply.elapsed_ms}ms)", bp_clean)
+            }
+        }
+    }
+
+    // Unified Single-Turn SVG Art Pipeline (0 Vision tokens, 1 warm turn!):
+    //   - VisualCreate ("create / make / generate / design"): Native Direct2D SVG -> CF_DIB -> Ctrl+V into Paint (~5s, 8/10 quality).
+    //   - VisualCreative ("draw / sketch / paint"): SVG -> Live stroke-by-stroke painting on Paint canvas with real swatches (~10-14s).
+    if (profile == TaskProfile.VisualCreate || profile == TaskProfile.VisualCreative)
+        && s.target == ExecTarget.Native
+        && s.mode != Mode.DryRun
+        && !resolve_is_demo(s.backend)
+    {
+        let is_paste = profile == TaskProfile.VisualCreate
+        if is_paste {
+            emit_gui(opts, "  \u{2726} [TRIAGE: VISUAL-CREATE] Art creation detected — generating rich vector artwork & pasting into Paint (Direct2D, 0 Vision tokens)!\n")
+            if opts.gui_mode {
+                gui_set_reasoning(true, "Visual Create — crafting vector artwork & pasting into Paint...")
+                gui_speak_thought("Creating rich vector artwork and pasting it into Paint.")
+            }
+            notes.push("triage: VisualCreate -> native Direct2D SVG render & paste (0 Vision tokens)")
+        } else {
+            emit_gui(opts, "  \u{2726} [TRIAGE: VISUAL-DRAW] Drawing requested — planning clean vector curves & painting live stroke-by-stroke in Paint!\n")
+            if opts.gui_mode {
+                gui_set_reasoning(true, "Visual Draw — planning curves & painting live in Paint...")
+                gui_speak_thought("Planning the sketch and drawing it live in Paint.")
+            }
+            notes.push("triage: VisualCreative -> SVG-to-Paint live stroke playback (0 Vision tokens)")
+        }
+
+        // Ensure Paint is open and focused, and grab fresh UIA snapshot (populates 20 live Paint swatches + Content rect!).
+        let cur_aw = win_active_window()
+        if !std.text.ascii_lower_str(cur_aw).contains("paint") {
+            let open_batch: Vec<Cmd> = Vec.new()
+            open_batch.push(Cmd.OpenApp { name: "paint" })
+            open_batch.push(Cmd.Wait { ms: 200i64 })
+            let ob = execute_cmds_batch(mut s, move open_batch, opts, "")
+            for st in move ob.0 { all_steps.push(move st) }
+        }
+        let art_snap = win_ui_snapshot()
+        let parsed_art = parse_snapshot(art_snap)
+        let cr = match parsed_art.content_rect {
+            .Some(r) => r,
+            .None => SnapRect { left: 10i64, top: 180i64, right: 710i64, bottom: 878i64 },
+        }
+        let cw = std.num.clamp(cr.right - cr.left, 160i64, 1920i64)
+        let ch = std.num.clamp(cr.bottom - cr.top, 160i64, 1200i64)
+
+        // 0-token local Reference-Image -> Live Paint Painter!
+        // If user passes an existing local image file (png/jpg/webp/bmp), paint it live using the
+        // app's real pixel-detected swatches with ZERO LLM tokens!
+        let ref_img = extract_local_image_path(request)
+        if !ref_img.is_empty() && !is_paste {
+            emit_gui(opts, "  \u{2726} [REF-PAINTER] Painting reference image live using detected app swatches (0 LLM tokens!): $ref_img\n")
+            if opts.gui_mode {
+                gui_set_reasoning(true, "Reference Painter — painting live from image (0 tokens)...")
+                gui_speak_thought("Painting your reference image live using the app palette.")
+            }
+            let prc = win_paint_image(ref_img, cr.left.to_i32(), cr.top.to_i32(), cr.right.to_i32(), cr.bottom.to_i32())
+            let pst = if prc == 0i32 { ExecStatus.Executed } else if prc == -99i32 { ExecStatus.StoppedEsc } else { ExecStatus.Failed }
+            emit_gui(opts, "  [${status_tag(pst)}] [SAFE] paint-image (0 LLM tokens, live palette)  [last 0 · tot ${format_tok_num(s.session_tokens)}]\n")
+            all_steps.push(StepResult {
+                cmd_text: "paint-image \"$ref_img\"",
+                verdict: Verdict { risk: Risk.Safe, reason: "CPU-only WIC live reference painter (0 LLM tokens)" },
+                status: pst,
+            })
+            if prc == 0i32 || prc == -99i32 {
+                if opts.gui_mode { gui_set_reasoning(false, "") }
+                let tw_ref = win_active_window()
+                if !tw_ref.is_empty() { record_app_outcome(tw_ref, prc == 0i32, false) }
+                notes.push("ref-painter: live stroke painting from \"$ref_img\" (0 LLM tokens)")
+                let rec = TurnRecord {
+                    request: request.clone(),
+                    target_window: tw_ref,
+                    backend_used: "local-painter",
+                    instant: false,
+                    elapsed_ms: total_ms,
+                    input_tokens: 0u64,
+                    output_tokens: 0u64,
+                    cached_tokens: 0u64,
+                    total_tokens: 0u64,
+                    steps: move all_steps,
+                    notes: move notes,
+                    error: "",
+                }
+                push_history(mut s, rec)
+                return rec
+            }
+            notes.push("ref-painter returned code $prc; falling back")
+        }
+        let aspect_hint = if cw * 10i64 > ch * 12i64 {
+            "wide landscape (${cw}x${ch})"
+        } else if ch * 10i64 > cw * 12i64 {
+            "tall portrait (${cw}x${ch})"
+        } else {
+            "square/balanced (${cw}x${ch})"
+        }
+
+        let low_req = std.text.ascii_lower_str(request.trim())
+        let wants_fresh = low_req.contains("from scratch")
+            || low_req.contains("start over")
+            || low_req.contains("new painting")
+            || low_req.contains("new drawing")
+            || low_req.contains("blank canvas")
+            || low_req.contains("clear canvas")
+            || low_req.contains("erase")
+        let canvas_has_art = !is_paste && !wants_fresh && Win32Bridge.canvas_has_art(cr.left.to_i32(), cr.top.to_i32(), cr.right.to_i32(), cr.bottom.to_i32()) != 0i32
+        if wants_fresh || !canvas_has_art {
+            s.last_svg_text = ""
+        }
+        let explicit_no_clear = low_req.contains("no delet")
+            || low_req.contains("dont clear")
+            || low_req.contains("don't clear")
+            || low_req.contains("without clearing")
+            || low_req.starts_with("add ")
+            || low_req.starts_with("ajoute ")
+            || low_req.contains("also add")
+        let is_followup = opts.persist_followup
+            || canvas_has_art
+            || low_req.starts_with("add ")
+            || low_req.starts_with("ajoute ")
+            || low_req.contains("add a ")
+            || low_req.contains("add more")
+            || low_req.contains("also add")
+            || low_req.contains("refine")
+            || low_req.contains("more detail")
+            || low_req.contains("improve")
+            || low_req.contains("polish")
+            || low_req.contains("continue")
+            || low_req.contains("keep going")
+            || low_req.contains("focus on")
+            || low_req.contains("fix ")
+        let use_source_edit = !is_paste && is_followup && !explicit_no_clear && !s.last_svg_text.is_empty()
+        let followup_vis = if !is_paste && is_followup {
+            let vp = std.path.join(win_exe_dir(), "skyblood-vision.jpg")
+            if win_capture_rect_png(vp, cr.left.to_i32(), cr.top.to_i32(), cr.right.to_i32(), cr.bottom.to_i32(), 768i32) == 0i32 {
+                if use_source_edit {
+                    emit_gui(opts, "  \u{2726} [SVG-EDIT] Inspecting 1:1 canvas (${cw}x${ch}) + exact source SVG (clean replace)...\n")
+                    notes.push("svg-edit: 1:1 Vision critique (${cw}x${ch}) + exact source-SVG editing & clean replay")
+                } else if canvas_has_art {
+                    emit_gui(opts, "  \u{2726} [CRITIQUE-FIX] External artwork detected — inspecting canvas (${cw}x${ch})...\n")
+                    notes.push("critique-fix: 1:1 canvas crop (${cw}x${ch}) -> careful additive repair")
+                } else {
+                    emit_gui(opts, "  \u{2726} [INSPECT-FIRST] Capturing canvas (${cw}x${ch})...\n")
+                }
+                if opts.gui_mode {
+                    gui_speak_thought(if use_source_edit { "Inspecting the canvas and editing the exact shapes cleanly." } else { "Checking the painting carefully before adding fixes." })
+                }
+                vp
+            } else {
+                ""
+            }
+        } else {
+            ""
+        }
+        let focus_hint = if !is_paste && is_followup {
+            next_persist_lens(mut s, true)
+        } else {
+            ""
+        }
+        let live_pal = win_live_palette_hex()
+        let pal_rule = if !live_pal.is_empty() {
+            "LIVE APP PALETTE (detected on screen): $live_pal. Prefer these exact hex colors for accurate matching."
+        } else {
+            "Use harmonious solid hex colors suitable for the live app."
+        }
+        let app_lessons = matching_hints_for_profile(load_hints(), cur_aw, true)
+        let learned_block = if !app_lessons.is_empty() {
+            let lb = ""
+            let li = 0u64
+            for h in app_lessons {
+                if li >= 4u64 { break }
+                lb.push("- $h\n")
+                li = li + 1u64
+            }
+            "\nLearned app memory:\n$lb"
+        } else {
+            ""
+        }
+        let svg_prompt = if is_paste {
+            "[SVG-ART-MODE — output ONLY a single self-contained <svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $cw $ch\">...</svg> with NO prose or markdown fences. Resume normal SkyBlood commands on the next User request.]\nCreate a rich, expressive illustration sized for a $aspect_hint canvas: \"$request\"\nUse <defs> gradients, layered depth, organic Bezier curves, balanced composition, and clean lighting filling the full ${cw}x${ch} frame.$learned_block"
+        } else if use_source_edit {
+            let inspect_line = if !followup_vis.is_empty() {
+                "STEP 1 (MANDATORY): Call read_file on \"$followup_vis\" (the ACTUAL rendered 1:1 canvas)."
+            } else {
+                "Review the current SVG carefully."
+            }
+            "[SVG-SOURCE-EDIT-MODE — first list 2-4 brief FIX lines and optionally 1 LEARN line, THEN output ONE COMPLETE UPDATED <svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $cw $ch\">...</svg> (no markdown fences). Resume normal SkyBlood commands on the next User request.]\n$inspect_line\nCanvas: $aspect_hint (0,0 -> $cw,$ch). Fill the canvas cleanly.\n$focus_hint$learned_block\nCurrent source SVG (edit its tags directly — never duplicate subjects or guess blind pixel patches):\n${s.last_svg_text}\nOutput:\n- `FIX 1: defect -> exact SVG change` (2-4 lines)\n- Optional `LEARN: <1 concise generic app/craft lesson to remember for future drawings, NO personal data>`\n- Complete corrected `<svg>` in Painter's order (background first). $pal_rule Avoid unnecessary clutter or duplicate elements."
+        } else if is_followup {
+            let inspect_line = if !followup_vis.is_empty() {
+                "STEP 1 (MANDATORY): Call read_file on \"$followup_vis\" (1:1 canvas crop, 0,0 -> $cw,$ch)."
+            } else {
+                "Inspect the existing canvas carefully."
+            }
+            "[SVG-ADDITIVE-MODE — first list 2-3 brief FIX lines, THEN output one small additive <svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $cw $ch\">...</svg> (no markdown fences). Resume normal SkyBlood commands on the next User request.]\n$inspect_line\nCanvas: $aspect_hint.\n$focus_hint$learned_block\nOutput small, safe additive refinements for: \"$request\". Never wipe the canvas or duplicate existing subjects. $pal_rule"
+        } else {
+            "[SVG-DRAW-MODE — output ONLY a single <svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $cw $ch\">...</svg> with NO prose or markdown fences. Resume normal SkyBlood commands on the next User request.]\nCompose a live stroke-by-stroke drawing for a $aspect_hint canvas (0,0 -> $cw,$ch): \"$request\"\n- Adapt layout, proportions, and framing naturally to the $aspect_hint canvas edge-to-edge.\n- Painter's order: background/environment first, then well-proportioned subject with clean silhouette, then focal details & shading.\n- Use ONLY <rect>, <circle>, <ellipse>, <polygon>, <line>, and smooth <path d=\"M/L/Q/C/Z\"> with solid hex colors (no gradients/filters).\n- $pal_rule\n- Keep shapes clean without random clutter or harsh unnecessary outlines.$learned_block"
+        }
+
+        // Break the warm-worker echo chamber on persistent critique passes so the model actually
+        // re-reads the fresh 1:1 canvas image instead of copy-pasting its previous FIX/SVG verbatim!
+        if !is_paste && opts.persist_followup && s.agy_worker.turns > 0u64 {
+            stop_agy_worker(mut s.agy_worker)
+        }
+        let svg_reply = call_agy_svg_interruptible(mut s, sys, svg_prompt, request)
+        if !svg_reply.ok
+            && Win32Bridge.esc_down() == 0i32
+            && Win32Bridge.soft_stop() == 0i32
+            && (resolve_backend(s.backend) != BackendKind.Agy || s.model != DEFAULT_AGY_MODEL && !s.model.is_empty())
+            && probe_agy().available
+        {
+            svg_reply = call_agy_fast_fallback(mut s, sys, svg_prompt, request, svg_reply.error, opts)
+        }
+        total_ms = total_ms + svg_reply.elapsed_ms
+        turn_in_tok = turn_in_tok + svg_reply.input_tokens
+        turn_out_tok = turn_out_tok + svg_reply.output_tokens
+        turn_cache_tok = turn_cache_tok + svg_reply.cached_tokens
+        turn_tot_tok = turn_tot_tok + svg_reply.total_tokens
+        s.session_tokens = s.session_tokens + svg_reply.total_tokens
+        if opts.gui_mode {
+            Win32Bridge.gui_set_last_tokens(svg_reply.total_tokens.to_i64(), s.session_tokens.to_i64())
+        }
+        last_backend = backend_name(svg_reply.kind)
+        log_debug("SVG ART REPLY (paste=$is_paste ${svg_reply.elapsed_ms}ms ok=${svg_reply.ok})", if svg_reply.ok { svg_reply.raw_text } else { svg_reply.error })
+        if Win32Bridge.esc_down() != 0i32 || Win32Bridge.soft_stop() != 0i32 {
+            if opts.gui_mode { gui_set_reasoning(false, "") }
+            let rec = TurnRecord {
+                request: request.clone(),
+                target_window: win_active_window(),
+                backend_used: last_backend,
+                instant: false,
+                elapsed_ms: total_ms,
+                input_tokens: turn_in_tok,
+                output_tokens: turn_out_tok,
+                cached_tokens: turn_cache_tok,
+                total_tokens: turn_tot_tok,
+                steps: move all_steps,
+                notes: move notes,
+                error: "",
+            }
+            push_history(mut s, rec)
+            return rec
+        }
+
+        if svg_reply.ok && Win32Bridge.esc_down() == 0i32 && Win32Bridge.soft_stop() == 0i32 {
+            // Surface any `FIX N:` critique lines and auto-save any reusable `LEARN:` lesson to App Memory Map!
+            if !is_paste && is_followup {
+                let c_shown = 0u64
+                for cline in svg_reply.raw_text.split("\n") {
+                    let ct = cline.trim()
+                    if ct.starts_with("FIX ") && c_shown < 5u64 {
+                        emit_gui(opts, "    $ct\n")
+                        c_shown = c_shown + 1u64
+                    } else if ct.starts_with("LEARN:") {
+                        let lesson = ct[6u64..ct.len()].trim()
+                        if !lesson.is_empty() && record_app_memory(cur_aw, lesson, false) {
+                            emit_gui(opts, "  * [LEARNED] $lesson\n")
+                            log_debug("AUTO-LEARNED ADAPTATION ($cur_aw)", lesson)
+                        }
+                    }
+                }
+            }
+            let svg_code = extract_svg_block(svg_reply.raw_text)
+            if !svg_code.is_empty() && !is_paste && is_followup && svg_code == s.last_svg_text {
+                emit_gui(opts, "  \u{2726} [LOOP-BREAKER] Model repeated the previous fix verbatim — resetting worker context for a fresh critique!\n")
+                stop_agy_worker(mut s.agy_worker)
+                notes.push("loop-breaker: skipped duplicate SVG fix & reset worker")
+                let rec = TurnRecord {
+                    request: request.clone(),
+                    target_window: win_active_window(),
+                    backend_used: last_backend,
+                    instant: false,
+                    elapsed_ms: total_ms,
+                    input_tokens: turn_in_tok,
+                    output_tokens: turn_out_tok,
+                    cached_tokens: turn_cache_tok,
+                    total_tokens: turn_tot_tok,
+                    steps: move all_steps,
+                    notes: move notes,
+                    error: "",
+                }
+                push_history(mut s, rec)
+                return rec
+            }
+            if !svg_code.is_empty() {
+                let rc = if is_paste {
+                    let r1 = win_paste_svg(svg_code, cw.to_i32(), ch.to_i32())
+                    if r1 == 0i32 {
+                        // Click outside the pasted selection (in Paint's gray surround) to commit cleanly!
+                        let _ = Win32Bridge.click_xy((cr.right + 14i64).to_i32(), (cr.top + 40i64).to_i32(), 0i32, 1i32)
+                    }
+                    r1
+                } else if use_source_edit {
+                    // Clean canvas reset (Ctrl+A + Delete inside Paint canvas) -> zero double faces/ghosts!
+                    let _ = Win32Bridge.click_xy((cr.left + 40i64).to_i32(), (cr.top + 40i64).to_i32(), 0i32, 1i32)
+                    Win32Bridge.sleep_ms(30i32)
+                    let _ = win_press_combo("ctrl+a")
+                    Win32Bridge.sleep_ms(30i32)
+                    let _ = win_press_combo("delete")
+                    Win32Bridge.sleep_ms(50i32)
+                    win_draw_svg_ex(svg_code, cr.left.to_i32(), cr.top.to_i32(), cr.right.to_i32(), cr.bottom.to_i32(), false)
+                } else {
+                    win_draw_svg_ex(svg_code, cr.left.to_i32(), cr.top.to_i32(), cr.right.to_i32(), cr.bottom.to_i32(), is_followup)
+                }
+                if rc == 0i32 && !is_paste && (!is_followup || use_source_edit) {
+                    s.last_svg_text = svg_code.clone()
+                }
+                let action_label = if is_paste {
+                    "paste-svg (${cw}x${ch} Direct2D)"
+                } else if use_source_edit {
+                    "draw-svg (edited source SVG, clean redraw)"
+                } else {
+                    "draw-svg Layer 1 (base shapes & colors)"
+                }
+                let st_res = if rc == 0i32 { ExecStatus.Executed } else if rc == -99i32 { ExecStatus.StoppedEsc } else { ExecStatus.Failed }
+                emit_gui(opts, "  [${status_tag(st_res)}] [SAFE] $action_label  [${format_tokens_pair(svg_reply.total_tokens, s.session_tokens)}]\n")
+                all_steps.push(StepResult {
+                    cmd_text: action_label,
+                    verdict: Verdict { risk: Risk.Safe, reason: if is_paste { "native Direct2D SVG render & paste" } else if use_source_edit { "source-SVG edit & clean Paint replay" } else { "live SVG stroke playback Layer 1" } },
+                    status: st_res,
+                })
+
+                // For fresh live Drawing Mode (`draw-svg`), AUTOMATICALLY run Layer 2 via EXACT source-SVG editing + clean redraw!
+                if !is_paste && !is_followup && rc == 0i32 && Win32Bridge.esc_down() == 0i32 && Win32Bridge.soft_stop() == 0i32 {
+                    Win32Bridge.sleep_ms(120i32)
+                    let vpath2 = std.path.join(win_exe_dir(), "skyblood-vision.jpg")
+                    if win_capture_rect_png(vpath2, cr.left.to_i32(), cr.top.to_i32(), cr.right.to_i32(), cr.bottom.to_i32(), 768i32) == 0i32 {
+                        emit_gui(opts, "  \u{2726} [SVG-REFINE-L2] Layer 1 done — inspecting canvas (${cw}x${ch}) + editing source SVG cleanly...\n")
+                        if opts.gui_mode {
+                            gui_set_reasoning(true, "Visual Draw Layer 2 — inspecting canvas & editing source SVG cleanly...")
+                            gui_speak_thought("Base painting done. Reviewing the result and refining the shapes cleanly.")
+                        }
+                        notes.push("draw-svg Layer 2: 1:1 Vision critique (${cw}x${ch}) + source-SVG edit & clean replay")
+                        let l2_prompt = "[SVG-SOURCE-EDIT-MODE — first write 2-4 brief FIX lines and optionally 1 LEARN line, THEN output ONE COMPLETE UPDATED <svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $cw $ch\">...</svg> (no fences). Resume normal SkyBlood commands on the next User request.]\nCall read_file on \"$vpath2\" (actual rendered $aspect_hint canvas, 0,0 -> $cw,$ch) for: \"$request\".\nCurrent source SVG (edit its tags directly — never duplicate subjects):\n${s.last_svg_text}\n1) Write 2-4 brief defect lines (`FIX 1: what looks off -> exact SVG change`).\n2) Optional `LEARN: <1 concise generic adaptation lesson for this app, NO personal data>`.\n3) Output the COMPLETE corrected `<svg>` filling the full ${cw}x${ch} canvas in Painter's order. $pal_rule Avoid clutter."
+                        let l2_reply = call_agy_svg_interruptible(mut s, sys, l2_prompt, request)
+                        total_ms = total_ms + l2_reply.elapsed_ms
+                        turn_in_tok = turn_in_tok + l2_reply.input_tokens
+                        turn_out_tok = turn_out_tok + l2_reply.output_tokens
+                        turn_cache_tok = turn_cache_tok + l2_reply.cached_tokens
+                        turn_tot_tok = turn_tot_tok + l2_reply.total_tokens
+                        s.session_tokens = s.session_tokens + l2_reply.total_tokens
+                        if opts.gui_mode {
+                            Win32Bridge.gui_set_last_tokens(l2_reply.total_tokens.to_i64(), s.session_tokens.to_i64())
+                        }
+                        log_debug("SVG DRAW LAYER2 (${l2_reply.elapsed_ms}ms ok=${l2_reply.ok})", if l2_reply.ok { l2_reply.raw_text } else { l2_reply.error })
+                        if Win32Bridge.esc_down() != 0i32 || Win32Bridge.soft_stop() != 0i32 {
+                            rc = -99i32
+                        } else if l2_reply.ok {
+                            let c2 = 0u64
+                            for cline in l2_reply.raw_text.split("\n") {
+                                let ct = cline.trim()
+                                if ct.starts_with("FIX ") && c2 < 4u64 {
+                                    emit_gui(opts, "    $ct\n")
+                                    c2 = c2 + 1u64
+                                } else if ct.starts_with("LEARN:") {
+                                    let lesson = ct[6u64..ct.len()].trim()
+                                    if !lesson.is_empty() && record_app_memory(cur_aw, lesson, false) {
+                                        emit_gui(opts, "  * [LEARNED] $lesson\n")
+                                        log_debug("AUTO-LEARNED ADAPTATION ($cur_aw)", lesson)
+                                    }
+                                }
+                            }
+                            let svg2 = extract_svg_block(l2_reply.raw_text)
+                            if !svg2.is_empty() && svg2 != s.last_svg_text {
+                                let _ = Win32Bridge.click_xy((cr.left + 40i64).to_i32(), (cr.top + 40i64).to_i32(), 0i32, 1i32)
+                                Win32Bridge.sleep_ms(30i32)
+                                let _ = win_press_combo("ctrl+a")
+                                Win32Bridge.sleep_ms(30i32)
+                                let _ = win_press_combo("delete")
+                                Win32Bridge.sleep_ms(50i32)
+                                let rc2 = win_draw_svg_ex(svg2, cr.left.to_i32(), cr.top.to_i32(), cr.right.to_i32(), cr.bottom.to_i32(), false)
+                                if rc2 == 0i32 {
+                                    s.last_svg_text = svg2
+                                }
+                                let st2 = if rc2 == 0i32 { ExecStatus.Executed } else if rc2 == -99i32 { ExecStatus.StoppedEsc } else { ExecStatus.Failed }
+                                emit_gui(opts, "  [${status_tag(st2)}] [SAFE] draw-svg Layer 2 (clean source-SVG refinement)  [${format_tokens_pair(l2_reply.total_tokens, s.session_tokens)}]\n")
+                                all_steps.push(StepResult {
+                                    cmd_text: "draw-svg Layer 2 (shading, highlights & fine details)",
+                                    verdict: Verdict { risk: Risk.Safe, reason: "live SVG detail & shading Layer 2" },
+                                    status: st2,
+                                })
+                                if rc2 == -99i32 { rc = -99i32 }
+                            }
+                        }
+                    }
+                }
+
+                if rc == 0i32 || rc == -99i32 {
+                    let done_msg = if rc == -99i32 {
+                        "Stopped by user"
+                    } else if is_paste {
+                        "Rendered and pasted crisp vector artwork into Paint"
+                    } else if is_followup {
+                        "Added new detail layer live on Paint canvas"
+                    } else {
+                        "Drew 2-layer artwork live in Paint (base + Vision detail & shading layer)"
+                    }
+                    if rc == 0i32 {
+                        emit_gui(opts, "  [OK] [SAFE] done \"$done_msg\"\n")
+                        all_steps.push(StepResult {
+                            cmd_text: "done \"$done_msg\"",
+                            verdict: Verdict { risk: Risk.Safe, reason: "complete turn" },
+                            status: ExecStatus.Executed,
+                        })
+                    }
+                    if opts.gui_mode { gui_set_reasoning(false, "") }
+                    let tw_svg = win_active_window()
+                    if !tw_svg.is_empty() { record_app_outcome(tw_svg, rc == 0i32, false) }
+                    let rec = TurnRecord {
+                        request: request.clone(),
+                        target_window: tw_svg,
+                        backend_used: last_backend,
+                        instant: false,
+                        elapsed_ms: total_ms,
+                        input_tokens: turn_in_tok,
+                        output_tokens: turn_out_tok,
+                        cached_tokens: turn_cache_tok,
+                        total_tokens: turn_tot_tok,
+                        steps: move all_steps,
+                        notes: move notes,
+                        error: "",
+                    }
+                    push_history(mut s, rec)
+                    return rec
+                }
+                notes.push("SVG art mode returned code $rc; falling back to standard loop")
+            }
+        }
+    }
+
+    if profile == TaskProfile.VisualCreative {
+        creative_pass = 1u64
+        // Token-first & fast: both Pass 1 (sketch) and Pass 2 (768px Vision polish) reuse the
+        // ALREADY-WARM fast worker (0ms cold boot, ~65% fewer thinking tokens, no 2nd worker RAM),
+        // while keeping automatic High-Reasoning escalation active if anything breaks!
+        next_high_reasoning = false
+        emit_gui(opts, "  \u{2726} [TRIAGE: VISUAL-CREATIVE] Drawing task detected — fast warm 2-pass sketch + 768px Vision polish!\n")
+        if opts.gui_mode {
+            gui_set_reasoning(true, "Creative Visual Pass 1 — fast sketch & colors...")
+            gui_speak_thought("Drawing task detected. Starting a fast color sketch, then inspecting to polish details.")
+        }
+        log_debug("TRIAGE", "VisualCreative auto-activated for: $request")
+        notes.push("triage: auto-activated Visual Creative (token-lean 2-pass + 768px Vision polish)")
+        extra_ctx = "${extra_ctx}\nARTIST SKETCH PASS 1 (30-55 cmds, inside Content:): Discover and use the live app's actual brush/tool, size, and [Swatch] controls from Controls: above — never assume hardcoded tool names. Sketch organic forms & gestural strokes using `path`, `arc`, `circle`, and `poly` adapted to Content: size and aspect ratio. Emit 1 short `say \"...\"`, then commands, ending with `observe \"sketch done\"`."
+    } else if profile == TaskProfile.VisualInspect {
+        force_vision_hop = true
+        emit_gui(opts, "  \u{2726} [TRIAGE: VISUAL-INSPECT] Visual check detected — auto-enabling 768px Vision crop for this turn.\n")
+        if opts.gui_mode {
+            gui_speak_thought("Taking a quick look at the screen.")
+        }
+        log_debug("TRIAGE", "VisualInspect auto-activated for: $request")
+        notes.push("triage: auto-enabled 768px Vision crop")
+    }
+
+    if opts.persist_followup {
+        let gen_lens = next_persist_lens(mut s, false)
+        force_vision_hop = force_vision_hop || s.vision_mode > 0i64 || profile == TaskProfile.VisualCreative || profile == TaskProfile.VisualInspect
+        extra_ctx = "${extra_ctx}\nPERSISTENT CRITIQUE-FIX MODE:\n$gen_lens\nFirst emit 1 short line: `say \"FIX: <biggest error or gap spotted -> exact fix>\"`. Adapt strictly to the live controls, layout, and dimensions shown above — never assume hardcoded UI layouts. Fix real mistakes rather than adding clutter or repeating the previous pass. If you discover a reusable app/workflow adaptation (NO personal data), optionally emit 1 `remember \"<short generic rule>\"`. If the goal is genuinely idle/waiting with zero defects, emit `wait 1500` and `done \"standing by\"`."
+    }
+
+    while hop < max_hops {
+        if s.target == ExecTarget.Native && (Win32Bridge.esc_down() != 0i32 || Win32Bridge.soft_stop() != 0i32) {
+            notes.push("stopped by user before hop ${hop + 1u64}")
+            turn_aborted = true
+            break
+        }
+        if opts.gui_mode {
+            let hprc = Win32Bridge.gui_check_pause()
+            if hprc == -1i32 {
+                notes.push("cancelled while paused before hop ${hop + 1u64}")
+                turn_aborted = true
+                break
+            }
+        }
+        if s.target == ExecTarget.Native && Win32Bridge.is_hung() != 0i32 {
+            let hmsg = "Active window appears frozen (Not Responding) — wait or close it, then click Resume"
+            emit_gui(opts, "  \u{23F8} [FROZEN-APP] $hmsg\n")
+            notes.push("frozen-app guard paused turn")
+            let frc = if opts.gui_mode { gui_pause_for_human(hmsg) } else { -1i32 }
+            if frc == -1i32 {
+                turn_aborted = true
+                break
+            }
+            continue
+        }
+        if s.target == ExecTarget.Native && !uipi_warned && Win32Bridge.target_uipi_blocked() != 0i32 {
+            uipi_warned = true
+            let umsg = "Target window is running as Administrator — Windows UIPI blocks mouse/key input from non-admin apps. Relaunch SkyBlood as Admin (or act manually), then click Resume."
+            emit_gui(opts, "  \u{26A0} [ADMIN/UIPI] $umsg\n")
+            notes.push("UIPI elevation guard warned")
+            if opts.gui_mode {
+                let urc = gui_pause_for_human(umsg)
+                if urc == -1i32 {
+                    turn_aborted = true
+                    break
+                }
+            }
+        }
+        if hop > 0u64 || preopened {
+            total_ms = total_ms + maybe_auto_learn_active(mut s, opts, mut notes)
+        }
+        let use_hr = next_high_reasoning
+        next_high_reasoning = false
+        if use_hr {
+            if creative_pass != 1u64 {
+                force_vision_hop = true
+                s.last_vision_hash = 0u64
+            }
+            let banner = if creative_pass == 1u64 {
+                "Creative Visual Pass 1 — composing shapes, curves & colors..."
+            } else if creative_pass == 2u64 {
+                "Creative Visual Pass 2 — inspecting canvas (768px JPEG) & polishing details..."
+            } else {
+                "High Reasoning: $hr_trigger_reason — analyzing recovery..."
+            }
+            if opts.gui_mode {
+                gui_set_reasoning(true, banner)
+                if creative_pass == 0u64 {
+                    gui_speak_thought("Something went wrong. Switching to higher reasoning to fix it.")
+                }
+            }
+            if creative_pass == 0u64 {
+                emit_gui(opts, "  \u{2726} [HIGH-REASONING] Triggered: $hr_trigger_reason\n")
+                log_debug("HIGH-REASONING TRIGGER (hop ${hop + 1u64})", hr_trigger_reason)
+            }
+        }
+        // Always inject learned App Memory Map skills/adaptations for the active app when present!
+        let want_skills = true
+        let p = build_user_prompt_and_snap_ex(mut s, request, (hop == 0u64 && !preopened) || use_hr, hop == 0u64 || use_hr, force_vision_hop, want_skills)
+        let snap_win = if s.target == ExecTarget.Native { win_active_window() } else { "" }
+        force_vision_hop = false
+
+        // Automatic local detection of credential prompts or robot/CAPTCHA checks before acting!
+        if s.target == ExecTarget.Native && s.mode != Mode.DryRun && !handoff_resumed {
+            let auto_handoff = detect_human_handoff(p.1)
+            if !auto_handoff.is_empty() {
+                emit_gui(opts, "  \u{23F8} [HUMAN-HANDOFF] $auto_handoff\n")
+                log_debug("AUTO HUMAN-HANDOFF (hop ${hop + 1u64})", auto_handoff)
+                notes.push("paused for human handoff: $auto_handoff")
+                let hrc = if opts.gui_mode {
+                    gui_pause_for_human(auto_handoff)
+                } else if opts.ask_user {
+                    if read_yes_no("  [HUMAN-HANDOFF] $auto_handoff -- type y when ready to resume: ") { 1i32 } else { -1i32 }
+                } else {
+                    -1i32
+                }
+                if hrc == -1i32 {
+                    all_steps.push(StepResult {
+                        cmd_text: "ask-human (cancelled)",
+                        verdict: Verdict { risk: Risk.Safe, reason: "human handoff cancelled" },
+                        status: ExecStatus.StoppedEsc,
+                    })
+                    break
+                }
+                handoff_resumed = true
+                if hrc == 2i32 {
+                    let redir = gui_take_redirect().trim()
+                    if !redir.is_empty() {
+                        notes.push("redirected after handoff: \"$redir\"")
+                        emit_gui(opts, "  * Redirecting after handoff: \"$redir\"...\n")
+                        extra_ctx = "\nUSER REDIRECTED AFTER HANDOFF: \"$redir\". Fulfill this redirection on the fresh UI above."
+                    }
+                } else {
+                    emit_gui(opts, "  * Resumed after human handoff — re-observing screen...\n")
+                    extra_ctx = "\nUser completed credentials/verification on screen. Continue fulfilling the request on the updated UI above."
+                }
+                if hop + 1u64 >= max_hops && max_hops < 7u64 { max_hops = max_hops + 1u64 }
+                hop = hop + 1u64
+                continue
+            }
+        }
+        let prompt_text = if extra_ctx.is_empty() { p.0 } else { "${p.0}$extra_ctx" }
+        log_debug("PROMPT (hop ${hop + 1u64}, hr=$use_hr, ${prompt_text.len()}B)", prompt_text)
+
+        // Live text_delta Streaming Execution: when warm `agy` is active on a live target window,
+        // parse, verify (0ms), safety-check, and execute each Safe command line AS IT STREAMS IN
+        // instead of waiting for the entire response to finish generating!
+        let can_stream = !use_hr
+            && s.target == ExecTarget.Native
+            && s.mode != Mode.DryRun
+            && resolve_backend(s.backend) == BackendKind.Agy
+            && (preopened || hop > 0u64 || creative_pass > 0u64)
+
+        let streamed_mode = false
+        let h_before_stream = 0u64
+        let exec_t0 = std.perf.now_ns()
+        let stream_steps: Vec<StepResult> = Vec.new()
+        let stream_deferred: Vec<Cmd> = Vec.new()
+        let stream_aborted = false
+        let stream_hit_obs = false
+        let stream_redir = false
+        let stream_has_done = false
+        let stream_has_obs = false
+        let stream_ran_any = false
+
+        let reply = if use_hr {
+            let hr_res = call_backend_high_reasoning_warm(s.backend, mut s.hr_worker, sys, prompt_text, request, s.timeout_ns)
+            last_backend = hr_res.1.clone()
+            emit_gui(opts, "  \u{2726} [HIGH-REASONING] Model: ${hr_res.1} (${hr_res.0.elapsed_ms}ms)\n")
+            log_debug("HIGH-REASONING MODEL", "${hr_res.1} (${hr_res.0.elapsed_ms}ms)")
+            hr_res.0
+        } else if can_stream && agy_stream_start(mut s.agy_worker, sys, prompt_text, s.model, s.timeout_ns) {
+            streamed_mode = true
+            last_backend = "agy"
+            h_before_stream = Win32Bridge.visual_hash()
+            exec_t0 = std.perf.now_ns()
+            let done_reply = BackendReply { kind: BackendKind.Agy, ok: false, raw_text: "", error: "stream interrupted", elapsed_ms: 0u64 }
+            while true {
+                if Win32Bridge.esc_down() != 0i32 {
+                    stop_agy_worker(mut s.agy_worker)
+                    stream_aborted = true
+                    done_reply = BackendReply { kind: BackendKind.Agy, ok: true, raw_text: "", error: "", elapsed_ms: (std.perf.now_ns() - exec_t0) / 1_000_000u64 }
+                    break
+                }
+                match agy_stream_next(mut s.agy_worker, 60_000_000u64) {
+                    StreamPoll.Wait => continue,
+                    StreamPoll.Done { reply } => {
+                        done_reply = move reply
+                        break
+                    },
+                    StreamPoll.Line { text } => {
+                        let pl = parse_plan(text)
+                        for cmd in move pl.cmds {
+                            let is_done_c = match cmd { Cmd.Done { .. } => true, _ => false }
+                            let is_obs_c = match cmd { Cmd.Observe { .. } => true, _ => false }
+                            let is_defer_kind = match cmd {
+                                Cmd.AskHuman { .. } => true,
+                                Cmd.AskChoice { .. } => true,
+                                Cmd.OpenApp { .. } => true,
+                                Cmd.FocusWindow { .. } => true,
+                                _ => false,
+                            }
+                            if is_done_c { stream_has_done = true }
+                            if is_obs_c { stream_has_obs = true }
+                            if stream_aborted || stream_redir || stream_hit_obs {
+                                continue
+                            }
+                            if !stream_deferred.is_empty() || is_defer_kind {
+                                stream_deferred.push(move cmd)
+                                continue
+                            }
+                            let elem_lbl = match cmd {
+                                Cmd.ClickElement { id, .. } => resolve_element_label(p.1, id),
+                                _ => "",
+                            }
+                            let v = evaluate_cmd_with_label(cmd, elem_lbl)
+                            let one_check: Vec<Cmd> = Vec.new()
+                            one_check.push(cmd.clone())
+                            let vrep = verify_plan(one_check.view_of(), p.1)
+                            if v.risk == Risk.Safe && !should_prompt_cmd(cmd, v, s.mode) && vrep.issues.is_empty() {
+                                if !stream_ran_any && !snap_win.is_empty() && Win32Bridge.esc_down() == 0i32 {
+                                    let cur_w = win_active_window()
+                                    if cur_w != snap_win {
+                                        let _ = win_focus_window(snap_win)
+                                        Win32Bridge.sleep_ms(100i32)
+                                    }
+                                }
+                                stream_ran_any = true
+                                let one_run: Vec<Cmd> = Vec.new()
+                                one_run.push(move cmd)
+                                let b1 = execute_cmds_batch(mut s, move one_run, opts, p.1)
+                                for st in move b1.0 { stream_steps.push(move st) }
+                                if b1.1 {
+                                    stream_aborted = true
+                                    stop_agy_worker(mut s.agy_worker)
+                                }
+                                if b1.2 { stream_hit_obs = true }
+                                if b1.3 { stream_redir = true }
+                            } else {
+                                stream_deferred.push(move cmd)
+                            }
+                        }
+                        if stream_aborted {
+                            done_reply = BackendReply { kind: BackendKind.Agy, ok: true, raw_text: "", error: "", elapsed_ms: (std.perf.now_ns() - exec_t0) / 1_000_000u64 }
+                            break
+                        }
+                    },
+                }
+            }
+            done_reply
+        } else {
+            let r = call_backend_warm(s.backend, s.model, mut s.agy_worker, sys, prompt_text, request, s.timeout_ns)
+            if !r.ok
+                && Win32Bridge.esc_down() == 0i32
+                && Win32Bridge.soft_stop() == 0i32
+                && (resolve_backend(s.backend) != BackendKind.Agy || (s.model != DEFAULT_AGY_MODEL && !s.model.is_empty()))
+                && probe_agy().available
+            {
+                let fb = call_agy_fast_fallback(mut s, sys, prompt_text, request, r.error, opts)
+                last_backend = "agy/$DEFAULT_AGY_MODEL"
+                fb
+            } else {
+                last_backend = backend_name(r.kind)
+                r
+            }
+        }
+        total_ms = total_ms + reply.elapsed_ms
+        turn_in_tok = turn_in_tok + reply.input_tokens
+        turn_out_tok = turn_out_tok + reply.output_tokens
+        turn_cache_tok = turn_cache_tok + reply.cached_tokens
+        turn_tot_tok = turn_tot_tok + reply.total_tokens
+        s.session_tokens = s.session_tokens + reply.total_tokens
+        if opts.gui_mode {
+            Win32Bridge.gui_set_last_tokens(reply.total_tokens.to_i64(), s.session_tokens.to_i64())
+        }
+        if reply.total_tokens > 0u64 {
+            emit_gui(opts, "  · pass ${hop + 1u64}: ${format_tokens_pair(reply.total_tokens, s.session_tokens)} (${reply.elapsed_ms}ms)\n")
+        }
+        if reply.ok && !use_hr && resolve_backend(s.backend) == BackendKind.Agy && s.agy_worker.turns > 0u64 {
+            s.last_snap_text = p.1.clone()
+            s.last_snap_win = snap_win.clone()
+            s.last_snap_worker_turns = s.agy_worker.turns
+        }
+        log_debug("REPLY hop ${hop + 1u64} (${reply.elapsed_ms}ms ok=${reply.ok} stream=$streamed_mode)", if reply.ok { reply.raw_text } else { reply.error })
+
+        if s.target == ExecTarget.Native && Win32Bridge.esc_down() != 0i32 {
+            for st in move stream_steps { all_steps.push(move st) }
+            notes.push("stopped by user while planning hop ${hop + 1u64}")
+            break
+        }
+
+        if !reply.ok {
+            for st in move stream_steps { all_steps.push(move st) }
+            if !escalated_reasoning && !use_hr && s.target == ExecTarget.Native && s.mode != Mode.DryRun && !resolve_is_demo(s.backend) {
+                escalated_reasoning = true
+                next_high_reasoning = true
+                hr_trigger_reason = "fast planner error (${clip_str(reply.error, 80u64)})"
+                extra_ctx = "\nHIGHER-REASONING RECOVERY: Previous fast attempt failed (${clip_str(reply.error, 80u64)}). First emit ONE concise line: say \"<1-sentence explanation of why it failed and your fix>\", then output ONLY the corrected SkyBlood commands ending with observe or done."
+                if hop + 1u64 >= max_hops && max_hops < 7u64 { max_hops = max_hops + 1u64 }
+                hop = hop + 1u64
+                continue
+            }
+            last_error = reply.error
+            break
+        }
+
+        let batch_steps: Vec<StepResult> = Vec.new()
+        let batch_aborted = false
+        let batch_hit_obs = false
+        let batch_redir = false
+        let plan_has_obs = false
+        let plan_has_done = false
+        let h_before = 0u64
+
+        if streamed_mode && (stream_ran_any || !stream_deferred.is_empty() || stream_aborted) {
+            h_before = h_before_stream
+            plan_has_obs = stream_has_obs
+            plan_has_done = stream_has_done
+            batch_aborted = stream_aborted
+            batch_hit_obs = stream_hit_obs
+            batch_redir = stream_redir
+            for st in move stream_steps { batch_steps.push(move st) }
+            if !stream_deferred.is_empty() && !batch_aborted && !batch_redir && !batch_hit_obs {
+                let verified_def = verify_and_maybe_repair(mut s, sys, request, p.1, move stream_deferred, opts, mut notes)
+                total_ms = total_ms + verified_def.1
+                if has_observe_cmd(verified_def.0.view_of()) { plan_has_obs = true }
+                if has_done_cmd(verified_def.0.view_of()) { plan_has_done = true }
+                let b_def = execute_cmds_batch(mut s, move verified_def.0, opts, p.1)
+                for st in move b_def.0 { batch_steps.push(move st) }
+                if b_def.1 { batch_aborted = true }
+                if b_def.2 { batch_hit_obs = true }
+                if b_def.3 { batch_redir = true }
+            }
+        } else {
+            // Check for a confirm-gated custom `<helper kind="..." path="...">...</helper>` block (Excel CSV, MIDI, audio-stats, PowerShell helper).
+            let helper_opt = extract_helper_block(reply.raw_text)
+            match helper_opt {
+                .Some(hb) => {
+                    let hres = execute_helper_block(hb, s, opts)
+                    let hv = evaluate_helper_risk(hb.kind, hb.path, hb.body)
+                    batch_steps.push(StepResult {
+                        cmd_text: "helper ${hb.kind} \"${hb.path}\"",
+                        verdict: hv,
+                        status: hres.0,
+                    })
+                    log_debug("HELPER (${hb.kind} -> ${status_tag(hres.0)})", hres.1)
+                    notes.push("custom helper (${hb.kind}): ${clip_str(hres.1, 120u64)}")
+                    if hres.0 == ExecStatus.Executed && hop + 1u64 < max_hops {
+                        extra_ctx = "\nHELPER RESULT: ${hres.1}\nNow verify or open the output in the target app if needed, and end with done \"...\"."
+                        hop = hop + 1u64
+                        for st in move batch_steps { all_steps.push(move st) }
+                        continue
+                    }
+                    if hres.0 == ExecStatus.Denied || hres.0 == ExecStatus.SkippedByUser {
+                        batch_aborted = true
+                    }
+                },
+                .None => {},
+            }
+            let parsed = parse_plan(reply.raw_text)
+            for sk in move parsed.skipped { notes.push(sk) }
+
+                // On High-Reasoning recovery, also encourage saving 1 reusable generic lesson for this app!
+                if use_hr {
+                    for c in parsed.cmds {
+                        match c {
+                            Cmd.Say { message } => {
+                                let exp = clip_str(message.trim(), 180u64)
+                                if !exp.is_empty() {
+                                    if opts.gui_mode {
+                                        gui_set_reasoning(true, "High Reasoning: $exp")
+                                        gui_speak_thought(exp)
+                                    }
+                                    emit_gui(opts, "  \u{2726} Explanation: $exp\n")
+                                    log_debug("HIGH-REASONING EXPLANATION", exp)
+                                    notes.push("high-reasoning: $exp")
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+
+            if parsed.cmds.is_empty() && !(helper_opt is .Some(_)) && !escalated_reasoning && !use_hr && s.target == ExecTarget.Native && s.mode != Mode.DryRun && !resolve_is_demo(s.backend) {
+                escalated_reasoning = true
+                next_high_reasoning = true
+                hr_trigger_reason = "fast planner produced no valid commands"
+                extra_ctx = "\nHIGHER-REASONING RECOVERY: Previous attempt returned no valid SkyBlood commands. First emit ONE concise line: say \"<1-sentence explanation of the fix>\", then output ONLY valid SkyBlood commands ending with observe or done."
+                if hop + 1u64 >= max_hops && max_hops < 7u64 { max_hops = max_hops + 1u64 }
+                hop = hop + 1u64
+                continue
+            }
+
+            // If hop 0 starts with window setup (open/focus/window) in Native mode, run setup first then re-observe.
+            if hop == 0u64 && !preopened && max_hops > 1u64 {
+                let split = split_open_prefix(parsed.cmds.view_of())
+                if split.1 {
+                    let batch_pre = execute_cmds_batch(mut s, move split.0, opts, p.1)
+                    for st in move batch_pre.0 { all_steps.push(move st) }
+                    if batch_pre.1 {
+                        break
+                    }
+                    notes.push("re-observed after window setup")
+                    emit_gui(opts, "  * re-observing focused window...\n")
+                    if creative_pass != 1u64 {
+                        extra_ctx = "\nWindow focused. Output ONLY the remaining commands (end with observe or done)."
+                    }
+                    hop = hop + 1u64
+                    continue
+                }
+            }
+
+            let verified = verify_and_maybe_repair(mut s, sys, request, p.1, move parsed.cmds, opts, mut notes)
+            total_ms = total_ms + verified.1
+            plan_has_obs = has_observe_cmd(verified.0.view_of())
+            plan_has_done = has_done_cmd(verified.0.view_of())
+
+            // After a long think (>2s), restore focus to the snapshot target window if another
+            // window slipped in front, so strokes/clicks never leak onto the wrong app.
+            if (use_hr || creative_pass > 0u64) && reply.elapsed_ms > 2000u64 && s.target == ExecTarget.Native && !snap_win.is_empty() && Win32Bridge.esc_down() == 0i32 {
+                let cur_w = win_active_window()
+                if cur_w != snap_win {
+                    let _ = win_focus_window(snap_win)
+                    Win32Bridge.sleep_ms(140i32)
+                }
+            }
+
+            h_before = if s.target == ExecTarget.Native { Win32Bridge.visual_hash() } else { 0u64 }
+            exec_t0 = std.perf.now_ns()
+            let batch_run = execute_cmds_batch(mut s, move verified.0, opts, p.1)
+            for st in move batch_run.0 { batch_steps.push(move st) }
+            batch_aborted = batch_run.1
+            batch_hit_obs = batch_run.2
+            batch_redir = batch_run.3
+        }
+
+        let exec_elapsed_ms = (std.perf.now_ns() - exec_t0) / 1_000_000u64
+        let h_after = if s.target == ExecTarget.Native {
+            Win32Bridge.sleep_ms(80i32)
+            Win32Bridge.visual_hash()
+        } else {
+            0u64
+        }
+
+        let step_log = ""
+        let failed_lines = ""
+        let ran_visual = false
+        let ok_cnt = 0u64
+        let fail_cnt = 0u64
+        for st in batch_steps {
+            step_log.push("[${status_tag(st.status)}] ${st.cmd_text}\n")
+            if st.status == ExecStatus.Executed {
+                ok_cnt = ok_cnt + 1u64
+                let ct = st.cmd_text
+                if ct.starts_with("click ") || ct.starts_with("double-click ") || ct.starts_with("right-click ")
+                    || ct.starts_with("drag ") || ct.starts_with("path ") || ct.starts_with("circle ") || ct.starts_with("arc ") || ct.starts_with("poly ")
+                    || ct.starts_with("type ") || ct.starts_with("paste ")
+                    || ct.starts_with("press ") || ct.starts_with("scroll ") || ct.starts_with("clear") {
+                    turn_ok_actions = turn_ok_actions + 1u64
+                }
+                if ct.starts_with("drag ") || ct.starts_with("path ") || ct.starts_with("circle ") || ct.starts_with("arc ") || ct.starts_with("poly ") || ct.starts_with("click ") {
+                    turn_visual_actions = turn_visual_actions + 1u64
+                }
+                if ct.starts_with("type ") || ct.starts_with("paste ") {
+                    turn_text_actions = turn_text_actions + 1u64
+                }
+                if ct.starts_with("click #") {
+                    let id_str = ct[7u64..ct.len()].trim()
+                    if p.1.contains("#${id_str}[Swatch]") {
+                        turn_swatch_clicks = turn_swatch_clicks + 1u64
+                    }
+                }
+            } else if st.status == ExecStatus.Failed {
+                fail_cnt = fail_cnt + 1u64
+                failed_lines.push("- ${st.cmd_text}\n")
+            }
+            if st.status == ExecStatus.Executed && (st.cmd_text.starts_with("drag ") || st.cmd_text.starts_with("path ") || st.cmd_text.starts_with("circle ") || st.cmd_text.starts_with("arc ") || st.cmd_text.starts_with("poly ") || st.cmd_text.starts_with("type ") || st.cmd_text.starts_with("paste ") || st.cmd_text.starts_with("click ")) {
+                ran_visual = true
+            }
+        }
+        let vis_changed = h_before != 0u64 && h_before != h_after
+        if vis_changed { turn_visual_changed = true }
+        if batch_aborted { turn_aborted = true }
+        let receipt_line = "Receipt: $ok_cnt ok, $fail_cnt fail (${exec_elapsed_ms}ms) | visual_changed=$vis_changed"
+        log_debug("STEPS hop ${hop + 1u64} (hash $h_before -> $h_after | $receipt_line)", step_log)
+        for st in move batch_steps { all_steps.push(move st) }
+
+        let had_step_fail = !failed_lines.is_empty()
+        let had_visual_noop = ran_visual && !batch_hit_obs && h_before != 0u64 && h_before == h_after
+        if had_visual_noop {
+            failed_lines.push("- NO VISIBLE CHANGE detected on window after running:\n$step_log\n")
+            notes.push("warning: no visible change detected on window; refining app hint")
+        }
+        let will_escalate_hr = (had_step_fail || had_visual_noop) && !batch_aborted && !escalated_reasoning && s.target == ExecTarget.Native && s.mode != Mode.DryRun && !resolve_is_demo(s.backend)
+        if !failed_lines.is_empty() && !will_escalate_hr {
+            maybe_refine_on_failure(mut s, failed_lines, mut notes)
+        }
+
+        // Auto-escalate ONCE to Higher Reasoning if a step failed or produced zero visible change!
+        if will_escalate_hr {
+            escalated_reasoning = true
+            next_high_reasoning = true
+            hr_trigger_reason = if had_step_fail { "step failed (${clip_str(failed_lines.trim(), 70u64)})" } else { "no visible change on screen after actions" }
+            extra_ctx = "\n$receipt_line\nHIGHER-REASONING RECOVERY: Previous attempt broke ($hr_trigger_reason):\n$step_log\nInspect the fresh UI tree and Vision crop above. First emit ONE concise line: say \"<1-sentence explanation of what broke and how you will switch strategy>\".\nUnclickable / counter-intuitive UI fallback ladder (use the BEST alternative instead of repeating blind clicks):\n1. Hover first (`move x y` + `wait 150`) to reveal hidden/auto-hide toolbars or tooltips.\n2. Keyboard-first bypass (`Tab`/`Shift+Tab`, `Alt` keytips, `Ctrl+F`, `Ctrl+P`, `Ctrl+Shift+P` command palette, `F1`–`F24`, `Enter`/`numenter`, `pause`/`break`; in legacy console/COBOL/terminal apps prefer `type` over `paste` since hardware scan codes are sent automatically and respect fixed-width auto-advancing fields).\n3. Alternate interaction (`right-click` menu, `double-click`, `scroll`, or slow vertical `drag` for custom-drawn knobs/sliders/faders).\n4. Structured `<helper kind=\"csv|mid|ps1|json|txt\" path=\"...\">` when direct clicking is fragile or slow.\nAlso emit 1 concise `remember \"<generic reusable workaround for this app>\"` (NO personal data), then output ONLY the corrected SkyBlood commands ending with observe or done."
+            if hop + 1u64 >= max_hops && max_hops < 7u64 { max_hops = max_hops + 1u64 }
+            hop = hop + 1u64
+            continue
+        }
+
+        if batch_redir {
+            let redir = gui_take_redirect().trim()
+            if !redir.is_empty() {
+                notes.push("redirected mid-run: \"$redir\"")
+                emit_gui(opts, "  * Redirecting mid-run: \"$redir\"...\n")
+                if opts.gui_mode { gui_speak_thought("Got it, redirecting now.") }
+                extra_ctx = "\n$receipt_line\nUSER PAUSED AND REDIRECTED MID-RUN! Current UI was just re-observed above. Pivot immediately to fulfill the user's redirection: \"$redir\" (original request: \"$request\"). Output ONLY the new commands."
+                if hop + 1u64 >= max_hops && max_hops < 6u64 {
+                    max_hops = max_hops + 1u64
+                }
+                hop = hop + 1u64
+                continue
+            }
+        }
+        // Creative Visual Pass 1 -> automatically trigger Pass 2 Vision Glance & Polish on warm worker!
+        if creative_pass == 1u64 && !batch_aborted && ran_visual {
+            creative_pass = 2u64
+            next_high_reasoning = false
+            force_vision_hop = true
+            s.last_vision_hash = 0u64
+            emit_gui(opts, "  \u{2726} [VISUAL-POLISH] Pass 1 done — inspecting canvas (768px JPEG) to polish details...\n")
+            if opts.gui_mode {
+                gui_set_reasoning(true, "Creative Visual Pass 2 — inspecting canvas & polishing details...")
+                gui_speak_thought("Base sketch done. Inspecting the canvas to add details and polish.")
+            }
+            let learn_clause = if has_skills_for(load_hints(), snap_win) {
+                "If you discovered a new reusable app/craft lesson (NO personal data), optionally emit 1 `remember \"...\"`."
+            } else {
+                "Also emit 1 concise `remember \"<reusable generic app/craft tip for better future results>\"` (NO personal data) before `done`."
+            }
+            notes.push("creative pass 2: 1:1 Vision critique & localized overpaint polish")
+            extra_ctx = "\n$receipt_line\nCRITIQUE & REFINE PASS 2 (16-28 cmds): Inspect the Vision crop via read_file. First emit `say \"FIX: <2-3 real defects you see -> how you will fix them>\"`, then FIX mistakes cleanly inside Content: (overpaint stray marks/wrong colors with matching surrounding colors, fix stiff/asymmetric limbs, ground floating feet, clean rough edges — NO random dots/confetti/sparkles!). $learn_clause End with `done \"...\"`."
+            if hop + 1u64 >= max_hops && max_hops < 7u64 { max_hops = max_hops + 1u64 }
+            hop = hop + 1u64
+            continue
+        }
+        if batch_aborted || plan_has_done || (!batch_hit_obs && !plan_has_obs) {
+            // Universal duplicate-plan loop breaker for persistent mode across ALL apps!
+            if opts.persist_followup && !batch_aborted && !all_steps.is_empty() {
+                let sig = ""
+                for st in all_steps {
+                    if st.status == ExecStatus.Executed
+                        && !st.cmd_text.starts_with("say ")
+                        && !st.cmd_text.starts_with("done ")
+                        && !st.cmd_text.starts_with("wait ")
+                    {
+                        sig.push(st.cmd_text)
+                        sig.push("|")
+                    }
+                }
+                if !sig.is_empty() && sig == s.last_plan_sig {
+                    emit_gui(opts, "  \u{2726} [LOOP-BREAKER] Repeated identical plan — resetting worker context for a fresh angle!\n")
+                    stop_agy_worker(mut s.agy_worker)
+                    s.last_plan_sig = ""
+                    notes.push("loop-breaker: repeated identical plan detected & worker reset")
+                } else if !sig.is_empty() {
+                    s.last_plan_sig = sig
+                }
+            }
+            // 0 ms Goal Sufficiency Gate: before accepting completion, verify the goal truly landed!
+            if !batch_aborted && !did_goal_fix && s.target == ExecTarget.Native && s.mode != Mode.DryRun && !resolve_is_demo(s.backend) {
+                let goal_gap = check_goal_sufficiency(
+                    request,
+                    profile,
+                    snap_win,
+                    turn_ok_actions,
+                    turn_visual_actions,
+                    turn_text_actions,
+                    turn_swatch_clicks,
+                    turn_visual_changed,
+                )
+                if !goal_gap.is_empty() {
+                    did_goal_fix = true
+                    if profile == TaskProfile.VisualCreative {
+                        force_vision_hop = true
+                        s.last_vision_hash = 0u64
+                    }
+                    emit_gui(opts, "  \u{2726} [GOAL-CHECK] Auto-improving: $goal_gap\n")
+                    if opts.gui_mode {
+                        gui_speak_thought("Checking the result. Let me improve one more detail.")
+                    }
+                    log_debug("GOAL-CHECK GAP", goal_gap)
+                    notes.push("goal-check auto-improved: $goal_gap")
+                    extra_ctx = "\n$receipt_line\nGOAL QUALITY CHECK FAILED: $goal_gap\nFirst emit `say \"FIX: <exact gap -> fix>\"`, fix the actual defect/missing work cleanly without adding clutter, optionally emit 1 generic `remember \"...\"` lesson (NO personal data) for future prompts, and end with `done \"...\"`."
+                    if hop + 1u64 >= max_hops && max_hops < 7u64 { max_hops = max_hops + 1u64 }
+                    hop = hop + 1u64
+                    continue
+                }
+            }
+            break
+        }
+        // `observe` triggered: grab fresh UI snapshot and continue to the next hop!
+        if !s.last_choice_note.is_empty() {
+            if s.last_choice_note.starts_with("VISION FALLBACK:") {
+                force_vision_hop = true
+                s.last_vision_hash = 0u64
+            }
+            extra_ctx = "${extra_ctx}\n${s.last_choice_note}"
+            s.last_choice_note = ""
+        }
+        notes.push("observed new UI state (hop ${hop + 1u64})")
+        emit_gui(opts, "  * observing updated UI (hop ${hop + 2u64})...\n")
+        if creative_pass != 1u64 || ran_visual {
+            extra_ctx = "\n$receipt_line\nUI updated above. Output ONLY the remaining commands (end with observe or done)."
+        }
+        hop = hop + 1u64
+    }
+
+    if opts.gui_mode {
+        gui_set_reasoning(false, "")
+    }
+    let tw_final = if s.target == ExecTarget.Native { win_active_window() } else { s.desktop.active_app.clone() }
+    if s.target == ExecTarget.Native && s.mode != Mode.DryRun && !resolve_is_demo(s.backend) && !tw_final.is_empty() {
+        let turn_clean_ok = last_error.is_empty() && !turn_aborted
+        record_app_outcome_ex(tw_final, turn_clean_ok, did_goal_fix || escalated_reasoning, turn_tot_tok)
+        if turn_clean_ok {
+            let ok_cmds: Vec<str> = Vec.new()
+            let recipe_cmds: Vec<str> = Vec.new()
+            for st in all_steps {
+                if st.status == ExecStatus.Executed {
+                    ok_cmds.push(st.cmd_text.clone())
+                    if (st.cmd_text.starts_with("click #") || st.cmd_text.starts_with("double-click #")) && !st.elem_label.is_empty() {
+                        recipe_cmds.push("click \"${st.elem_label}\"")
+                    } else {
+                        recipe_cmds.push(st.cmd_text.clone())
+                    }
+                }
+            }
+            if record_working_keys_from_steps(tw_final, ok_cmds.view_of()) {
+                notes.push("saved working hotkeys for next visit (0 tok)")
+            }
+            if record_workflow_recipe(tw_final, recipe_cmds.view_of()) {
+                notes.push("saved reusable workflow recipe (0 tok)")
+            }
+        }
+    }
+    let rec = TurnRecord {
+        request: request.clone(),
+        target_window: tw_final,
+        backend_used: last_backend,
+        instant: false,
+        elapsed_ms: total_ms,
+        input_tokens: turn_in_tok,
+        output_tokens: turn_out_tok,
+        cached_tokens: turn_cache_tok,
+        total_tokens: turn_tot_tok,
+        steps: move all_steps,
+        notes: move notes,
+        error: last_error,
+    }
+    push_history(mut s, rec)
+    rec
+}
+
+pub fn run_turn(
+    mut s: Session,
+    request: str,
+    ask_user: bool,
+) -> TurnRecord needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, Win32Bridge } {
+    run_turn_with(mut s, request, ExecOpts { ask_user: ask_user, gui_mode: false })
+}
+
+pub fn format_turn(rec: TurnRecord) -> str {
+    let out = "[${rec.backend_used}"
+    if rec.elapsed_ms > 0u64 {
+        out.push(" ${rec.elapsed_ms}ms")
+    }
+    if rec.total_tokens > 0u64 {
+        out.push(" | ${format_tokens_short(rec.total_tokens)}")
+        if rec.cached_tokens > 0u64 {
+            out.push(" (${format_tokens_short(rec.cached_tokens)} cached)")
+        }
+    } else if rec.instant {
+        out.push(" | 0 tok")
+    }
+    out.push("]\n")
+    if !rec.error.is_empty() {
+        out.push("  ERROR: ${rec.error}\n")
+        return out
+    }
+    if rec.steps.is_empty() {
+        out.push("  (no executable commands parsed)\n")
+    }
+    for st in rec.steps {
+        out.push("  [${status_tag(st.status)}] [${risk_tag(st.verdict.risk)}] ${st.cmd_text}  (${st.verdict.reason})\n")
+    }
+    for note in rec.notes {
+        out.push("  note: $note\n")
+    }
+    out
+}
+
+pub fn format_turn_summary(rec: TurnRecord) -> str {
+    let out = "[${rec.backend_used}"
+    if rec.elapsed_ms > 0u64 {
+        out.push(" ${rec.elapsed_ms}ms")
+    }
+    out.push(" | ${format_tokens_short(rec.total_tokens)}")
+    if rec.cached_tokens > 0u64 {
+        out.push(" (${format_tokens_short(rec.cached_tokens)} cached)")
+    }
+    out.push(" | ${rec.steps.len()} step(s)]\n")
+    if !rec.error.is_empty() {
+        out.push("  ERROR: ${rec.error}\n")
+    }
+    for note in rec.notes {
+        out.push("  note: $note\n")
+    }
+    out
+}
+
+pub fn format_turn_summary_totals(rec: TurnRecord, session_tokens: u64) -> str {
+    let out = "[${rec.backend_used}"
+    if rec.elapsed_ms > 0u64 {
+        out.push(" ${rec.elapsed_ms}ms")
+    }
+    out.push(" | ${format_tokens_pair(rec.total_tokens, session_tokens)}")
+    if rec.cached_tokens > 0u64 {
+        out.push(" (${format_tok_num(rec.cached_tokens)} cached)")
+    }
+    out.push(" | ${rec.steps.len()} step(s)]\n")
+    if !rec.error.is_empty() {
+        out.push("  ERROR: ${rec.error}\n")
+    }
+    for note in rec.notes {
+        out.push("  note: $note\n")
+    }
+    out
+}
