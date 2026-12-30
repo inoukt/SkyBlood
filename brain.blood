@@ -2089,8 +2089,11 @@ pub fn run_turn_with(
                     status: st_res,
                 })
 
-                // For fresh live Drawing Mode (`draw-svg`), AUTOMATICALLY run Layer 2 via EXACT source-SVG editing + clean redraw!
-                if !is_paste && !is_followup && rc == 0i32 && Win32Bridge.esc_down() == 0i32 && Win32Bridge.soft_stop() == 0i32 {
+                // Default to fast 1-pass `draw-svg`; run Layer 2 source-SVG critique+replay when ∞ Persist is ON or user asks to refine/polish.
+                let is_persist_l2 = opts.gui_mode && Win32Bridge.gui_get_persistent() != 0i32
+                let req_l2_low = std.text.ascii_lower_str(request)
+                let wants_l2 = is_persist_l2 || req_l2_low.contains("refine") || req_l2_low.contains("polish") || req_l2_low.contains("detailed") || req_l2_low.contains("2-pass") || req_l2_low.contains("two pass")
+                if !is_paste && !is_followup && wants_l2 && rc == 0i32 && Win32Bridge.esc_down() == 0i32 && Win32Bridge.soft_stop() == 0i32 {
                     Win32Bridge.sleep_ms(120i32)
                     let vpath2 = std.path.join(win_exe_dir(), "skyblood-vision.jpg")
                     if win_capture_rect_png(vpath2, cr.left.to_i32(), cr.top.to_i32(), cr.right.to_i32(), cr.bottom.to_i32(), 768i32) == 0i32 {
