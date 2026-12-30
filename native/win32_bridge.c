@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 #include <ctype.h>
 #include <wctype.h>
 #include <math.h>
@@ -2910,4 +2911,80 @@ uint64_t sb_win_ui_snapshot(uint8_t *buf, uint64_t cap) {
     IUIAutomation_Release(uia);
     if (did_init) CoUninitialize();
     return pos;
+}
+
+/* First-run AI CLI setup prompt (native Windows MessageBox, never times out prematurely).
+   Returns: 0 = Skip (offline demo mode), 1 = agy, 2 = codex, 3 = claude. */
+int32_t sb_win_prompt_cli_setup(void) {
+    int r1 = MessageBoxW(
+        NULL,
+        L"No AI CLI backend (agy, codex, or claude) was found on this PC.\n\n"
+        L"SkyBlood still works offline in 'demo' mode, or it can open PowerShell\n"
+        L"to run an official CLI installer for you.\n\n"
+        L"  • Yes = Install Antigravity CLI (agy — Gemini, recommended)\n"
+        L"  • No = Choose OpenAI Codex or Claude Code instead\n"
+        L"  • Cancel = Skip (stay in offline demo mode)",
+        L"SkyBlood — First-Run Setup",
+        MB_YESNOCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND
+    );
+    if (r1 == IDYES) return 1;
+    if (r1 == IDCANCEL) return 0;
+
+    int r2 = MessageBoxW(
+        NULL,
+        L"Choose an alternative AI CLI to install:\n\n"
+        L"  • Yes = OpenAI Codex CLI (winget / npm)\n"
+        L"  • No = Claude Code CLI (official PowerShell installer)\n"
+        L"  • Cancel = Skip (stay in offline demo mode)",
+        L"SkyBlood — Choose AI CLI",
+        MB_YESNOCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND
+    );
+    if (r2 == IDYES) return 2;
+    if (r2 == IDNO) return 3;
+    return 0;
+}
+
+/* Opens a visible PowerShell window running ONLY a hardcoded official CLI installer.
+   kind: 1 = agy, 2 = codex, 3 = claude. Returns 0 on launch, -1 on invalid/failure. */
+int32_t sb_win_run_cli_setup(int32_t kind) {
+    const wchar_t *ps_script = NULL;
+    if (kind == 1) {
+        ps_script =
+            L"Write-Host '=== Installing Antigravity CLI (agy) ===' -ForegroundColor Cyan; "
+            L"irm https://antigravity.google/cli/install.ps1 | iex; "
+            L"$p = Join-Path $env:LOCALAPPDATA 'agy\\bin\\agy.exe'; "
+            L"if (Test-Path $p) { Write-Host ''; Write-Host 'Installed! Starting agy so you can sign in...' -ForegroundColor Green; & $p } "
+            L"else { Write-Host 'After install completes, run: agy (then restart SkyBlood).' -ForegroundColor Yellow }";
+    } else if (kind == 2) {
+        ps_script =
+            L"Write-Host '=== Installing OpenAI Codex CLI (codex) ===' -ForegroundColor Cyan; "
+            L"if (Get-Command winget -ErrorAction SilentlyContinue) { winget install -e --id OpenAI.Codex } "
+            L"elseif (Get-Command npm -ErrorAction SilentlyContinue) { npm install -g @openai/codex } "
+            L"else { Write-Host 'Neither winget nor npm found. Install Node.js LTS or App Installer, then run: npm install -g @openai/codex' -ForegroundColor Yellow }; "
+            L"Write-Host ''; Write-Host 'After installing, run: codex (to sign in), then click Doctor or restart SkyBlood.' -ForegroundColor Green";
+    } else if (kind == 3) {
+        ps_script =
+            L"Write-Host '=== Installing Claude Code CLI (claude) ===' -ForegroundColor Cyan; "
+            L"irm https://claude.ai/install.ps1 | iex; "
+            L"$p = Join-Path $env:USERPROFILE '.local\\bin\\claude.exe'; "
+            L"if (Test-Path $p) { Write-Host ''; Write-Host 'Installed! Starting claude so you can sign in...' -ForegroundColor Green; & $p } "
+            L"else { Write-Host 'After install completes, run: claude (then restart SkyBlood).' -ForegroundColor Yellow }";
+    } else {
+        return -1;
+    }
+
+    wchar_t cmdline[1280];
+    swprintf_s(cmdline, 1280, L"powershell.exe -NoProfile -NoExit -ExecutionPolicy Bypass -Command \"%s\"", ps_script);
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    if (!CreateProcessW(NULL, cmdline, NULL, NULL, FALSE, CREATE_NEW_CONSOLE, NULL, NULL, &si, &pi)) {
+        return -1;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 0;
 }

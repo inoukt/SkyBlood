@@ -11,7 +11,8 @@ fn print_banner() needs { std.sys.Stdio } {
 fn print_help() needs { std.sys.Stdio } {
     print_banner()
     print_out("Usage:\n")
-    print_out("  skyblood doctor\n")
+      print_out("  skyblood doctor [--setup]\n")
+    print_out("  skyblood setup\n")
     print_out("  skyblood windows\n")
     print_out("  skyblood inspect\n")
     print_out("  skyblood hints\n")
@@ -39,6 +40,21 @@ fn print_help() needs { std.sys.Stdio } {
     print_out("  /exit                     quit\n")
 }
 
+fn check_exe_dir_writable() -> bool needs { std.sys.Fs, Win32Bridge } {
+    let dir = win_exe_dir()
+    let probe = std.path.join(dir, ".sb_write_test")
+    let wrote = try {
+        std.sys.write_text(probe, "ok")?
+        true
+    } catch {
+        _ => false,
+    }
+    if wrote {
+        try { std.sys.Fs.remove(probe)? } catch { _ => {} }
+    }
+    wrote
+}
+
 fn format_doctor() -> str needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
     let out = "Backend check:\n"
     let all = probe_all()
@@ -54,9 +70,59 @@ fn format_doctor() -> str needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
     let auto_pick = resolve_backend(BackendKind.Auto)
     let sz = win_screen_size()
     let win = win_active_window()
+    let dir = win_exe_dir()
+    let seed_p = std.path.join(dir, "seed-hints.json")
+    let has_seed = fs_exists(seed_p)
+    let st = load_hints()
+    let writable = check_exe_dir_writable()
+    let seed_tag = if has_seed { "READY  " } else { "WARN   " }
+    let seed_msg = if has_seed { "found" } else { "missing" }
+    let wr_tag = if writable { "READY  " } else { "WARN   " }
+    out.push("\nEnvironment check:\n")
+    out.push("  [READY  ] Native Win32 (screen ${sz.0}x${sz.1}, active=\"$win\")\n")
+    out.push("  [$seed_tag] seed-hints.json $seed_msg (cached hints: ${st.hints.len()})\n")
+    out.push("  [$wr_tag] Folder writable: $dir\n")
     out.push("\nDefault auto backend: ${backend_name(auto_pick)}\n")
-    out.push("Native Win32: READY (screen ${sz.0}x${sz.1}, active=\"$win\")\n")
+    if !has_any_ai_backend() {
+        out.push("Tip: No AI CLI installed yet — run `skyblood setup` (or restart GUI) to install agy, codex, or claude.\n")
+    }
     out
+}
+
+fn run_cli_setup_interactive() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Win32Bridge } {
+    print_doctor()
+    print_out("\nInstall an AI CLI backend (opens a visible PowerShell window):\n")
+    print_out("  1) Antigravity CLI (agy — Gemini, recommended): ${cli_install_command(BackendKind.Agy)}\n")
+    print_out("  2) OpenAI Codex CLI (codex):                    ${cli_install_command(BackendKind.Codex)}\n")
+    print_out("  3) Claude Code CLI (claude):                    ${cli_install_command(BackendKind.Claude)}\n")
+    print_out("  0) Skip (stay in offline demo mode)\n")
+    print_out("Choice [1/2/3/0]: ")
+    let reader = std.io.StdinLineReader.new(std.io.Options.bounded(1024u64))
+    let raw_opt = try { reader.next_line()? } catch { _ => .None }
+    let raw = match raw_opt {
+        .Some(l) => std.text.ascii_lower_str(l.trim()),
+        .None => "0",
+    }
+    let choice = if raw == "1" || raw == "agy" {
+        1i32
+    } else if raw == "2" || raw == "codex" {
+        2i32
+    } else if raw == "3" || raw == "claude" {
+        3i32
+    } else {
+        0i32
+    }
+    if choice == 0i32 {
+        print_out("Skipped CLI install. SkyBlood remains ready in offline demo mode.\n")
+        return 0u8
+    }
+    let rc = Win32Bridge.run_cli_setup(choice)
+    if rc == 0i32 {
+        print_out("Launched official installer in a new PowerShell window. Sign in when prompted, then run `skyblood doctor`.\n")
+        return 0u8
+    }
+    print_out("Failed to launch installer window (rc=$rc).\n")
+    1u8
 }
 
 fn print_doctor() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Win32Bridge } {
@@ -189,6 +255,7 @@ pub struct AppPrefs {
     pub vision_mode: i64 = 0i64,
     pub persistent: bool = false,
     pub prefer_no_login: bool = true,
+    pub first_run_done: bool = false,
 }
 
 fn prefs_path() -> str needs { std.sys.Env, Win32Bridge } {
@@ -208,7 +275,7 @@ pub fn load_prefs() -> AppPrefs needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
     }
 }
 
-pub fn save_prefs_ex(s: Session, mini: bool, pinned: bool, vtrig: i64, vtts: i64, persistent: bool) needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
+pub fn save_prefs_ex_full(s: Session, mini: bool, pinned: bool, vtrig: i64, vtts: i64, persistent: bool, first_run_done: bool) needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
     let p = AppPrefs {
         backend: backend_name(s.backend),
         model: s.model.clone(),
@@ -221,9 +288,25 @@ pub fn save_prefs_ex(s: Session, mini: bool, pinned: bool, vtrig: i64, vtts: i64
         vision_mode: s.vision_mode,
         persistent: persistent,
         prefer_no_login: s.prefer_no_login,
+        first_run_done: first_run_done,
     }
     let text = std.json.encode(p)
     try { std.sys.write_text(prefs_path(), text)? } catch { _ => {} }
+}
+
+pub fn save_prefs_ex(s: Session, mini: bool, pinned: bool, vtrig: i64, vtts: i64, persistent: bool) needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
+    let fr = load_prefs().first_run_done
+    save_prefs_ex_full(s, mini, pinned, vtrig, vtts, persistent, fr)
+}
+
+fn mark_first_run_done(s: Session) needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
+    let bits = Win32Bridge.gui_get_ui_prefs()
+    let mini = (bits & 1i32) != 0i32
+    let pinned = ((bits >> 1i32) & 1i32) != 0i32
+    let vtrig = ((bits >> 2i32) & 3i32).to_i64()
+    let vtts = ((bits >> 4i32) & 3i32).to_i64()
+    let persistent = ((bits >> 8i32) & 1i32) != 0i32
+    save_prefs_ex_full(s, mini, pinned, vtrig, vtts, persistent, true)
 }
 
 pub fn save_prefs(s: Session) needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
@@ -351,8 +434,39 @@ fn run_gui(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, use
     merge_seed_hints_once()
     let st_hints = load_hints()
     let scr = win_screen_size()
+    let has_ai = has_any_ai_backend()
+    let writable = check_exe_dir_writable()
+    let seed_ok = fs_exists(std.path.join(win_exe_dir(), "seed-hints.json"))
     gui_append_log("SkyBlood v0.6.0 — Blood Computer-Agent Brain\n")
     gui_append_log("  [READY] Display ${scr.0}x${scr.1} | Backend: ${backend_name(s.backend)} -> ${backend_name(resolve_backend(s.backend))} | Mode: ${mode_str(s.mode)} | Cached app hints: ${st_hints.hints.len()}\n")
+    if !loaded_prefs.first_run_done || !has_ai || !writable || !seed_ok {
+        let ai_lbl = if has_ai { "READY" } else { "MISSING (demo mode)" }
+        let sd_lbl = if seed_ok { "READY" } else { "MISSING" }
+        let wr_lbl = if writable { "OK" } else { "READ-ONLY!" }
+        gui_append_log("  [CHECK] First-run/health: AI CLI=$ai_lbl | Seed DB=$sd_lbl | Folder writable=$wr_lbl\n")
+    }
+    if !writable {
+        gui_append_log("  [WARN] Move SkyBlood to a writable folder (e.g. C:\\Apps\\SkyBlood) so prefs & learned hints can save.\n")
+    }
+    if !has_ai && !loaded_prefs.first_run_done {
+        gui_set_status("First-run setup: no AI CLI detected")
+        let choice = Win32Bridge.prompt_cli_setup()
+        if choice >= 1i32 && choice <= 3i32 {
+            let cname = if choice == 1i32 { "agy" } else if choice == 2i32 { "codex" } else { "claude" }
+            let rc = Win32Bridge.run_cli_setup(choice)
+            if rc == 0i32 {
+                gui_append_log("  [SETUP] Opened PowerShell to install $cname. Sign in when prompted, then click Doctor or restart SkyBlood.\n")
+            } else {
+                gui_append_log("  [WARN] Could not launch installer window (rc=$rc). Run `skyblood setup` from PowerShell.\n")
+            }
+        } else {
+            gui_append_log("  [SETUP] Skipped AI CLI install — staying in offline demo mode (run `skyblood setup` anytime).\n")
+        }
+        mark_first_run_done(s)
+    } else if !loaded_prefs.first_run_done {
+        gui_append_log("  [SETUP] First-run checks passed!\n")
+        mark_first_run_done(s)
+    }
     gui_append_log("  note: Click Doctor for full CLI paths, Inspect for live UI tree, or Pin to stay on top during runs.\n")
     gui_set_status("Warming planner worker...")
     let warmed = warm_session(mut s)
@@ -613,7 +727,13 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
         print_help()
         return 0u8
     }
+    if cmd == "setup" || cmd == "init" {
+        return run_cli_setup_interactive()
+    }
     if cmd == "doctor" || cmd == "status" {
+        if args.len() > 1u64 && args[1u64] == "--setup" {
+            return run_cli_setup_interactive()
+        }
         print_doctor()
         return 0u8
     }

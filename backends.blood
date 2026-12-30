@@ -140,7 +140,20 @@ pub fn probe_codex() -> BackendInfo needs { std.sys.Env, std.sys.Fs } {
             }
         }
     }
-    match find_on_path(["codex.exe", "codex"]) {
+    let appdata = env_or_empty("APPDATA")
+    if !appdata.is_empty() {
+        let p = std.path.join(appdata, "npm\\codex.cmd")
+        if fs_exists(p) {
+            return BackendInfo {
+                kind: BackendKind.Codex,
+                available: true,
+                path: p,
+                runner: "",
+                note: "OpenAI Codex CLI via npm (uses your ChatGPT login)",
+            }
+        }
+    }
+    match find_on_path(["codex.exe", "codex", "codex.cmd"]) {
         .Some(p) => BackendInfo {
             kind: BackendKind.Codex,
             available: true,
@@ -153,7 +166,7 @@ pub fn probe_codex() -> BackendInfo needs { std.sys.Env, std.sys.Fs } {
             available: false,
             path: "",
             runner: "",
-            note: "not found (install Codex CLI and run `codex login`)",
+            note: "not found — install: winget install -e --id OpenAI.Codex",
         },
     }
 }
@@ -167,6 +180,19 @@ pub fn probe_claude() -> BackendInfo needs { std.sys.Env, std.sys.Fs } {
             path: override_bin,
             runner: "",
             note: "override via SKYBLOOD_CLAUDE_BIN",
+        }
+    }
+    let profile = env_or_empty("USERPROFILE")
+    if !profile.is_empty() {
+        let p = std.path.join(profile, ".local\\bin\\claude.exe")
+        if fs_exists(p) {
+            return BackendInfo {
+                kind: BackendKind.Claude,
+                available: true,
+                path: p,
+                runner: "",
+                note: "Claude Code CLI (native installer)",
+            }
         }
     }
     // Prefer running cli.js directly via node.exe on Windows to avoid cmd.exe quoting issues.
@@ -197,7 +223,7 @@ pub fn probe_claude() -> BackendInfo needs { std.sys.Env, std.sys.Fs } {
             available: false,
             path: "",
             runner: "",
-            note: "not found (install Claude Code CLI and sign in)",
+            note: "not found — install: irm https://claude.ai/install.ps1 | iex",
         },
     }
 }
@@ -239,8 +265,21 @@ pub fn probe_agy() -> BackendInfo needs { std.sys.Env, std.sys.Fs } {
             available: false,
             path: "",
             runner: "",
-            note: "agy CLI not installed (run official Antigravity CLI installer)",
+            note: "not found — install: irm https://antigravity.google/cli/install.ps1 | iex",
         },
+    }
+}
+
+pub fn has_any_ai_backend() -> bool needs { std.sys.Env, std.sys.Fs } {
+    probe_agy().available || probe_codex().available || probe_claude().available
+}
+
+pub fn cli_install_command(kind: BackendKind) -> str {
+    match kind {
+        BackendKind.Agy => "irm https://antigravity.google/cli/install.ps1 | iex",
+        BackendKind.Codex => "winget install -e --id OpenAI.Codex",
+        BackendKind.Claude => "irm https://claude.ai/install.ps1 | iex",
+        _ => "",
     }
 }
 

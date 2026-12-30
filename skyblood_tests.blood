@@ -219,6 +219,10 @@ test "app prefs json round-trip" {
     assert dec_old.mode == "live"
     assert !dec_old.mini
     assert dec_old.vision_mode == 0i64
+    assert !dec_old.first_run_done
+    assert cli_install_command(BackendKind.Agy).contains("antigravity.google")
+    assert cli_install_command(BackendKind.Codex).contains("OpenAI.Codex")
+    assert cli_install_command(BackendKind.Claude).contains("claude.ai/install.ps1")
 }
 
 test "verifier catches missing control labels, bad #id, disabled controls, and out-of-bounds drags" {

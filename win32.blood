@@ -79,6 +79,8 @@ pub extern service Win32Bridge {
     fn gui_notify_done_raw(state: i32, text: [u8]) = "sb_gui_notify_done"
     fn gui_confirm_raw(text: [u8]) -> i32 = "sb_gui_confirm"
     fn gui_choice_timeout_raw(q: [u8], a: [u8], b: [u8], seconds: i32) -> i32 = "sb_gui_choice_timeout"
+    fn prompt_cli_setup() -> i32 = "sb_win_prompt_cli_setup"
+    fn run_cli_setup(kind: i32) -> i32 = "sb_win_run_cli_setup"
     fn gui_close() = "sb_gui_close"
 }
 
