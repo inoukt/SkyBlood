@@ -1958,6 +1958,16 @@ pub fn run_turn_with(
         if art_bumped {
             s.model = HIGH_REASONING_AGY_MODEL
         }
+        let svg_bk = match resolve_backend(s.backend) {
+            BackendKind.Agy => "agy",
+            BackendKind.Codex => "codex",
+            BackendKind.Claude => "claude",
+            BackendKind.Demo => "demo",
+            BackendKind.Auto => "auto",
+        }
+        let svg_mdl = if s.model.is_empty() { "CLI default" } else { s.model.clone() }
+        let svg_phase = if is_paste { "svg-art" } else if is_followup { "draw-svg L2" } else { "draw-svg L1" }
+        emit_gui(opts, "  \u{00B7} [MODEL] $svg_bk / $svg_mdl ($svg_phase)\n")
         let svg_reply = call_agy_svg_interruptible(mut s, sys, svg_prompt, request)
         if art_bumped {
             s.model = art_saved_model

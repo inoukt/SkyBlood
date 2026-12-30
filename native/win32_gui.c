@@ -2097,13 +2097,21 @@ static void paint_mini_capsule(HDC hdc, int cw, int ch) {
             SetTextColor(hdc, scol);
         }
         RECT rs = { 40, 68, right_limit, ch - 4 };
+        wchar_t busy_buf[560];
         const wchar_t *msg = g_status_text;
         if (is_reason) {
             msg = g_reasoning_msg[0] ? g_reasoning_msg : L"High Reasoning active — analyzing fallback...";
         } else if (g_done_state) {
             msg = g_done_msg;
         } else if (g_voice_on && !is_busy) {
-            msg = g_voice_live_text[0] ? g_voice_live_text : L"Listening (local SAPI mic) \x2014 speak a command...";
+            msg = g_voice_live_text[0] ? g_voice_live_text : L"Listening... speak a command";
+        } else if (is_busy) {
+            const ModelItem *ml = NULL; int mc = 0;
+            get_models_for_backend(g_cur_backend, &ml, &mc);
+            int mi = (int)InterlockedCompareExchange(&g_cur_model, 0, 0);
+            const wchar_t *mn = (ml && mi >= 0 && mi < mc) ? ml[mi].short_label : L"Auto";
+            swprintf_s(busy_buf, 560, L"[%s/%s]  %s", kBackends[g_cur_backend % 5], mn, g_status_text);
+            msg = busy_buf;
         }
         DrawTextW(hdc, msg, -1, &rs, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
