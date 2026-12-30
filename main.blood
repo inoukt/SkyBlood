@@ -4,7 +4,7 @@ namespace skyblood
 // native Win32 actions (--native), screen capture, text mode (default), and Win32 GUI.
 
 fn print_banner() needs { std.sys.Stdio } {
-    print_out("SkyBlood v0.6.0 (Blood)\n")
+    print_out("SkyBlood v0.6.1 (Blood)\n")
     print_out("Safety-gated controller: UIA live states, scroll #N, clipboard-safe paste, auto-hide GUI.\n\n")
 }
 
@@ -446,7 +446,7 @@ fn run_gui(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, use
     let has_ai = has_any_ai_backend()
     let writable = check_exe_dir_writable()
     let seed_ok = fs_exists(std.path.join(win_exe_dir(), "seed-hints.json"))
-    gui_append_log("SkyBlood v0.6.0 — Blood Computer-Agent Brain\n")
+    gui_append_log("SkyBlood v0.6.1 — Blood Computer-Agent Brain\n")
     gui_append_log("  [READY] Display ${scr.0}x${scr.1} | Backend: ${backend_name(s.backend)} -> ${backend_name(resolve_backend(s.backend))} | Mode: ${mode_str(s.mode)} | Cached app hints: ${st_hints.hints.len()}\n")
     if !loaded_prefs.first_run_done || !has_ai || !writable || !seed_ok {
         let ai_lbl = if has_ai { "READY" } else { "MISSING (demo mode)" }

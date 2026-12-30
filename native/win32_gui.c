@@ -1366,7 +1366,51 @@ static void pick_line_style(const wchar_t *line, size_t len, COLORREF *out_col, 
     }
 }
 
+#define SB_VERSION_BASE  "v0.6.1"
+#define SB_VERSION_BASEW L"v0.6.1"
+
 static volatile LONG g_updating = 0;
+
+static void get_exe_dir_w(wchar_t *out, size_t cap) {
+    wchar_t ep[MAX_PATH] = {0};
+    DWORD el = GetModuleFileNameW(NULL, ep, MAX_PATH);
+    if (el > 0 && el < MAX_PATH) {
+        wchar_t *sl = wcsrchr(ep, L'\\');
+        if (sl) *sl = L'\0';
+        wcsncpy_s(out, cap, ep, _TRUNCATE);
+    } else {
+        wcsncpy_s(out, cap, L".", _TRUNCATE);
+    }
+}
+
+static void get_local_sha_a(char *out, size_t cap) {
+    out[0] = '\0';
+    wchar_t dir[MAX_PATH] = {0}, vp[MAX_PATH] = {0};
+    get_exe_dir_w(dir, MAX_PATH);
+    swprintf_s(vp, MAX_PATH, L"%s\\.skyblood-version", dir);
+    HANDLE f = CreateFileW(vp, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    char buf[64] = {0};
+    DWORD nr = 0;
+    if (ReadFile(f, buf, (DWORD)(sizeof(buf) - 1), &nr, NULL) && nr > 0) {
+        while (nr > 0 && (buf[nr - 1] == '\r' || buf[nr - 1] == '\n' || buf[nr - 1] == ' ' || buf[nr - 1] == '\t'))
+            buf[--nr] = '\0';
+        strncpy_s(out, cap, buf, _TRUNCATE);
+    }
+    CloseHandle(f);
+}
+
+static void get_version_badge_w(wchar_t *out, size_t cap) {
+    char sha[32] = {0};
+    get_local_sha_a(sha, sizeof(sha));
+    if (sha[0]) {
+        wchar_t wsha[32] = {0};
+        MultiByteToWideChar(CP_UTF8, 0, sha, -1, wsha, 32);
+        swprintf_s(out, cap, L"%s \x00B7 %s", SB_VERSION_BASEW, wsha);
+    } else {
+        wcsncpy_s(out, cap, SB_VERSION_BASEW, _TRUNCATE);
+    }
+}
 
 static void gui_log_str(const char *s) {
     if (s && s[0]) sb_gui_append_log((const uint8_t *)s, (uint64_t)strlen(s));
@@ -1462,22 +1506,31 @@ static DWORD WINAPI github_update_thread(LPVOID unused) {
     if (p_date) *p_date++ = '\0';
     if (p_msg)  *p_msg++  = '\0';
 
+    char cur_sha[32] = {0};
+    get_local_sha_a(cur_sha, sizeof(cur_sha));
+    int up_to_date = (cur_sha[0] && _stricmp(cur_sha, p_sha) == 0);
+
     char log_info[768];
-    snprintf(log_info, sizeof(log_info), "[Update] Latest commit on GitHub: %s (%s)\n         %s\n",
+    snprintf(log_info, sizeof(log_info), "[Update] Installed: %s%s%s | Latest on GitHub: %s (%s)\n         %s\n",
+             SB_VERSION_BASE, cur_sha[0] ? " · " : "", cur_sha,
              p_sha, p_date ? p_date : "", p_msg ? p_msg : "");
     gui_log_str(log_info);
 
-    wchar_t wsha[32] = {0}, wdate[64] = {0}, wmsg[256] = {0}, prompt[768];
+    wchar_t wsha[32] = {0}, wcur[32] = {0}, wdate[64] = {0}, wmsg[256] = {0}, prompt[900];
     MultiByteToWideChar(CP_UTF8, 0, p_sha, -1, wsha, 32);
+    if (cur_sha[0]) MultiByteToWideChar(CP_UTF8, 0, cur_sha, -1, wcur, 32);
     if (p_date) MultiByteToWideChar(CP_UTF8, 0, p_date, -1, wdate, 64);
     if (p_msg)  MultiByteToWideChar(CP_UTF8, 0, p_msg,  -1, wmsg,  256);
-    swprintf_s(prompt, 768,
-        L"Update SkyBlood from GitHub?\n\n"
-        L"Latest commit: %s\n"
+    swprintf_s(prompt, 900,
+        L"%s\n\n"
+        L"Current: %s%s%s\n"
+        L"Latest on GitHub: %s\n"
         L"Date: %s\n"
         L"Summary: %s\n\n"
         L"Your app-hints.json, skyblood-prefs.json, and .ghost-browser profile will be kept.\n"
         L"SkyBlood will download the new build, verify it, and restart automatically.",
+        up_to_date ? L"You appear to be on the latest commit. Reinstall anyway?" : L"Update SkyBlood from GitHub?",
+        SB_VERSION_BASEW, cur_sha[0] ? L" \x00B7 " : L"", wcur,
         wsha, wdate, wmsg);
     if (MessageBoxW(g_hwnd, prompt, L"SkyBlood — Update from GitHub", MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) != IDYES) {
         gui_log_str("[Update] Cancelled.\n");
@@ -1548,6 +1601,15 @@ static DWORD WINAPI github_update_thread(LPVOID unused) {
     }
 
     gui_log_str("[Update] Verified PE header & size. Installing update and restarting...\n");
+    {
+        wchar_t vn_path[MAX_PATH];
+        swprintf_s(vn_path, MAX_PATH, L"%s\\.skyblood-version.new", exe_dir);
+        HANDLE vh = CreateFileW(vn_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (vh != INVALID_HANDLE_VALUE) {
+            WriteFile(vh, p_sha, (DWORD)strlen(p_sha), &bw, NULL);
+            CloseHandle(vh);
+        }
+    }
     DWORD my_pid = GetCurrentProcessId();
     wchar_t apply_path[MAX_PATH];
     swprintf_s(apply_path, MAX_PATH, L"%s\\.sb_apply_update.ps1", exe_dir);
@@ -1577,12 +1639,17 @@ static DWORD WINAPI github_update_thread(LPVOID unused) {
         "      } catch { Start-Sleep -Milliseconds 300 }\r\n"
         "    }\r\n"
         "  }\r\n"
-        "  foreach ($f in @('seed-hints.json','README.md')) {\r\n"
+        "  foreach ($f in @('seed-hints.json','README.md','.skyblood-version')) {\r\n"
         "    $fn = Join-Path $Dir ($f + '.new')\r\n"
         "    if (Test-Path $fn) { Move-Item $fn (Join-Path $Dir $f) -Force -ErrorAction SilentlyContinue }\r\n"
         "  }\r\n"
         "  if (Test-Path $exe) {\r\n"
-        "    Start-Process -FilePath $exe -ArgumentList 'gui' -WorkingDirectory $Dir\r\n"
+        "    try {\r\n"
+        "      Start-Process -FilePath $exe -ArgumentList 'gui' -WorkingDirectory $Dir\r\n"
+        "    } catch {\r\n"
+        "      $_.Exception.Message | Set-Content -Path $log -Force\r\n"
+        "      Start-Process -FilePath 'explorer.exe' -ArgumentList $exe\r\n"
+        "    }\r\n"
         "  }\r\n"
         "  if (Test-Path $log) { Remove-Item $log -Force -ErrorAction SilentlyContinue }\r\n"
         "} catch {\r\n"
@@ -1922,8 +1989,11 @@ static void paint_window_chrome(HWND hwnd, HDC hdc, int cw, int ch) {
     RECT r_title = { 52, 13, 180, 44 };
     DrawTextW(hdc, L"SkyBlood", -1, &r_title, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    /* Version pill badge */
-    RECT r_ver = { 142, 18, 198, 40 };
+    /* Version pill badge (shows version + installed commit SHA) */
+    wchar_t ver_lbl[64] = {0};
+    get_version_badge_w(ver_lbl, 64);
+    int ver_w = (wcsstr(ver_lbl, L"\x00B7") != NULL) ? 112 : 58;
+    RECT r_ver = { 142, 18, 142 + ver_w, 40 };
     HBRUSH br_ver = CreateSolidBrush(RGB(22, 33, 52));
     HPEN pen_ver = CreatePen(PS_SOLID, 1, RGB(46, 72, 112));
     HGDIOBJ ob = SelectObject(hdc, br_ver);
@@ -1935,12 +2005,13 @@ static void paint_window_chrome(HWND hwnd, HDC hdc, int cw, int ch) {
     DeleteObject(pen_ver);
     SelectObject(hdc, g_font_small);
     SetTextColor(hdc, RGB(96, 165, 250));
-    DrawTextW(hdc, L"v0.6.0", -1, &r_ver, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(hdc, ver_lbl, -1, &r_ver, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    /* Live "High Reasoning" spark badge OR "Done / Stopped / Failed" completion pill right beside v0.6.0 */
+    /* Live "High Reasoning" spark badge OR "Done / Stopped / Failed" completion pill right beside version */
+    int badge_x = r_ver.right + 10;
     BOOL is_reason_hdr = (InterlockedCompareExchange(&g_reasoning_active, 0, 0) != 0);
     if (is_reason_hdr) {
-        RECT r_hr = { 208, 16, 356, 42 };
+        RECT r_hr = { badge_x, 16, badge_x + 148, 42 };
         HBRUSH br_hr = CreateSolidBrush(RGB(68, 40, 8));
         HPEN pen_hr = CreatePen(PS_SOLID, 1, COL_AMBER);
         ob = SelectObject(hdc, br_hr);
@@ -1959,7 +2030,7 @@ static void paint_window_chrome(HWND hwnd, HDC hdc, int cw, int ch) {
         COLORREF dbg = (g_done_state == 1) ? RGB(16, 66, 42) : ((g_done_state == 2) ? RGB(74, 52, 12) : RGB(84, 22, 28));
         COLORREF dbd = (g_done_state == 1) ? COL_EMERALD : ((g_done_state == 2) ? COL_AMBER : RGB(248, 113, 113));
         COLORREF dfg = (g_done_state == 1) ? RGB(209, 250, 229) : ((g_done_state == 2) ? RGB(254, 243, 199) : RGB(254, 226, 226));
-        RECT r_done = { 208, 17, 294, 41 };
+        RECT r_done = { badge_x, 17, badge_x + 86, 41 };
         HBRUSH br_d = CreateSolidBrush(dbg);
         HPEN pen_d = CreatePen(PS_SOLID, 1, dbd);
         ob = SelectObject(hdc, br_d);
