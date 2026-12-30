@@ -306,6 +306,7 @@ static RECT g_rc_voice_card = {0};
 static RECT g_rc_composer = {0};
 static RECT g_rc_footer = {0};
 static wchar_t g_status_text[512] = L"Ready";
+static wchar_t g_live_model_tag[96] = L"";
 
 static HANDLE g_ui_thread = NULL;
 static HANDLE g_ui_ready = NULL;
@@ -2131,11 +2132,15 @@ static void paint_mini_capsule(HDC hdc, int cw, int ch) {
         } else if (g_voice_on && !is_busy) {
             msg = g_voice_live_text[0] ? g_voice_live_text : L"Listening... speak a command";
         } else if (is_busy) {
-            const ModelItem *ml = NULL; int mc = 0;
-            get_models_for_backend(g_cur_backend, &ml, &mc);
-            int mi = (int)InterlockedCompareExchange(&g_cur_model, 0, 0);
-            const wchar_t *mn = (ml && mi >= 0 && mi < mc) ? ml[mi].short_label : L"Auto";
-            swprintf_s(busy_buf, 560, L"[%s/%s]  %s", kBackends[g_cur_backend % 5], mn, g_status_text);
+            if (g_live_model_tag[0]) {
+                swprintf_s(busy_buf, 560, L"[%s]  %s", g_live_model_tag, g_status_text);
+            } else {
+                const ModelItem *ml = NULL; int mc = 0;
+                get_models_for_backend(g_cur_backend, &ml, &mc);
+                int mi = (int)InterlockedCompareExchange(&g_cur_model, 0, 0);
+                const wchar_t *mn = (ml && mi >= 0 && mi < mc) ? ml[mi].short_label : L"Auto";
+                swprintf_s(busy_buf, 560, L"[%s/%s]  %s", kBackends[g_cur_backend % 5], mn, g_status_text);
+            }
             msg = busy_buf;
         }
         DrawTextW(hdc, msg, -1, &rs, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -2395,10 +2400,6 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 }
             } else if (wp == TIMER_HUD) {
                 if (InterlockedCompareExchange(&g_busy, 0, 0) != 0) {
-                    const ModelItem *ml = NULL; int mc = 0;
-                    get_models_for_backend(g_cur_backend, &ml, &mc);
-                    int mi = (int)InterlockedCompareExchange(&g_cur_model, 0, 0);
-                    const wchar_t *mn = (ml && mi >= 0 && mi < mc) ? ml[mi].short_label : L"Auto";
                     const wchar_t *detail = g_status_text;
                     if (InterlockedCompareExchange(&g_reasoning_active, 0, 0) != 0 && g_reasoning_msg[0]) {
                         detail = g_reasoning_msg;
@@ -2406,7 +2407,15 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                         detail = g_voice_live_text;
                     }
                     wchar_t hinfo[220];
-                    swprintf_s(hinfo, 220, L"[%s/%s]  %.160s", kBackends[g_cur_backend % 5], mn, detail);
+                    if (g_live_model_tag[0]) {
+                        swprintf_s(hinfo, 220, L"[%s]  %.140s", g_live_model_tag, detail);
+                    } else {
+                        const ModelItem *ml = NULL; int mc = 0;
+                        get_models_for_backend(g_cur_backend, &ml, &mc);
+                        int mi = (int)InterlockedCompareExchange(&g_cur_model, 0, 0);
+                        const wchar_t *mn = (ml && mi >= 0 && mi < mc) ? ml[mi].short_label : L"Auto";
+                        swprintf_s(hinfo, 220, L"[%s/%s]  %.160s", kBackends[g_cur_backend % 5], mn, detail);
+                    }
                     sb_hud_set_info(hinfo);
                 }
                 if (!sb_hud_tick()) {
@@ -3546,6 +3555,7 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                     SetTimer(hwnd, TIMER_CURSOR, 16, NULL);
                 }
             } else {
+                g_live_model_tag[0] = L'\0';
                 sb_cursor_set_active(0, 0);
                 if (!sb_cursor_tick(0, 0)) KillTimer(hwnd, TIMER_CURSOR);
                 sb_hud_set_active(0);
@@ -4079,6 +4089,33 @@ void sb_gui_append_log(const uint8_t *ptr, uint64_t len) {
     }
     wchar_t *wtext = NULL;
     if (utf8_to_wide_alloc(crlf, j, &wtext) >= 0 && wtext) {
+        /* Track real live active model for Mini Capsule & Overlay HUD (flips instantly on [FALLBACK]!) */
+        const wchar_t *fb = wcsstr(wtext, L"retrying via ");
+        if (fb && wcsstr(wtext, L"[FALLBACK]") != NULL) {
+            fb += 13;
+            wchar_t tmp_m[96]; size_t ti = 0;
+            while (*fb && *fb != L'\r' && *fb != L'\n' && ti + 12 < 96) {
+                if (fb[0] == L'.' && fb[1] == L'.') break;
+                tmp_m[ti++] = *fb++;
+            }
+            tmp_m[ti] = L'\0';
+            if (ti > 0) {
+                swprintf_s(g_live_model_tag, 96, L"%s (fallback)", tmp_m);
+                if (g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
+            }
+        } else {
+            const wchar_t *ml = wcsstr(wtext, L"[MODEL] ");
+            if (ml) {
+                ml += 8;
+                wchar_t tmp_m[96]; size_t ti = 0;
+                while (*ml && *ml != L'\r' && *ml != L'\n' && ti + 1 < 96) tmp_m[ti++] = *ml++;
+                tmp_m[ti] = L'\0';
+                if (ti > 0) {
+                    wcsncpy_s(g_live_model_tag, 96, tmp_m, _TRUNCATE);
+                    if (g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
+                }
+            }
+        }
         if (!PostMessageW(g_hwnd, WM_SB_APPEND_LOG, 0, (LPARAM)wtext)) {
             free(wtext);
         }

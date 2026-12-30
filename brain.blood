@@ -1167,7 +1167,8 @@ priv fn call_agy_svg_interruptible(
             }
         }
     }
-    let rep = call_backend_warm(s.backend, s.model, mut s.agy_worker, sys, user_prompt, request, s.timeout_ns)
+    let svg_to = if s.timeout_ns < 120_000_000_000u64 { 120_000_000_000u64 } else { s.timeout_ns }
+    let rep = call_backend_warm(s.backend, s.model, mut s.agy_worker, sys, user_prompt, request, svg_to)
     if !rep.ok { Win32Bridge.gui_set_cursor_state(3i32) }
     rep
 }
