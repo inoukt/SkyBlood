@@ -126,9 +126,15 @@ extern int32_t  sb_ghost_click(int32_t x, int32_t y, int32_t btn, int32_t count)
 extern int32_t  sb_ghost_click_element(int32_t id, int32_t btn, int32_t count);
 extern int32_t  sb_ghost_click_label(const uint8_t *ptr, uint64_t len);
 extern int32_t  sb_ghost_drag(int32_t x1, int32_t y1, int32_t x2, int32_t y2, int32_t steps);
+extern int32_t  sb_ghost_path_str(const uint8_t *ptr, uint64_t len);
+extern int32_t  sb_ghost_arc(int32_t cx, int32_t cy, int32_t rx, int32_t ry, int32_t a1, int32_t a2);
+extern int32_t  sb_ghost_poly_str(const uint8_t *ptr, uint64_t len);
+extern int32_t  sb_ghost_scroll(int32_t dx, int32_t dy);
+extern int32_t  sb_ghost_capture_png(const uint8_t *path_ptr, uint64_t path_len, int32_t max_edge);
 extern int32_t  sb_ghost_type(const uint8_t *ptr, uint64_t len);
 extern int32_t  sb_ghost_key(const uint8_t *ptr, uint64_t len);
 extern int32_t  sb_ghost_focus(const uint8_t *ptr, uint64_t len);
+extern int32_t  sb_ghost_window_action(const uint8_t *ptr, uint64_t len);
 extern uint64_t sb_ghost_visual_hash(void);
 
 uint64_t sb_win_active_window(uint8_t *buf, uint64_t cap) {
@@ -446,6 +452,7 @@ int32_t sb_win_focus_window(const uint8_t *query_ptr, uint64_t query_len) {
 }
 
 int32_t sb_win_window_action(const uint8_t *act_ptr, uint64_t act_len) {
+    if (sb_win_ghost_active()) return sb_ghost_window_action(act_ptr, act_len);
     char act[64];
     if (!act_ptr || act_len == 0 || act_len >= 64) return -1;
     for (uint64_t i = 0; i < act_len; i++) act[i] = (char)tolower(act_ptr[i]);
@@ -803,6 +810,7 @@ int32_t sb_win_drag(int32_t x1, int32_t y1, int32_t x2, int32_t y2, int32_t step
 /* Smooth continuous multi-point freehand stroke / Catmull-Rom curve in ONE single press-drag-release.
    Accepts whitespace-separated "x1 y1 x2 y2 ..." (up to 32 waypoints). */
 int32_t sb_win_path_str(const uint8_t *ptr, uint64_t len) {
+    if (sb_win_ghost_active()) return sb_ghost_path_str(ptr, len);
     if (!ptr || len == 0) return -1;
     int32_t xs[32], ys[32];
     int npts = 0;
@@ -896,6 +904,7 @@ int32_t sb_win_path_str(const uint8_t *ptr, uint64_t len) {
 /* Smooth elliptical arc / circle stroke (degrees: 0=right, 90=down, 180=left, 270=up).
    For full circles (|a2-a1| >= 355), adds a small 10-deg overlap for crisp closure. */
 int32_t sb_win_arc(int32_t cx, int32_t cy, int32_t rx, int32_t ry, int32_t a1_deg, int32_t a2_deg) {
+    if (sb_win_ghost_active()) return sb_ghost_arc(cx, cy, rx, ry, a1_deg, a2_deg);
     if (rx < 1) rx = 1;
     if (ry < 1) ry = 1;
     double span = (double)(a2_deg - a1_deg);
@@ -957,6 +966,7 @@ int32_t sb_win_arc(int32_t cx, int32_t cy, int32_t rx, int32_t ry, int32_t a1_de
 
 /* Closed straight-edged polygon stroke in ONE continuous mouse gesture (auto-closes to start). */
 int32_t sb_win_poly_str(const uint8_t *ptr, uint64_t len) {
+    if (sb_win_ghost_active()) return sb_ghost_poly_str(ptr, len);
     if (!ptr || len == 0) return -1;
     int32_t xs[32], ys[32];
     int npts = 0;
@@ -1073,6 +1083,7 @@ int32_t sb_win_click(int32_t x, int32_t y, int32_t button, int32_t count) {
 }
 
 int32_t sb_win_scroll(int32_t dx, int32_t dy) {
+    if (sb_win_ghost_active()) return sb_ghost_scroll(dx, dy);
     ensure_target_focused();
     /* If cursor isn't over the target app window, move it to window center so scroll hits the app. */
     HWND fg = active_target_hwnd();
@@ -1738,6 +1749,33 @@ static int32_t capture_screen_rect_impl(const wchar_t *wpath, int wlen, int sx, 
     return rc;
 }
 
+/* Shared GDI+ HBITMAP -> JPG/PNG saver (used by Ghost Desktop Vision capture!). */
+int32_t sb_win_save_hbmp_img(HBITMAP bmp, const wchar_t *wpath) {
+    if (!bmp || !wpath || !wpath[0]) return -1;
+    if (!ensure_gdip_loaded()) return -2;
+    size_t wlen = wcslen(wpath);
+    int use_jpg = (wlen >= 4 && (_wcsicmp(wpath + wlen - 4, L".jpg") == 0)) ||
+                  (wlen >= 5 && (_wcsicmp(wpath + wlen - 5, L".jpeg") == 0));
+    int rc = -4;
+    void *gimg = NULL;
+    if (g_gdip_from_hbmp(bmp, NULL, &gimg) == 0 && gimg) {
+        if (use_jpg) {
+            ULONG qual = 74;
+            SbEncoderParams ep;
+            ep.Count = 1;
+            ep.Parameter[0].Guid = kGuidEncoderQuality;
+            ep.Parameter[0].NumberOfValues = 1;
+            ep.Parameter[0].Type = 4;
+            ep.Parameter[0].Value = &qual;
+            if (g_gdip_save(gimg, wpath, &kClsidJpegEncoder, &ep) == 0) rc = 0;
+        } else {
+            if (g_gdip_save(gimg, wpath, &kClsidPngEncoder, NULL) == 0) rc = 0;
+        }
+        g_gdip_dispose(gimg);
+    }
+    return rc;
+}
+
 int32_t sb_win_is_hung(void) {
     HWND hwnd = active_target_hwnd();
     if (!hwnd || is_skyblood_window(hwnd)) return 0;
@@ -1789,6 +1827,7 @@ int32_t sb_win_knob_drag(int32_t cx, int32_t cy, int32_t delta_y) {
 }
 
 int32_t sb_win_capture_rect_png(const uint8_t *path_ptr, uint64_t path_len, int32_t cl, int32_t ct, int32_t cr, int32_t cb, int32_t max_edge) {
+    if (sb_win_ghost_active()) return sb_ghost_capture_png(path_ptr, path_len, max_edge);
     wchar_t wpath[512];
     int wlen = utf8_to_wide_buf(path_ptr, (size_t)path_len, wpath, 512);
     if (wlen <= 0) return -1;
@@ -1806,6 +1845,7 @@ int32_t sb_win_capture_rect_png(const uint8_t *path_ptr, uint64_t path_len, int3
 }
 
 int32_t sb_win_capture_window_png(const uint8_t *path_ptr, uint64_t path_len, int32_t max_edge) {
+    if (sb_win_ghost_active()) return sb_ghost_capture_png(path_ptr, path_len, max_edge);
     wchar_t wpath[512];
     int wlen = utf8_to_wide_buf(path_ptr, (size_t)path_len, wpath, 512);
     if (wlen <= 0) return -1;
@@ -2397,6 +2437,7 @@ int32_t sb_win_click_element(int32_t id, int32_t button, int32_t count) {
 }
 
 int32_t sb_win_scroll_element(int32_t id, int32_t dx, int32_t dy) {
+    if (sb_win_ghost_active()) return sb_ghost_scroll(dx, dy);
     if (id < 1 || id > g_snap_elem_count) return -1;
     HWND fg = GetForegroundWindow();
     if (g_snap_hwnd && fg && fg != g_snap_hwnd && !is_skyblood_window(fg) && !same_process_hwnd(fg, g_snap_hwnd)) {

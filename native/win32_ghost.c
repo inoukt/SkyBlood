@@ -37,6 +37,15 @@
 #define GHOST_BTN_CLOSE   402
 #define GHOST_TIMER_PIP   1
 
+typedef struct {
+    int32_t cx;
+    int32_t cy;
+    char text[96];
+} SbGhostOcrItem;
+
+extern int sb_ocr_scan_bmp_file(const wchar_t *bmp_p, int off_x, int off_y, SbGhostOcrItem *out, int max_out);
+extern int32_t sb_win_save_hbmp_img(HBITMAP bmp, const wchar_t *wpath);
+
 typedef enum {
     GREQ_NONE = 0,
     GREQ_OPEN_APP,
@@ -48,11 +57,13 @@ typedef enum {
     GREQ_PATH,
     GREQ_ARC,
     GREQ_POLY,
+    GREQ_SCROLL,
     GREQ_TYPE,
     GREQ_KEY,
     GREQ_FOCUS,
+    GREQ_WINDOW_ACTION,
     GREQ_VISUAL_HASH,
-    GREQ_CAPTURE_BMP,
+    GREQ_CAPTURE_IMG,
     GREQ_ENTER_PREP,
     GREQ_QUIT
 } GhostReqKind;
@@ -147,6 +158,7 @@ static int is_return_bar(HWND h) {
 
 typedef struct {
     HWND best;
+    int64_t best_area;
     DWORD want_pid;
     wchar_t query[128];
 } GhostFindCtx;
@@ -156,33 +168,42 @@ static BOOL CALLBACK enum_ghost_top_win(HWND h, LPARAM lp) {
     if (!IsWindowVisible(h) || IsIconic(h) || is_return_bar(h)) return TRUE;
     RECT r;
     if (!GetWindowRect(h, &r)) return TRUE;
-    if (r.right - r.left < 100 || r.bottom - r.top < 80) return TRUE;
+    int rw = r.right - r.left, rh = r.bottom - r.top;
+    if (rw < 100 || rh < 80) return TRUE;
     wchar_t t[128] = {0};
     if (GetWindowTextW(h, t, 128) <= 0) return TRUE;
+    if (_wcsicmp(t, L"Restore pages?") == 0) return TRUE;
+    int64_t area = (int64_t)rw * (int64_t)rh;
     if (ctx->want_pid != 0) {
         DWORD pid = 0;
         GetWindowThreadProcessId(h, &pid);
-        if (pid == ctx->want_pid) {
+        if (pid == ctx->want_pid && area > ctx->best_area) {
             ctx->best = h;
-            return FALSE;
+            ctx->best_area = area;
         }
         return TRUE;
     }
     if (ctx->query[0]) {
-        /* Case-insensitive substring search */
+        /* Case-insensitive substring search (prefer largest matching window) */
         size_t ql = wcslen(ctx->query), tl = wcslen(t);
         if (tl >= ql) {
             for (size_t i = 0; i <= tl - ql; i++) {
                 if (_wcsnicmp(t + i, ctx->query, ql) == 0) {
-                    ctx->best = h;
-                    return FALSE;
+                    if (area > ctx->best_area) {
+                        ctx->best = h;
+                        ctx->best_area = area;
+                    }
+                    break;
                 }
             }
         }
         return TRUE;
     }
-    ctx->best = h;
-    return FALSE;
+    if (area > ctx->best_area) {
+        ctx->best = h;
+        ctx->best_area = area;
+    }
+    return TRUE;
 }
 
 static HWND ghost_pick_target(void) {
@@ -478,7 +499,7 @@ static int resolve_ghost_app_cmd(const wchar_t *name, wchar_t *out, size_t cap) 
             wcscpy_s(exe_dir, MAX_PATH, L".");
         }
         swprintf_s(out, cap,
-            L"\"%s\" --user-data-dir=\"%s\\.ghost-browser\" --no-first-run --no-default-browser-check --window-size=1280,820 --new-window \"%s\"",
+            L"\"%s\" --user-data-dir=\"%s\\.ghost-browser\" --no-first-run --no-default-browser-check --disable-session-crashed-bubble --hide-crash-restore-bubble --window-size=1280,820 --new-window \"%s\"",
             browser, exe_dir, url);
         return 2; /* 2 = browser launch */
     }
@@ -643,16 +664,165 @@ static void ghost_do_key(const char *combo) {
 
     if (strcmp(low, "ctrl+a") == 0 && ed) { SendMessageW(ed, EM_SETSEL, 0, -1); return; }
     if (strcmp(low, "ctrl+z") == 0 && ed) { SendMessageW(ed, WM_UNDO, 0, 0); return; }
-    if (strcmp(low, "enter") == 0 || strcmp(low, "return") == 0) {
-        PostMessageW(target, WM_KEYDOWN, VK_RETURN, 0);
-        PostMessageW(target, WM_CHAR, L'\r', 1);
-        PostMessageW(target, WM_KEYUP, VK_RETURN, 0);
-        return;
+
+    int has_ctrl = 0, has_alt = 0, has_shift = 0;
+    const char *p = low;
+    while (1) {
+        if (strncmp(p, "ctrl+", 5) == 0 || strncmp(p, "control+", 8) == 0) {
+            has_ctrl = 1;
+            p = strchr(p, '+') + 1;
+        } else if (strncmp(p, "alt+", 4) == 0) {
+            has_alt = 1;
+            p += 4;
+        } else if (strncmp(p, "shift+", 6) == 0) {
+            has_shift = 1;
+            p += 6;
+        } else {
+            break;
+        }
     }
-    if (strcmp(low, "tab") == 0) { PostMessageW(target, WM_KEYDOWN, VK_TAB, 0); PostMessageW(target, WM_KEYUP, VK_TAB, 0); return; }
-    if (strcmp(low, "esc") == 0 || strcmp(low, "escape") == 0) { PostMessageW(target, WM_KEYDOWN, VK_ESCAPE, 0); PostMessageW(target, WM_KEYUP, VK_ESCAPE, 0); return; }
-    if (strcmp(low, "backspace") == 0) { PostMessageW(target, WM_KEYDOWN, VK_BACK, 0); PostMessageW(target, WM_KEYUP, VK_BACK, 0); return; }
-    if (strcmp(low, "delete") == 0 || strcmp(low, "del") == 0) { PostMessageW(target, WM_KEYDOWN, VK_DELETE, 0); PostMessageW(target, WM_KEYUP, VK_DELETE, 0); return; }
+
+    UINT vk = 0;
+    wchar_t ch = 0;
+    if (strcmp(p, "enter") == 0 || strcmp(p, "return") == 0) { vk = VK_RETURN; ch = L'\r'; }
+    else if (strcmp(p, "tab") == 0) { vk = VK_TAB; }
+    else if (strcmp(p, "esc") == 0 || strcmp(p, "escape") == 0) { vk = VK_ESCAPE; }
+    else if (strcmp(p, "backspace") == 0 || strcmp(p, "back") == 0) { vk = VK_BACK; }
+    else if (strcmp(p, "delete") == 0 || strcmp(p, "del") == 0) { vk = VK_DELETE; }
+    else if (strcmp(p, "space") == 0) { vk = VK_SPACE; ch = L' '; }
+    else if (strcmp(p, "up") == 0) vk = VK_UP;
+    else if (strcmp(p, "down") == 0) vk = VK_DOWN;
+    else if (strcmp(p, "left") == 0) vk = VK_LEFT;
+    else if (strcmp(p, "right") == 0) vk = VK_RIGHT;
+    else if (strcmp(p, "home") == 0) vk = VK_HOME;
+    else if (strcmp(p, "end") == 0) vk = VK_END;
+    else if (strcmp(p, "pgup") == 0 || strcmp(p, "pageup") == 0) vk = VK_PRIOR;
+    else if (strcmp(p, "pgdn") == 0 || strcmp(p, "pagedown") == 0) vk = VK_NEXT;
+    else if (p[0] == 'f' && p[1] >= '1' && p[1] <= '9') {
+        int fn = atoi(p + 1);
+        if (fn >= 1 && fn <= 24) vk = (UINT)(VK_F1 + fn - 1);
+    } else if (p[0] >= 'a' && p[0] <= 'z' && p[1] == '\0') {
+        vk = (UINT)('A' + (p[0] - 'a'));
+        if (!has_ctrl && !has_alt) ch = has_shift ? (wchar_t)('A' + (p[0] - 'a')) : (wchar_t)p[0];
+    } else if (p[0] >= '0' && p[0] <= '9' && p[1] == '\0') {
+        vk = (UINT)p[0];
+        if (!has_ctrl && !has_alt) ch = (wchar_t)p[0];
+    }
+    if (vk == 0) return;
+
+    DWORD ptid = GetWindowThreadProcessId(target, NULL);
+    DWORD mytid = GetCurrentThreadId();
+    BOOL att = (ptid && ptid != mytid) ? AttachThreadInput(mytid, ptid, TRUE) : FALSE;
+    SetForegroundWindow(hw);
+    SetFocus(target);
+
+    BYTE old_ks[256], ks[256];
+    int changed_ks = 0;
+    if (has_ctrl || has_alt || has_shift) {
+        if (GetKeyboardState(old_ks)) {
+            memcpy(ks, old_ks, 256);
+            if (has_ctrl)  { ks[VK_CONTROL] = 0x80; ks[VK_LCONTROL] = 0x80; }
+            if (has_alt)   { ks[VK_MENU]    = 0x80; ks[VK_LMENU]    = 0x80; }
+            if (has_shift) { ks[VK_SHIFT]   = 0x80; ks[VK_LSHIFT]   = 0x80; }
+            SetKeyboardState(ks);
+            changed_ks = 1;
+        }
+    }
+    UINT sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+    LPARAM ldn = (LPARAM)(1 | (sc << 16));
+    LPARAM lup = (LPARAM)(1 | (sc << 16) | (1u << 30) | (1u << 31));
+    if (has_ctrl)  PostMessageW(target, WM_KEYDOWN, VK_CONTROL, 1 | (MapVirtualKeyW(VK_CONTROL, MAPVK_VK_TO_VSC) << 16));
+    if (has_alt)   PostMessageW(target, WM_KEYDOWN, VK_MENU,    1 | (MapVirtualKeyW(VK_MENU, MAPVK_VK_TO_VSC) << 16));
+    if (has_shift) PostMessageW(target, WM_KEYDOWN, VK_SHIFT,   1 | (MapVirtualKeyW(VK_SHIFT, MAPVK_VK_TO_VSC) << 16));
+    PostMessageW(target, WM_KEYDOWN, vk, ldn);
+    if (ch != 0) PostMessageW(target, WM_CHAR, (WPARAM)ch, ldn);
+    Sleep(18);
+    PostMessageW(target, WM_KEYUP, vk, lup);
+    if (has_shift) PostMessageW(target, WM_KEYUP, VK_SHIFT,   1 | (1u << 30) | (1u << 31));
+    if (has_alt)   PostMessageW(target, WM_KEYUP, VK_MENU,    1 | (1u << 30) | (1u << 31));
+    if (has_ctrl)  PostMessageW(target, WM_KEYUP, VK_CONTROL, 1 | (1u << 30) | (1u << 31));
+    Sleep(20);
+    if (changed_ks) SetKeyboardState(old_ks);
+    if (att) AttachThreadInput(mytid, ptid, FALSE);
+}
+
+static void ghost_do_poly_pts(const int32_t *xs, const int32_t *ys, int npts, int close_loop) {
+    if (npts < 2) return;
+    HWND hw = ghost_pick_target();
+    if (!hw) return;
+    POINT sp0 = { xs[0], ys[0] };
+    HWND target = ghost_deepest_child(hw, sp0);
+    DWORD ptid = GetWindowThreadProcessId(target, NULL);
+    DWORD mytid = GetCurrentThreadId();
+    BOOL att = (ptid && ptid != mytid) ? AttachThreadInput(mytid, ptid, TRUE) : FALSE;
+    SetForegroundWindow(hw);
+    SetFocus(target);
+
+    POINT c0 = sp0; ScreenToClient(target, &c0);
+    g_vcur_x = xs[0]; g_vcur_y = ys[0]; g_vcur_pulse_ms = GetTickCount();
+    SendMessageW(target, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(c0.x, c0.y));
+    int segs = close_loop ? npts : (npts - 1);
+    for (int s = 0; s < segs; s++) {
+        int i1 = s, i2 = (s + 1) % npts;
+        POINT a = { xs[i1], ys[i1] }, b = { xs[i2], ys[i2] };
+        ScreenToClient(target, &a); ScreenToClient(target, &b);
+        for (int k = 1; k <= 6; k++) {
+            int cx = a.x + ((b.x - a.x) * k) / 6;
+            int cy = a.y + ((b.y - a.y) * k) / 6;
+            g_vcur_x = xs[i1] + ((xs[i2] - xs[i1]) * k) / 6;
+            g_vcur_y = ys[i1] + ((ys[i2] - ys[i1]) * k) / 6;
+            SendMessageW(target, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(cx, cy));
+            Sleep(2);
+        }
+    }
+    POINT ce = { xs[close_loop ? 0 : (npts - 1)], ys[close_loop ? 0 : (npts - 1)] };
+    ScreenToClient(target, &ce);
+    SendMessageW(target, WM_LBUTTONUP, 0, MAKELPARAM(ce.x, ce.y));
+    if (att) AttachThreadInput(mytid, ptid, FALSE);
+}
+
+static int ghost_save_window_image(HWND hw, const wchar_t *wpath, int max_edge) {
+    if (!hw || !wpath || !wpath[0]) return -1;
+    RECT wr;
+    if (!GetWindowRect(hw, &wr)) return -2;
+    int sw = wr.right - wr.left, sh = wr.bottom - wr.top;
+    if (sw < 32 || sh < 32) return -3;
+
+    int dw = sw, dh = sh;
+    if (max_edge > 64 && (dw > max_edge || dh > max_edge)) {
+        if (dw >= dh) { dh = (int)((int64_t)dh * max_edge / dw); dw = max_edge; }
+        else          { dw = (int)((int64_t)dw * max_edge / dh); dh = max_edge; }
+        if (dw < 16) dw = 16;
+        if (dh < 16) dh = 16;
+    }
+
+    HDC sc = GetDC(NULL);
+    if (!sc) return -4;
+    HDC src_dc = CreateCompatibleDC(sc);
+    HBITMAP src_bmp = src_dc ? CreateCompatibleBitmap(sc, sw, sh) : NULL;
+    HDC dst_dc = CreateCompatibleDC(sc);
+    HBITMAP dst_bmp = dst_dc ? CreateCompatibleBitmap(sc, dw, dh) : NULL;
+    int rc = -5;
+    if (src_dc && src_bmp && dst_dc && dst_bmp) {
+        HGDIOBJ os = SelectObject(src_dc, src_bmp);
+        BOOL ok = PrintWindow(hw, src_dc, PW_RENDERFULLCONTENT);
+        if (!ok) ok = PrintWindow(hw, src_dc, 0);
+        if (ok) {
+            HGDIOBJ od = SelectObject(dst_dc, dst_bmp);
+            SetStretchBltMode(dst_dc, HALFTONE);
+            SetBrushOrgEx(dst_dc, 0, 0, NULL);
+            StretchBlt(dst_dc, 0, 0, dw, dh, src_dc, 0, 0, sw, sh, SRCCOPY);
+            SelectObject(dst_dc, od);
+            rc = sb_win_save_hbmp_img(dst_bmp, wpath);
+        }
+        SelectObject(src_dc, os);
+    }
+    if (dst_bmp) DeleteObject(dst_bmp);
+    if (dst_dc)  DeleteDC(dst_dc);
+    if (src_bmp) DeleteObject(src_bmp);
+    if (src_dc)  DeleteDC(src_dc);
+    ReleaseDC(NULL, sc);
+    return rc;
 }
 
 static void handle_ghost_rpc(void) {
@@ -711,7 +881,22 @@ static void handle_ghost_rpc(void) {
                 g_ghost_target = found_new;
                 ShowWindow(g_ghost_target, SW_SHOWNORMAL);
                 SetForegroundWindow(g_ghost_target);
-                Sleep((kind == 2) ? 700 : 300);
+                if (kind == 2) {
+                    /* Wait briefly for browser navigation to finish leaving Untitled / New Tab */
+                    for (int w = 0; w < 35; w++) {
+                        wchar_t wt[128] = {0};
+                        GetWindowTextW(g_ghost_target, wt, 128);
+                        if (wt[0] && wcsstr(wt, L"Untitled") == NULL && wcsstr(wt, L"New Tab") == NULL &&
+                            wcsstr(wt, L"about:blank") == NULL && _wcsicmp(wt, L"Google Chrome") != 0 &&
+                            _wcsicmp(wt, L"Microsoft Edge") != 0) {
+                            break;
+                        }
+                        Sleep(100);
+                    }
+                    Sleep(400);
+                } else {
+                    Sleep(300);
+                }
             } else {
                 ghost_pick_target();
             }
@@ -784,6 +969,34 @@ static void handle_ghost_rpc(void) {
             pos += (size_t)snprintf(g_rpc.str_out + pos, sizeof(g_rpc.str_out) - pos, "Controls:\n");
             GhostSnapCtx sctx = { g_rpc.str_out, sizeof(g_rpc.str_out), pos, 0 };
             EnumChildWindows(hw, enum_ghost_controls, (LPARAM)&sctx);
+            /* For Chrome / Excalidraw / opaque canvas apps on Ghost Desktop, inject 0-token Windows OCR controls! */
+            if (sctx.count <= 2) {
+                wchar_t exe_p[MAX_PATH], ocr_p[MAX_PATH];
+                DWORD el = GetModuleFileNameW(NULL, exe_p, MAX_PATH);
+                if (el > 0 && el < MAX_PATH) {
+                    wchar_t *sl = wcsrchr(exe_p, L'\\');
+                    if (sl) *sl = L'\0';
+                    swprintf_s(ocr_p, MAX_PATH, L"%s\\sb_ocr_ghost.png", exe_p);
+                } else {
+                    wcscpy_s(ocr_p, MAX_PATH, L"sb_ocr_ghost.png");
+                }
+                if (ghost_save_window_image(hw, ocr_p, 0) == 0) {
+                    SbGhostOcrItem oitems[36];
+                    int no = sb_ocr_scan_bmp_file(ocr_p, wr.left, wr.top, oitems, 36);
+                    DeleteFileW(ocr_p);
+                    for (int oi = 0; oi < no && g_ghost_elem_cnt < 96; oi++) {
+                        int id = g_ghost_elem_cnt + 1;
+                        g_ghost_elems[g_ghost_elem_cnt].cx = oitems[oi].cx;
+                        g_ghost_elems[g_ghost_elem_cnt].cy = oitems[oi].cy;
+                        ghost_utf8_to_wide(oitems[oi].text, g_ghost_elems[g_ghost_elem_cnt].name, 48);
+                        g_ghost_elem_cnt++;
+                        sctx.count++;
+                        int m = snprintf(sctx.buf + sctx.pos, sctx.cap - sctx.pos,
+                            "  #%d [OCR] \"%s\" @ (%d,%d)\n", id, oitems[oi].text, oitems[oi].cx, oitems[oi].cy);
+                        if (m > 0 && sctx.pos + (size_t)m < sctx.cap) sctx.pos += (size_t)m;
+                    }
+                }
+            }
             if (sctx.count == 0) {
                 snprintf(g_rpc.str_out + sctx.pos, sizeof(g_rpc.str_out) - sctx.pos, "  (use click/drag/type inside Window/Content rect)\n");
             }
@@ -797,6 +1010,68 @@ static void handle_ghost_rpc(void) {
             ghost_do_drag(g_rpc.a, g_rpc.b, g_rpc.c, g_rpc.d, g_rpc.e);
             ghost_capture_pip_frame();
             break;
+        case GREQ_PATH:
+        case GREQ_POLY: {
+            int32_t xs[32], ys[32];
+            int npts = 0;
+            const char *pp = g_rpc.str_in;
+            while (*pp && npts < 32) {
+                while (*pp == ' ' || *pp == '\t' || *pp == ',') pp++;
+                if (!*pp) break;
+                char *e1 = NULL, *e2 = NULL;
+                long vx = strtol(pp, &e1, 10);
+                if (e1 == pp) break;
+                pp = e1;
+                while (*pp == ' ' || *pp == '\t' || *pp == ',') pp++;
+                long vy = strtol(pp, &e2, 10);
+                if (e2 == pp) break;
+                pp = e2;
+                xs[npts] = (int32_t)vx;
+                ys[npts] = (int32_t)vy;
+                npts++;
+            }
+            ghost_do_poly_pts(xs, ys, npts, g_rpc.kind == GREQ_POLY);
+            ghost_capture_pip_frame();
+            break;
+        }
+        case GREQ_ARC: {
+            int32_t cx = g_rpc.a, cy = g_rpc.b, rx = g_rpc.c, ry = g_rpc.d, a1 = g_rpc.e, a2 = g_rpc.f;
+            if (rx < 1) rx = 1;
+            if (ry < 1) ry = 1;
+            double span = (double)(a2 - a1);
+            if (span == 0.0) span = 360.0;
+            int steps = 24;
+            int32_t xs[28], ys[28];
+            const double d2r = 3.14159265358979323846 / 180.0;
+            for (int i = 0; i <= steps; i++) {
+                double ang = ((double)a1 + span * ((double)i / (double)steps)) * d2r;
+                xs[i] = cx + (int32_t)llround((double)rx * cos(ang));
+                ys[i] = cy + (int32_t)llround((double)ry * sin(ang));
+            }
+            ghost_do_poly_pts(xs, ys, steps + 1, 0);
+            ghost_capture_pip_frame();
+            break;
+        }
+        case GREQ_SCROLL: {
+            HWND hw = ghost_pick_target();
+            if (hw) {
+                RECT wr; GetWindowRect(hw, &wr);
+                int cx = (wr.left + wr.right) / 2, cy = (wr.top + wr.bottom) / 2;
+                POINT sp = { cx, cy };
+                HWND target = ghost_deepest_child(hw, sp);
+                PostMessageW(target, WM_MOUSEWHEEL, MAKEWPARAM(0, (short)(g_rpc.b * WHEEL_DELTA)), MAKELPARAM(cx, cy));
+                Sleep(40);
+                ghost_capture_pip_frame();
+            }
+            break;
+        }
+        case GREQ_CAPTURE_IMG: {
+            HWND hw = ghost_pick_target();
+            wchar_t wp[512];
+            ghost_utf8_to_wide(g_rpc.str_in, wp, 512);
+            g_rpc.rc = ghost_save_window_image(hw, wp, g_rpc.a);
+            break;
+        }
         case GREQ_TYPE:
             ghost_do_type(g_rpc.str_in);
             Sleep(60);
@@ -820,6 +1095,19 @@ static void handle_ghost_rpc(void) {
             } else {
                 g_rpc.rc = -2;
             }
+            break;
+        }
+        case GREQ_WINDOW_ACTION: {
+            HWND hw = ghost_pick_target();
+            if (!hw) { g_rpc.rc = -2; break; }
+            if (_stricmp(g_rpc.str_in, "maximize") == 0)      ShowWindow(hw, SW_MAXIMIZE);
+            else if (_stricmp(g_rpc.str_in, "minimize") == 0) ShowWindow(hw, SW_MINIMIZE);
+            else if (_stricmp(g_rpc.str_in, "restore") == 0)  ShowWindow(hw, SW_RESTORE);
+            else if (_stricmp(g_rpc.str_in, "close") == 0)    PostMessageW(hw, WM_CLOSE, 0, 0);
+            else { g_rpc.rc = -3; break; }
+            Sleep(120);
+            ghost_capture_pip_frame();
+            g_rpc.rc = 0;
             break;
         }
         case GREQ_VISUAL_HASH: {
@@ -878,10 +1166,15 @@ static DWORD WINAPI ghost_worker_proc(LPVOID unused) {
         DestroyWindow(g_return_bar_hwnd);
         g_return_bar_hwnd = NULL;
     }
+    if (g_ghost_target && IsWindow(g_ghost_target)) {
+        PostMessageW(g_ghost_target, WM_CLOSE, 0, 0);
+    }
     for (int i = 0; i < g_ghost_proc_cnt; i++) {
         if (g_ghost_procs[i]) {
-            TerminateProcess(g_ghost_procs[i], 0);
-            WaitForSingleObject(g_ghost_procs[i], 800);
+            if (WaitForSingleObject(g_ghost_procs[i], 500) != WAIT_OBJECT_0) {
+                TerminateProcess(g_ghost_procs[i], 0);
+                WaitForSingleObject(g_ghost_procs[i], 600);
+            }
             CloseHandle(g_ghost_procs[i]);
             g_ghost_procs[i] = NULL;
         }
@@ -1409,6 +1702,53 @@ int32_t sb_ghost_drag(int32_t x1, int32_t y1, int32_t x2, int32_t y2, int32_t st
     return rc;
 }
 
+int32_t sb_ghost_path_str(const uint8_t *ptr, uint64_t len) {
+    if (!ptr || len == 0) return -1;
+    EnterCriticalSection(&g_rpc_cs);
+    size_t n = (len < sizeof(g_rpc.str_in) - 1) ? (size_t)len : (sizeof(g_rpc.str_in) - 1);
+    memcpy(g_rpc.str_in, ptr, n); g_rpc.str_in[n] = '\0';
+    int rc = ghost_call_rpc(GREQ_PATH);
+    LeaveCriticalSection(&g_rpc_cs);
+    return rc;
+}
+
+int32_t sb_ghost_poly_str(const uint8_t *ptr, uint64_t len) {
+    if (!ptr || len == 0) return -1;
+    EnterCriticalSection(&g_rpc_cs);
+    size_t n = (len < sizeof(g_rpc.str_in) - 1) ? (size_t)len : (sizeof(g_rpc.str_in) - 1);
+    memcpy(g_rpc.str_in, ptr, n); g_rpc.str_in[n] = '\0';
+    int rc = ghost_call_rpc(GREQ_POLY);
+    LeaveCriticalSection(&g_rpc_cs);
+    return rc;
+}
+
+int32_t sb_ghost_arc(int32_t cx, int32_t cy, int32_t rx, int32_t ry, int32_t a1, int32_t a2) {
+    EnterCriticalSection(&g_rpc_cs);
+    g_rpc.a = cx; g_rpc.b = cy; g_rpc.c = rx; g_rpc.d = ry; g_rpc.e = a1; g_rpc.f = a2;
+    int rc = ghost_call_rpc(GREQ_ARC);
+    LeaveCriticalSection(&g_rpc_cs);
+    return rc;
+}
+
+int32_t sb_ghost_scroll(int32_t dx, int32_t dy) {
+    EnterCriticalSection(&g_rpc_cs);
+    g_rpc.a = dx; g_rpc.b = dy;
+    int rc = ghost_call_rpc(GREQ_SCROLL);
+    LeaveCriticalSection(&g_rpc_cs);
+    return rc;
+}
+
+int32_t sb_ghost_capture_png(const uint8_t *path_ptr, uint64_t path_len, int32_t max_edge) {
+    if (!path_ptr || path_len == 0) return -1;
+    EnterCriticalSection(&g_rpc_cs);
+    size_t n = (path_len < sizeof(g_rpc.str_in) - 1) ? (size_t)path_len : (sizeof(g_rpc.str_in) - 1);
+    memcpy(g_rpc.str_in, path_ptr, n); g_rpc.str_in[n] = '\0';
+    g_rpc.a = max_edge;
+    int rc = ghost_call_rpc(GREQ_CAPTURE_IMG);
+    LeaveCriticalSection(&g_rpc_cs);
+    return rc;
+}
+
 int32_t sb_ghost_type(const uint8_t *ptr, uint64_t len) {
     if (!ptr || len == 0) return -1;
     EnterCriticalSection(&g_rpc_cs);
@@ -1438,6 +1778,17 @@ int32_t sb_ghost_focus(const uint8_t *ptr, uint64_t len) {
     memcpy(g_rpc.str_in, ptr, n);
     g_rpc.str_in[n] = '\0';
     int rc = ghost_call_rpc(GREQ_FOCUS);
+    LeaveCriticalSection(&g_rpc_cs);
+    return rc;
+}
+
+int32_t sb_ghost_window_action(const uint8_t *ptr, uint64_t len) {
+    if (!ptr || len == 0) return -1;
+    EnterCriticalSection(&g_rpc_cs);
+    size_t n = (len < sizeof(g_rpc.str_in) - 1) ? (size_t)len : (sizeof(g_rpc.str_in) - 1);
+    memcpy(g_rpc.str_in, ptr, n);
+    g_rpc.str_in[n] = '\0';
+    int rc = ghost_call_rpc(GREQ_WINDOW_ACTION);
     LeaveCriticalSection(&g_rpc_cs);
     return rc;
 }

@@ -219,10 +219,9 @@ static int save_rect_bmp24(RECT rc, const wchar_t *wpath) {
     return saved;
 }
 
-/* Run 0-token Windows.Media.Ocr on screen rectangle `rc`.
-   Returns number of recognized lines placed into `out` (screen coordinates!). */
-int sb_ocr_scan_rect(RECT rc, SbOcrItem *out, int max_out) {
-    if (!out || max_out <= 0) return 0;
+/* Run 0-token Windows.Media.Ocr on an existing BMP/PNG image file, shifting coords by (off_x, off_y). */
+int sb_ocr_scan_bmp_file(const wchar_t *bmp_p, int off_x, int off_y, SbOcrItem *out, int max_out) {
+    if (!bmp_p || !bmp_p[0] || !out || max_out <= 0) return 0;
     ocr_cs_ensure();
     EnterCriticalSection(&g_ocr_cs);
 
@@ -231,27 +230,9 @@ int sb_ocr_scan_rect(RECT rc, SbOcrItem *out, int max_out) {
         return 0;
     }
 
-    /* Stage temp BMP next to skyblood.exe (avoids nearly-full C: drive!) */
-    wchar_t exe_p[MAX_PATH];
-    DWORD el = GetModuleFileNameW(NULL, exe_p, MAX_PATH);
-    wchar_t bmp_p[MAX_PATH];
-    if (el > 0 && el < MAX_PATH) {
-        wchar_t *sl = wcsrchr(exe_p, L'\\');
-        if (sl) *sl = L'\0';
-        swprintf_s(bmp_p, MAX_PATH, L"%s\\sb_ocr_tmp.bmp", exe_p);
-    } else {
-        wcscpy_s(bmp_p, MAX_PATH, L"sb_ocr_tmp.bmp");
-    }
-
-    if (!save_rect_bmp24(rc, bmp_p)) {
-        LeaveCriticalSection(&g_ocr_cs);
-        return 0;
-    }
-
     char path_u8[512];
     int pu = WideCharToMultiByte(CP_UTF8, 0, bmp_p, -1, path_u8, (int)sizeof(path_u8) - 2, NULL, NULL);
     if (pu <= 1) {
-        DeleteFileW(bmp_p);
         LeaveCriticalSection(&g_ocr_cs);
         return 0;
     }
@@ -261,14 +242,12 @@ int sb_ocr_scan_rect(RECT rc, SbOcrItem *out, int max_out) {
     DWORD written = 0;
     if (!WriteFile(g_ocr_in_wr, path_u8, (DWORD)pu, &written, NULL)) {
         ocr_close_worker();
-        DeleteFileW(bmp_p);
         LeaveCriticalSection(&g_ocr_cs);
         return 0;
     }
 
     char *acc = (char *)malloc(32768);
     if (!acc) {
-        DeleteFileW(bmp_p);
         LeaveCriticalSection(&g_ocr_cs);
         return 0;
     }
@@ -290,7 +269,6 @@ int sb_ocr_scan_rect(RECT rc, SbOcrItem *out, int max_out) {
         if (strstr(acc, "SB_OCR_END") != NULL) { got_end = 1; break; }
     }
 
-    DeleteFileW(bmp_p);
     if (!got_end) {
         ocr_close_worker();
         free(acc);
@@ -314,8 +292,8 @@ int sb_ocr_scan_rect(RECT rc, SbOcrItem *out, int max_out) {
             int cx = atoi(line);
             int cy = atoi(p1 + 1);
             const char *txt = p2 + 1;
-            out[count].cx = rc.left + cx;
-            out[count].cy = rc.top + cy;
+            out[count].cx = off_x + cx;
+            out[count].cy = off_y + cy;
             strncpy(out[count].text, txt, sizeof(out[count].text) - 1);
             out[count].text[sizeof(out[count].text) - 1] = '\0';
             count++;
@@ -326,6 +304,26 @@ int sb_ocr_scan_rect(RECT rc, SbOcrItem *out, int max_out) {
     free(acc);
     LeaveCriticalSection(&g_ocr_cs);
     return count;
+}
+
+/* Run 0-token Windows.Media.Ocr on screen rectangle `rc`.
+   Returns number of recognized lines placed into `out` (screen coordinates!). */
+int sb_ocr_scan_rect(RECT rc, SbOcrItem *out, int max_out) {
+    if (!out || max_out <= 0) return 0;
+    wchar_t exe_p[MAX_PATH];
+    DWORD el = GetModuleFileNameW(NULL, exe_p, MAX_PATH);
+    wchar_t bmp_p[MAX_PATH];
+    if (el > 0 && el < MAX_PATH) {
+        wchar_t *sl = wcsrchr(exe_p, L'\\');
+        if (sl) *sl = L'\0';
+        swprintf_s(bmp_p, MAX_PATH, L"%s\\sb_ocr_tmp.bmp", exe_p);
+    } else {
+        wcscpy_s(bmp_p, MAX_PATH, L"sb_ocr_tmp.bmp");
+    }
+    if (!save_rect_bmp24(rc, bmp_p)) return 0;
+    int n = sb_ocr_scan_bmp_file(bmp_p, rc.left, rc.top, out, max_out);
+    DeleteFileW(bmp_p);
+    return n;
 }
 
 /* Public FFI helper: run offline Windows OCR on the active target window and format readable lines. */

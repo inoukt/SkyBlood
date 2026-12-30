@@ -202,12 +202,12 @@
     },
     {
       "app_match": "Excalidraw",
-      "tip": "NO-LOGIN whiteboard/diagram app (excalidraw.com): R rectangle, O ellipse, A arrow, T text, V select, Ctrl+Z undo, Space+drag pan.",
+      "tip": "NO-LOGIN whiteboard/diagram app (excalidraw.com): press R (or 2) rectangle, D (3) diamond, O (4) ellipse, A (5) arrow, L (6) line, P (7) draw, T (8) text, V (1) select, Ctrl+Z undo. On welcome screen just click canvas or press R/T to start a new drawing immediately.",
       "skills": [
-        "Select shape + Enter adds centered text; Ctrl+Arrow auto-creates connected flowchart."
+        "To start a fresh blank drawing when old shapes exist: press Esc, click empty canvas, press Ctrl+A then Delete. Select shape + Enter adds centered text; Ctrl+Arrow auto-creates connected flowchart."
       ],
       "pitfalls": [
-        "Drawing canvas is opaque; rely on Vision and Content rect."
+        "Never click Open (Ctrl+O) when creating a new drawing; drawing canvas is opaque so rely on Content rect, OCR, and Vision."
       ]
     },
     {
