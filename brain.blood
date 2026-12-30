@@ -1684,7 +1684,7 @@ pub fn run_turn_with(
             }
             "[SVG-ADDITIVE-MODE — first list 2-3 brief FIX lines, THEN output one small additive <svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $cw $ch\">...</svg> (no markdown fences). Resume normal SkyBlood commands on the next User request.]\n$inspect_line\nCanvas: $aspect_hint.\n$focus_hint$learned_block\nOutput small, safe additive refinements for: \"$request\". Never wipe the canvas or duplicate existing subjects. $pal_rule"
         } else {
-            "[SVG-DRAW-MODE — output ONLY a single <svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $cw $ch\">...</svg> with NO prose or markdown fences. Resume normal SkyBlood commands on the next User request.]\nCompose a live stroke-by-stroke drawing for a $aspect_hint canvas (0,0 -> $cw,$ch): \"$request\"\n- Adapt layout, proportions, and framing naturally to the $aspect_hint canvas edge-to-edge.\n- Painter's order: background/environment first, then well-proportioned subject with clean silhouette, then focal details & shading.\n- Use ONLY <rect>, <circle>, <ellipse>, <polygon>, <line>, and smooth <path d=\"M/L/Q/C/Z\"> with solid hex colors (no gradients/filters).\n- $pal_rule\n- Keep shapes clean without random clutter or harsh unnecessary outlines.$learned_block"
+            "[SVG-DRAW-MODE — output ONLY a single <svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $cw $ch\">...</svg> with NO prose or markdown fences. Resume normal SkyBlood commands on the next User request.]\nCompose a rich, recognizable live stroke-by-stroke drawing for a $aspect_hint canvas (0,0 -> $cw,$ch): \"$request\"\n- Adapt layout, proportions, and framing naturally to the $aspect_hint canvas (keep 16px inside right/bottom edges).\n- Painter's order: background/environment first, then SOLID FILLED silhouettes & anatomy/forms (multi-part overlapping filled <path>/<polygon>/<ellipse>, NEVER stick figures or hollow outline triangles!), then lighting/highlights, focal details, and optional crisp <text x=\"...\" y=\"...\" font-size=\"...\" text-anchor=\"middle\"> for titles or digital code rain.\n- Use ONLY <rect>, <circle>, <ellipse>, <polygon>, <line>, <text>, and smooth <path d=\"M/L/Q/C/Z\"> with solid hex colors (no gradients/filters).\n- $pal_rule\n- Keep shapes clean, well-proportioned, and visually expressive without random clutter.$learned_block"
         }
 
         // Break the warm-worker echo chamber on persistent critique passes so the model actually
@@ -1692,7 +1692,16 @@ pub fn run_turn_with(
         if !is_paste && opts.persist_followup && s.agy_worker.turns > 0u64 {
             stop_agy_worker(mut s.agy_worker)
         }
+        // Auto-bump default Hydrogen-Low -> Hydrogen-Medium for Art SVG composition (preserves explicit user model choices).
+        let art_saved_model = s.model.clone()
+        let art_bumped = resolve_backend(s.backend) == BackendKind.Agy && (s.model.is_empty() || s.model == DEFAULT_AGY_MODEL)
+        if art_bumped {
+            s.model = HIGH_REASONING_AGY_MODEL
+        }
         let svg_reply = call_agy_svg_interruptible(mut s, sys, svg_prompt, request)
+        if art_bumped {
+            s.model = art_saved_model
+        }
         if !svg_reply.ok
             && Win32Bridge.esc_down() == 0i32
             && Win32Bridge.soft_stop() == 0i32
@@ -1822,7 +1831,15 @@ pub fn run_turn_with(
                         }
                         notes.push("draw-svg Layer 2: 1:1 Vision critique (${cw}x${ch}) + source-SVG edit & clean replay")
                         let l2_prompt = "[SVG-SOURCE-EDIT-MODE — first write 2-4 brief FIX lines and optionally 1 LEARN line, THEN output ONE COMPLETE UPDATED <svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $cw $ch\">...</svg> (no fences). Resume normal SkyBlood commands on the next User request.]\nCall read_file on \"$vpath2\" (actual rendered $aspect_hint canvas, 0,0 -> $cw,$ch) for: \"$request\".\nCurrent source SVG (edit its tags directly — never duplicate subjects):\n${s.last_svg_text}\n1) Write 2-4 brief defect lines (`FIX 1: what looks off -> exact SVG change`).\n2) Optional `LEARN: <1 concise generic adaptation lesson for this app, NO personal data>`.\n3) Output the COMPLETE corrected `<svg>` filling the full ${cw}x${ch} canvas in Painter's order. $pal_rule Avoid clutter."
+                        let l2_saved_model = s.model.clone()
+                        let l2_bumped = resolve_backend(s.backend) == BackendKind.Agy && (s.model.is_empty() || s.model == DEFAULT_AGY_MODEL)
+                        if l2_bumped {
+                            s.model = HIGH_REASONING_AGY_MODEL
+                        }
                         let l2_reply = call_agy_svg_interruptible(mut s, sys, l2_prompt, request)
+                        if l2_bumped {
+                            s.model = l2_saved_model
+                        }
                         total_ms = total_ms + l2_reply.elapsed_ms
                         turn_in_tok = turn_in_tok + l2_reply.input_tokens
                         turn_out_tok = turn_out_tok + l2_reply.output_tokens

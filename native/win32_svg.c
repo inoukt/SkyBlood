@@ -542,6 +542,158 @@ static void emit_path_points(const int *xs, const int *ys, int npts, int closed)
     }
 }
 
+/* Compact 5x7 vector stroke glyph table ("x1y1x2y2 ..." on 0..4 x 0..6 grid) so <text> renders
+   crisply with the active Brush/Pencil without ever switching Paint away from the Home ribbon! */
+static const char *glyph_strokes(unsigned char ch) {
+    if (ch >= 'a' && ch <= 'z') ch = (unsigned char)(ch - 32);
+    switch (ch) {
+        case '0': return "0110 1030 3041 4145 4536 3616 1605 0501 0541";
+        case '1': return "1120 2026 1636";
+        case '2': return "0110 1030 3041 4142 4206 0646";
+        case '3': return "0110 1030 3041 4142 4223 2344 4445 4536 3616 1605";
+        case '4': return "3630 3004 0444";
+        case '5': return "4000 0003 0333 3344 4445 4536 3616 1605";
+        case '6': return "3010 1002 0205 0516 1636 3645 4544 4433 3303";
+        case '7': return "0040 4016";
+        case '8': return "1030 3041 4133 3313 1301 0110 1304 0416 1636 3644 4433";
+        case '9': return "4313 1302 0201 0110 1030 3041 4145 4536 3616";
+        case 'A': return "0620 2046 1434";
+        case 'B': return "0600 0030 3041 4133 3303 3344 4436 3606";
+        case 'C': return "4130 3010 1001 0105 0516 1636 3645";
+        case 'D': return "0600 0020 2042 4244 4426 2606";
+        case 'E': return "4000 0006 0646 0333";
+        case 'F': return "4000 0006 0333";
+        case 'G': return "4130 3010 1001 0105 0516 1636 3645 4543 4323";
+        case 'H': return "0006 4046 0343";
+        case 'I': return "1030 2026 1636";
+        case 'J': return "1040 3035 3526 2616 1605";
+        case 'K': return "0006 4003 1346";
+        case 'L': return "0006 0646";
+        case 'M': return "0600 0023 2340 4046";
+        case 'N': return "0600 0046 4640";
+        case 'O': return "1030 3041 4145 4536 3616 1605 0501 0110";
+        case 'P': return "0600 0030 3041 4142 4233 3303";
+        case 'Q': return "1030 3041 4145 4536 3616 1605 0501 0110 2446";
+        case 'R': return "0600 0030 3041 4142 4233 3303 2346";
+        case 'S': return "4130 3010 1001 0113 1333 3345 4536 3616 1605";
+        case 'T': return "0040 2026";
+        case 'U': return "0005 0516 1636 3645 4540";
+        case 'V': return "0026 2640";
+        case 'W': return "0016 1623 2336 3640";
+        case 'X': return "0046 4006";
+        case 'Y': return "0023 4023 2326";
+        case 'Z': return "0040 4006 0646";
+        case '-': return "0343";
+        case '+': return "0343 2125";
+        case '=': return "0242 0444";
+        case '/': return "0640";
+        case '\\': return "0046";
+        case ':': return "2222 2525";
+        case '.': return "2526";
+        case '!': return "2024 2626";
+        case '?': return "0110 1030 3041 4123 2324 2626";
+        case '<': return "4103 0345";
+        case '>': return "0143 4305";
+        case '[': return "3010 1016 1636";
+        case ']': return "1030 3036 3616";
+        case '_': return "0646";
+        default: {
+            /* Deterministic sleek digital glyphs for Katakana / Unicode code rain */
+            static const char *kDig[] = {
+                "0040 2026 0333",
+                "0141 4126 1333",
+                "0030 3035 0333 1545",
+                "1016 0242 3236",
+                "0040 4043 0343 1306",
+                "0131 2025 0446"
+            };
+            return kDig[ch % 6];
+        }
+    }
+}
+
+static void draw_svg_text(
+    const SvgMap *m,
+    double x, double y, double font_sz,
+    int anchor, /* 0=start, 1=middle, 2=end */
+    const char *text,
+    SvgColor col,
+    int *cur_tool, int *cur_size
+) {
+    if (!text || !text[0] || !col.valid) return;
+    /* Decode UTF-8 stream into compact glyph codes (cap at 28 visible glyphs for speed). */
+    unsigned char glyphs[28];
+    int ng = 0;
+    const unsigned char *s = (const unsigned char *)text;
+    while (*s && ng < 28) {
+        if (*s < 0x80) {
+            unsigned char c = *s++;
+            if (c == '\r' || c == '\n' || c == '\t') c = ' ';
+            glyphs[ng++] = c;
+        } else {
+            /* Collapse multi-byte UTF-8 char (e.g. Katakana) into a deterministic high-bit hash */
+            unsigned char h = *s++;
+            while ((*s & 0xC0) == 0x80) { h = (unsigned char)((h * 31u) ^ *s++); }
+            glyphs[ng++] = (unsigned char)(0x80 | (h & 0x7F));
+        }
+    }
+    while (ng > 0 && glyphs[ng - 1] == ' ') ng--;
+    int start = 0;
+    while (start < ng && glyphs[start] == ' ') start++;
+    int count = ng - start;
+    if (count <= 0) return;
+
+    double px_h = font_sz * m->scale;
+    if (px_h < 10.0) px_h = 10.0;
+    if (px_h > 110.0) px_h = 110.0;
+    double gw = px_h * 0.54;
+    double adv = px_h * 0.72;
+    double total_w = (double)(count - 1) * adv + gw;
+
+    double bx = m->ox + x * m->scale;
+    double by = m->oy + y * m->scale - px_h * 0.85; /* SVG y is baseline */
+    if (anchor == 1) bx -= total_w * 0.5;
+    else if (anchor == 2) bx -= total_w;
+
+    select_stroke_tool((px_h >= 34.0) ? 6.0 : 2.5, cur_tool, cur_size);
+    sb_win_click_nearest_swatch(col.r, col.g, col.b);
+
+    int cw = m->cr - m->cl, ch = m->cb - m->ct;
+    int lt_pad = (cw >= 120 && ch >= 120) ? 4 : 2;
+    int rb_pad = (cw >= 120 && ch >= 120) ? 16 : 2;
+
+    for (int gi = 0; gi < count; gi++) {
+        if (svg_aborted() || sb_win_soft_stop()) break;
+        unsigned char g = glyphs[start + gi];
+        if (g == ' ') continue;
+        const char *pat = glyph_strokes(g);
+        double gx = bx + (double)gi * adv;
+        const char *pp = pat;
+        while (*pp) {
+            while (*pp == ' ') pp++;
+            if (!pp[0] || !pp[1] || !pp[2] || !pp[3]) break;
+            int x1 = (int)llround(gx + ((double)(pp[0] - '0') / 4.0) * gw);
+            int y1 = (int)llround(by + ((double)(pp[1] - '0') / 6.0) * px_h);
+            int x2 = (int)llround(gx + ((double)(pp[2] - '0') / 4.0) * gw);
+            int y2 = (int)llround(by + ((double)(pp[3] - '0') / 6.0) * px_h);
+            pp += 4;
+            if (x1 < m->cl + lt_pad) x1 = m->cl + lt_pad;
+            if (x1 > m->cr - rb_pad) x1 = m->cr - rb_pad;
+            if (x2 < m->cl + lt_pad) x2 = m->cl + lt_pad;
+            if (x2 > m->cr - rb_pad) x2 = m->cr - rb_pad;
+            if (y1 < m->ct + lt_pad) y1 = m->ct + lt_pad;
+            if (y1 > m->cb - rb_pad) y1 = m->cb - rb_pad;
+            if (y2 < m->ct + lt_pad) y2 = m->ct + lt_pad;
+            if (y2 > m->cb - rb_pad) y2 = m->cb - rb_pad;
+            if (x1 == x2 && y1 == y2) {
+                sb_win_click(x1, y1, 0, 1);
+            } else {
+                sb_win_drag(x1, y1, x2, y2, 4);
+            }
+        }
+    }
+}
+
 static void draw_svg_path_d(const SvgMap *m, const char *d, SvgColor fill_c, SvgColor stroke_c, double stroke_w, int *cur_tool, int *cur_size) {
     int xs[256], ys[256];
     int npts = 0;
@@ -913,6 +1065,35 @@ int32_t sb_win_draw_svg_ex(const uint8_t *svg_ptr, uint64_t svg_len, int32_t cl,
             if (extract_attr(lt, tlen, "d", d, sizeof(d))) {
                 draw_svg_path_d(&map, d, fill_c, stroke_c, stroke_w, &cur_tool, &cur_size);
                 drawn++;
+            }
+        } else if (_strnicmp(lt, "<text", 5) == 0 && (isspace((unsigned char)lt[5]) || lt[5] == '>')) {
+            char sx[32], sy[32], sfs[32], san[32];
+            double tx = extract_attr(lt, tlen, "x", sx, sizeof(sx)) ? strtod(sx, NULL) : 0.0;
+            double ty = extract_attr(lt, tlen, "y", sy, sizeof(sy)) ? strtod(sy, NULL) : 0.0;
+            double fs = extract_attr(lt, tlen, "font-size", sfs, sizeof(sfs)) ? strtod(sfs, NULL) : 24.0;
+            int anchor = 0;
+            if (extract_attr(lt, tlen, "text-anchor", san, sizeof(san))) {
+                if (_stricmp(san, "middle") == 0) anchor = 1;
+                else if (_stricmp(san, "end") == 0) anchor = 2;
+            }
+            const char *close = strstr(p, "</text");
+            if (close) {
+                char txt[160];
+                size_t n = 0;
+                int in_tag = 0;
+                for (const char *q = p; q < close && n + 1 < sizeof(txt); q++) {
+                    if (*q == '<') { in_tag = 1; continue; }
+                    if (*q == '>') { in_tag = 0; continue; }
+                    if (!in_tag) txt[n++] = *q;
+                }
+                txt[n] = '\0';
+                const char *end_gt = strchr(close, '>');
+                p = end_gt ? (end_gt + 1) : close;
+                SvgColor tc = fill_c.valid ? fill_c : stroke_c;
+                if (tc.valid && n > 0) {
+                    draw_svg_text(&map, tx, ty, fs, anchor, txt, tc, &cur_tool, &cur_size);
+                    drawn++;
+                }
             }
         }
     }
