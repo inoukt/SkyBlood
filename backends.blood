@@ -478,9 +478,10 @@ fn call_codex(prompt: str, model: str, timeout_ns: u64) -> BackendReply needs { 
         std.sys.arg(mut cmd, model)
     } else {
         let env_model = env_or_empty("SKYBLOOD_CODEX_MODEL")
-        let use_model = if !env_model.is_empty() { env_model } else { "gpt-6-astra" }
-        std.sys.arg(mut cmd, "--model")
-        std.sys.arg(mut cmd, use_model)
+        if !env_model.is_empty() {
+            std.sys.arg(mut cmd, "--model")
+            std.sys.arg(mut cmd, env_model)
+        }
     }
     std.sys.arg(mut cmd, "--sandbox")
     std.sys.arg(mut cmd, "read-only")

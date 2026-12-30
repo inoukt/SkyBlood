@@ -358,9 +358,11 @@ static const ModelItem kAgyModels[] = {
     { L"Claude Opus 5.5 (Hi)",    L"CO-Hi", "claude-opus-5-5-high" },
 };
 
-/* OpenAI Codex CLI (`codex`): accessible ChatGPT-account slugs from models_cache.json */
+/* OpenAI Codex CLI (`codex`): CLI default + GPT-6 / GPT-5.6 slugs */
 static const ModelItem kCodexModels[] = {
-    { L"Auto (GPT-6 Astra)", L"Auto",   "" },
+    { L"Auto (CLI default)", L"Auto",   "" },
+    { L"GPT-6.3 Astra",      L"6.3Ast", "gpt-6.3-astra" },
+    { L"GPT-6.2 Astra",      L"6.2Ast", "gpt-6.2-astra" },
     { L"GPT-6 Astra (fast)", L"6-Ast",  "gpt-6-astra" },
     { L"GPT-6 Sol",          L"6-Sol",  "gpt-6-sol" },
     { L"GPT-6 Luna",         L"6-Luna", "gpt-6-luna" },
