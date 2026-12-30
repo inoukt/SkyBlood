@@ -69,6 +69,8 @@
 #define MENU_MODEL_BASE   2700
 #define MENU_TOOLS_BASE   2800
 #define MENU_VENG_BASE    2900
+#define MENU_CODEX_BASE   3000
+#define MENU_CODEX_AUTO   3250
 #define MENU_TRAY_SHOW    2600
 #define MENU_TRAY_MINI    2601
 #define MENU_TRAY_MIC     2602
@@ -1939,6 +1941,130 @@ static void append_colored_log(const wchar_t *wtext) {
     SendMessageW(g_log, WM_VSCROLL, SB_BOTTOM, 0);
 }
 
+typedef struct {
+    char    slug[64];
+    wchar_t display[64];
+} CodexDynModel;
+
+static CodexDynModel g_codex_dyn[28];
+static int g_codex_dyn_cnt = 0;
+
+static void add_codex_dyn_unique(const char *slug, const char *disp) {
+    if (!slug || !slug[0] || g_codex_dyn_cnt >= 28) return;
+    for (int i = 0; i < g_codex_dyn_cnt; i++) {
+        if (_stricmp(g_codex_dyn[i].slug, slug) == 0) return;
+    }
+    strncpy_s(g_codex_dyn[g_codex_dyn_cnt].slug, 64, slug, _TRUNCATE);
+    const char *src = (disp && disp[0]) ? disp : slug;
+    MultiByteToWideChar(CP_UTF8, 0, src, -1, g_codex_dyn[g_codex_dyn_cnt].display, 64);
+    g_codex_dyn_cnt++;
+}
+
+static void refresh_codex_dyn_models(void) {
+    g_codex_dyn_cnt = 0;
+    /* 1. Dynamically scan %USERPROFILE%\.codex\models_cache.json for ALL visible models on this PC */
+    wchar_t home[MAX_PATH] = {0}, mp[MAX_PATH] = {0};
+    if (GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH) > 0) {
+        swprintf_s(mp, MAX_PATH, L"%s\\.codex\\models_cache.json", home);
+        HANDLE f = CreateFileW(mp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (f != INVALID_HANDLE_VALUE) {
+            DWORD fsz = GetFileSize(f, NULL);
+            if (fsz > 10 && fsz < 2 * 1024 * 1024) {
+                char *buf = (char *)malloc(fsz + 1);
+                if (buf) {
+                    DWORD nr = 0;
+                    if (ReadFile(f, buf, fsz, &nr, NULL) && nr > 0) {
+                        buf[nr] = '\0';
+                        const char *p = buf;
+                        while ((p = strstr(p, "\"slug\"")) != NULL && g_codex_dyn_cnt < 24) {
+                            const char *q = strchr(p + 6, '"');
+                            if (!q) break;
+                            q++;
+                            const char *qe = strchr(q, '"');
+                            if (!qe) break;
+                            char slug[64] = {0};
+                            size_t sl = (size_t)(qe - q);
+                            if (sl > 0 && sl < 63) {
+                                memcpy(slug, q, sl);
+                                slug[sl] = '\0';
+                            }
+                            const char *nxt = strstr(qe, "\"slug\"");
+                            const char *lim = nxt ? nxt : (buf + nr);
+                            int hidden = 0;
+                            const char *vis = strstr(qe, "\"visibility\"");
+                            if (vis && vis < lim) {
+                                const char *vq = strchr(vis + 12, '"');
+                                if (vq && vq < lim && _strnicmp(vq + 1, "hide", 4) == 0) hidden = 1;
+                            }
+                            char disp[64] = {0};
+                            const char *dn = strstr(qe, "\"display_name\"");
+                            if (dn && dn < lim) {
+                                const char *dq = strchr(dn + 14, '"');
+                                if (dq && dq < lim) {
+                                    dq++;
+                                    const char *de = strchr(dq, '"');
+                                    if (de && de < lim) {
+                                        size_t dl = (size_t)(de - dq);
+                                        if (dl > 0 && dl < 63) { memcpy(disp, dq, dl); disp[dl] = '\0'; }
+                                    }
+                                }
+                            }
+                            if (!hidden && slug[0]) add_codex_dyn_unique(slug, disp);
+                            p = qe + 1;
+                        }
+                    }
+                    free(buf);
+                }
+            }
+            CloseHandle(f);
+        }
+    }
+    /* 2. Ensure all known Codex models are always included even if models_cache.json is missing */
+    add_codex_dyn_unique("gpt-6.3-astra", "GPT-6.3 Astra");
+    add_codex_dyn_unique("gpt-6.2-astra", "GPT-6.2 Astra");
+    add_codex_dyn_unique("gpt-6.2-sol",   "GPT-6.2 Sol");
+    add_codex_dyn_unique("gpt-6.1-terra", "GPT-6.1 Terra");
+    add_codex_dyn_unique("gpt-6.1-sol",   "GPT-6.1 Sol");
+    add_codex_dyn_unique("gpt-6-astra",   "GPT-6 Astra");
+    add_codex_dyn_unique("gpt-6-sol",     "GPT-6 Sol");
+    add_codex_dyn_unique("gpt-6-luna",    "GPT-6 Luna");
+    add_codex_dyn_unique("gpt-5.6-luna",  "GPT-5.6 Luna");
+}
+
+static void show_codex_model_menu(HWND btn) {
+    refresh_codex_dyn_models();
+    HMENU root = CreatePopupMenu();
+    if (!root) return;
+    int is_auto = (g_custom_model[0] == '\0' && InterlockedCompareExchange(&g_cur_model, 0, 0) == 0);
+    AppendMenuW(root, MF_STRING | (is_auto ? MF_CHECKED : 0), MENU_CODEX_AUTO, L"Auto (gpt-6-luna Low \x00B7 Fast)");
+    AppendMenuW(root, MF_SEPARATOR, 0, NULL);
+
+    static const wchar_t *kEffLabels[6] = {
+        L"Low", L"Low \x00B7 Fast", L"Medium", L"Medium \x00B7 Fast", L"High", L"High \x00B7 Fast"
+    };
+    static const char *kEffSuf[6] = {
+        ":low", ":low:fast", ":medium", ":medium:fast", ":high", ":high:fast"
+    };
+    for (int i = 0; i < g_codex_dyn_cnt; i++) {
+        HMENU sub = CreatePopupMenu();
+        if (!sub) continue;
+        for (int e = 0; e < 6; e++) {
+            char full[96];
+            snprintf(full, sizeof(full), "%s%s", g_codex_dyn[i].slug, kEffSuf[e]);
+            UINT fl = MF_STRING;
+            if (g_custom_model[0] && _stricmp(g_custom_model, full) == 0) fl |= MF_CHECKED;
+            AppendMenuW(sub, fl, (UINT_PTR)(MENU_CODEX_BASE + i * 6 + e), kEffLabels[e]);
+        }
+        AppendMenuW(root, MF_POPUP, (UINT_PTR)sub, g_codex_dyn[i].display);
+    }
+
+    RECT br;
+    GetWindowRect(btn, &br);
+    SetForegroundWindow(g_hwnd);
+    TrackPopupMenuEx(root, TPM_LEFTALIGN | TPM_TOPALIGN, br.left, br.bottom + 4, g_hwnd, NULL);
+    DestroyMenu(root);
+}
+
 static void show_selector_menu(HWND btn, const wchar_t **items, int count, int cur_idx, int base_id) {
     if (!g_hwnd || !btn) return;
     HMENU hmenu = CreatePopupMenu();
@@ -2590,15 +2716,23 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                     get_models_for_backend(b, &mlist, &mcnt);
                     int mi = (int)InterlockedCompareExchange(&g_cur_model, 0, 0);
                     if (mi < 0 || mi >= mcnt) mi = 0;
+                    int has_custom = (b == 2 && g_custom_model[0] != '\0');
+                    int is_sel = (mi > 0 || has_custom);
                     bg = (b == 4) ? RGB(22, 26, 36)
-                       : ((mi > 0) ? (pressed ? RGB(34, 48, 84) : (hovered ? RGB(32, 46, 78) : RGB(24, 34, 58)))
-                                   : (pressed ? COL_BTN_DOWN : (hovered ? COL_BTN_HOV : (g_mini_mode ? RGB(26, 32, 50) : COL_BTN_BG))));
+                       : (is_sel ? (pressed ? RGB(34, 48, 84) : (hovered ? RGB(32, 46, 78) : RGB(24, 34, 58)))
+                                 : (pressed ? COL_BTN_DOWN : (hovered ? COL_BTN_HOV : (g_mini_mode ? RGB(26, 32, 50) : COL_BTN_BG))));
                     border = (b == 4) ? COL_BORDER_SOFT
-                           : ((mi > 0) ? COL_CYAN : (hovered ? RGB(74, 96, 132) : (g_mini_mode ? RGB(52, 66, 98) : COL_BORDER)));
-                    fg = (b == 4) ? COL_TEXT_MUTED : ((mi > 0) ? RGB(224, 242, 254) : COL_TEXT_HI);
-                    has_dot = (mi > 0 && b != 4 && !g_mini_mode);
+                           : (is_sel ? COL_CYAN : (hovered ? RGB(74, 96, 132) : (g_mini_mode ? RGB(52, 66, 98) : COL_BORDER)));
+                    fg = (b == 4) ? COL_TEXT_MUTED : (is_sel ? RGB(224, 242, 254) : COL_TEXT_HI);
+                    has_dot = (is_sel && b != 4 && !g_mini_mode);
                     dot_col = (b == 3) ? COL_AMBER : ((b == 2) ? COL_EMERALD : COL_CYAN);
-                    swprintf_s(label, 64, L"%s \x25BE", g_mini_mode ? mlist[mi].short_label : mlist[mi].label);
+                    if (has_custom) {
+                        wchar_t wcm[64] = {0};
+                        MultiByteToWideChar(CP_UTF8, 0, g_custom_model, -1, wcm, 64);
+                        swprintf_s(label, 64, L"%.22s \x25BE", wcm);
+                    } else {
+                        swprintf_s(label, 64, L"%s \x25BE", g_mini_mode ? mlist[mi].short_label : mlist[mi].label);
+                    }
                 } else if (cid == ID_MODE) {
                     int m = (int)InterlockedCompareExchange(&g_cur_mode, 0, 0);
                     if (m < 0 || m > 2) m = 0;
@@ -3175,6 +3309,38 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 push_event(EVT_CHANGED);
                 return 0;
             }
+            if (id == MENU_CODEX_AUTO) {
+                InterlockedExchange(&g_cur_model, 0);
+                g_cur_model_by_backend[2] = 0;
+                EnterCriticalSection(&g_cs);
+                g_custom_model[0] = '\0';
+                wcscpy_s(g_status_text, 512, L"Model switched to Auto (codex)");
+                LeaveCriticalSection(&g_cs);
+                if (g_model) InvalidateRect(g_model, NULL, FALSE);
+                InvalidateRect(hwnd, &g_rc_footer, FALSE);
+                push_event(EVT_CHANGED);
+                return 0;
+            }
+            if (id >= MENU_CODEX_BASE && id < MENU_CODEX_BASE + 168) {
+                int rel = id - MENU_CODEX_BASE;
+                int mi = rel / 6;
+                int ei = rel % 6;
+                static const char *kEffSuf2[6] = {
+                    ":low", ":low:fast", ":medium", ":medium:fast", ":high", ":high:fast"
+                };
+                if (mi >= 0 && mi < g_codex_dyn_cnt) {
+                    EnterCriticalSection(&g_cs);
+                    snprintf(g_custom_model, sizeof(g_custom_model), "%s%s", g_codex_dyn[mi].slug, kEffSuf2[ei]);
+                    wchar_t wm[96] = {0};
+                    MultiByteToWideChar(CP_UTF8, 0, g_custom_model, -1, wm, 96);
+                    swprintf_s(g_status_text, 512, L"Model switched to %s (codex)", wm);
+                    LeaveCriticalSection(&g_cs);
+                    if (g_model) InvalidateRect(g_model, NULL, FALSE);
+                    InvalidateRect(hwnd, &g_rc_footer, FALSE);
+                    push_event(EVT_CHANGED);
+                }
+                return 0;
+            }
             if (id >= MENU_MODEL_BASE && id < MENU_MODEL_BASE + 32) {
                 int b = (int)InterlockedCompareExchange(&g_cur_backend, 0, 0);
                 if (b < 0 || b > 4) b = 0;
@@ -3283,6 +3449,10 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             if (id == ID_MODEL && code == BN_CLICKED) {
                 int b = (int)InterlockedCompareExchange(&g_cur_backend, 0, 0);
                 if (b < 0 || b > 4) b = 0;
+                if (b == 2) {
+                    show_codex_model_menu(g_model);
+                    return 0;
+                }
                 const ModelItem *mlist = NULL;
                 int mcnt = 0;
                 get_models_for_backend(b, &mlist, &mcnt);
