@@ -470,14 +470,14 @@ fn call_codex(prompt: str, model: str, timeout_ns: u64) -> BackendReply needs { 
     }
     let out_file = temp_output_path()
     let prompt_file = "${out_file}.prompt.txt"
+    let run_file = "${out_file}.run.cmd"
     let wrote_pf = try {
         std.sys.Fs.write(prompt_file, std.bytes.of_str(prompt))?
         true
     } catch {
         _ => false,
     }
-    let cmd = std.sys.command("cmd.exe")
-    let cx_args = "\"${info.path}\" exec --json"
+    let cx_line = "@echo off\r\n\"${info.path}\" exec --json"
     let m_low = std.text.ascii_lower_str(model.trim())
     let foreign_model = m_low.starts_with("gemini-") || m_low.starts_with("claude-")
     if !model.is_empty() && !foreign_model {
@@ -485,37 +485,46 @@ fn call_codex(prompt: str, model: str, timeout_ns: u64) -> BackendReply needs { 
         let parts = mt.split(":")
         let slug = if parts.len() > 0u64 { parts[0u64].trim() } else { mt }
         if !slug.is_empty() {
-            cx_args.push(" --model \"$slug\"")
+            cx_line.push(" --model \"$slug\"")
         }
         if parts.len() > 1u64 {
             let eff = parts[1u64].trim()
             if !eff.is_empty() {
-                cx_args.push(" --effort \"$eff\"")
+                cx_line.push(" --effort \"$eff\"")
             }
         }
         if parts.len() > 2u64 {
             let tier = parts[2u64].trim()
             if !tier.is_empty() {
-                cx_args.push(" --service-tier \"$tier\"")
+                cx_line.push(" --service-tier \"$tier\"")
             }
         }
     } else {
         let env_model = env_or_empty("SKYBLOOD_CODEX_MODEL")
         if !env_model.is_empty() {
-            cx_args.push(" --model \"$env_model\"")
+            cx_line.push(" --model \"$env_model\"")
         }
     }
-    cx_args.push(" --sandbox read-only --ephemeral --skip-git-repo-check --color never -o \"$out_file\" - < \"$prompt_file\"")
+    cx_line.push(" --sandbox read-only --ephemeral --skip-git-repo-check --color never -o \"$out_file\" - < \"$prompt_file\"\r\n")
+    let wrote_rf = try {
+        std.sys.Fs.write(run_file, std.bytes.of_str(cx_line))?
+        true
+    } catch {
+        _ => false,
+    }
+    let cmd = std.sys.command("cmd.exe")
     std.sys.arg(mut cmd, "/d")
-    std.sys.arg(mut cmd, "/s")
     std.sys.arg(mut cmd, "/c")
-    std.sys.arg(mut cmd, cx_args)
+    std.sys.arg(mut cmd, run_file)
     std.sys.timeout(mut cmd, timeout_ns)
 
     try {
         let out = run_with_null_stdin(cmd)?
         if wrote_pf && fs_exists(prompt_file) {
             try { std.sys.Fs.remove(prompt_file)? } catch { _ => {} }
+        }
+        if wrote_rf && fs_exists(run_file) {
+            try { std.sys.Fs.remove(run_file)? } catch { _ => {} }
         }
         let text = if fs_exists(out_file) {
             let t = read_text_or_empty(out_file)
