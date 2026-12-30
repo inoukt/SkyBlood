@@ -471,13 +471,16 @@ fn call_codex(prompt: str, model: str, timeout_ns: u64) -> BackendReply needs { 
     let out_file = temp_output_path()
     let prompt_file = "${out_file}.prompt.txt"
     let run_file = "${out_file}.run.cmd"
+    let tmp_base = env_or_empty("TEMP")
+    let cx_cwd = std.path.join(if tmp_base.is_empty() { "." } else { tmp_base }, "skyblood_codex_cwd")
+    try { std.sys.Fs.make_dir_all(cx_cwd)? } catch { _ => {} }
     let wrote_pf = try {
         std.sys.Fs.write(prompt_file, std.bytes.of_str(prompt))?
         true
     } catch {
         _ => false,
     }
-    let cx_line = "@echo off\r\n\"${info.path}\" exec --json"
+    let cx_line = "@echo off\r\n\"${info.path}\" exec --json -C \"$cx_cwd\""
     let m_low = std.text.ascii_lower_str(model.trim())
     let foreign_model = m_low.starts_with("gemini-") || m_low.starts_with("claude-")
     if !model.is_empty() && !foreign_model {
