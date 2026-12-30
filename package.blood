@@ -29,6 +29,8 @@ Package {
                 "native/win32_svg.c",
                 "native/win32_painter.c",
                 "native/win32_media.c",
+                "native/win32_ocr.c",
+                "native/win32_record.c",
             ]
             libs: [
                 "user32",

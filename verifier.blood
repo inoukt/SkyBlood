@@ -926,6 +926,19 @@ pub fn record_workflow_recipe(window_title: str, cmd_texts: [str]) -> bool needs
     record_app_memory(window_title, clean, false)
 }
 
+// Save a user-demonstrated ("Show Me Once") workflow recipe directly into app-hints.json.
+pub fn record_demo_recipe(window_title: str, recipe_text: str) -> bool needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
+    let app_key = extract_app_key(window_title)
+    if app_key.is_empty() {
+        return false
+    }
+    let clean = sanitize_learned_hint(app_key, recipe_text.trim())
+    if clean.is_empty() {
+        return false
+    }
+    record_app_memory(window_title, clean, false)
+}
+
 fn fmt_tok_k(tok: u64) -> str {
     if tok >= 1000u64 {
         let k = tok / 1000u64

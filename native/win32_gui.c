@@ -55,6 +55,7 @@
 #define ID_MODEL         127
 #define ID_TOOLS         128
 #define ID_LOCK          129
+#define ID_RECORD        130
 
 #define MENU_BACKEND_BASE 2000
 #define MENU_MODE_BASE    2100
@@ -86,6 +87,11 @@ extern void sb_cursor_destroy(void);
 extern int32_t sb_win_set_lock(int32_t lock_on);
 extern int32_t sb_win_is_locked(void);
 extern uint64_t sb_win_locked_title(uint8_t *buf, uint64_t cap);
+extern int32_t sb_win_record_start(void);
+extern int32_t sb_win_record_is_active(void);
+extern int32_t sb_win_record_step_count(void);
+extern uint64_t sb_win_record_stop(uint8_t *buf, uint64_t cap);
+extern void sb_ocr_shutdown(void);
 extern void sb_hud_set_owner(HWND owner, HWND input_edit);
 extern void sb_hud_set_active(int active);
 extern int  sb_hud_tick(void);
@@ -105,8 +111,10 @@ static int g_voice_spec_opened = 0;
 #define EVT_CAPTURE 4
 #define EVT_CLEAR   5
 #define EVT_CHANGED 6
-#define EVT_INSPECT 7
-#define EVT_HINTS   8
+#define EVT_INSPECT     7
+#define EVT_HINTS       8
+#define EVT_OCR         9
+#define EVT_RECORD_DONE 10
 
 #define WM_SB_APPEND_LOG  (WM_APP + 1)
 #define WM_SB_CLEAR_LOG   (WM_APP + 2)
@@ -229,6 +237,7 @@ static HWND g_voice_tts = NULL;
 static HWND g_phone = NULL;
 static int  g_phone_on = 0;
 static HWND g_lock = NULL;
+static HWND g_record = NULL;
 
 /* Remote companion state (protected by g_cs) */
 static volatile LONG g_last_turn_remote = 0;
@@ -654,16 +663,18 @@ static void layout_controls(int cw, int ch) {
 
     int tb_h = 28;
     int tb_y = bar_y + (bar_h - tb_h) / 2;
+    int tgap = 6;
     int tx = g_rc_toolbar.left + 10;
-    MoveWindow(g_vision,  tx, tb_y, 108, tb_h, TRUE); tx += 108 + gap;
-    MoveWindow(g_persist, tx, tb_y, 118, tb_h, TRUE); tx += 118 + gap;
-    MoveWindow(g_nologin, tx, tb_y, 112, tb_h, TRUE); tx += 112 + gap;
-    MoveWindow(g_phone,   tx, tb_y, 78,  tb_h, TRUE); tx += 78 + gap;
-    MoveWindow(g_lock,    tx, tb_y, 114, tb_h, TRUE);
+    MoveWindow(g_vision,  tx, tb_y, 102, tb_h, TRUE); tx += 102 + tgap;
+    MoveWindow(g_persist, tx, tb_y, 108, tb_h, TRUE); tx += 108 + tgap;
+    MoveWindow(g_nologin, tx, tb_y, 104, tb_h, TRUE); tx += 104 + tgap;
+    MoveWindow(g_phone,   tx, tb_y, 70,  tb_h, TRUE); tx += 70 + tgap;
+    MoveWindow(g_lock,    tx, tb_y, 98,  tb_h, TRUE);
 
     int tr = g_rc_toolbar.right - 10;
-    tr -= 64; MoveWindow(g_clear, tr, tb_y, 64, tb_h, TRUE); tr -= gap;
-    tr -= 88; MoveWindow(g_tools, tr, tb_y, 88, tb_h, TRUE);
+    tr -= 58; MoveWindow(g_clear,  tr, tb_y, 58, tb_h, TRUE); tr -= tgap;
+    tr -= 82; MoveWindow(g_tools,  tr, tb_y, 82, tb_h, TRUE); tr -= tgap;
+    tr -= 82; MoveWindow(g_record, tr, tb_y, 82, tb_h, TRUE);
 
     /* Footer strip */
     int footer_h = 30;
@@ -902,7 +913,7 @@ static void apply_mini_mode(int enable) {
 
     HWND full_only[] = {
         g_backend, g_mode, g_native, g_pin,
-        g_tools, g_clear, g_phone, g_lock, g_vision, g_nologin,
+        g_tools, g_clear, g_record, g_phone, g_lock, g_vision, g_nologin,
         g_log, g_voice_trigger, g_voice_tts
     };
 
@@ -2034,6 +2045,22 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                     has_dot = 1;
                     dot_col = n ? COL_ACCENT_HOV : COL_TEXT_MUTED;
                     wsprintfW(label, L"%s \x25BE", n ? L"Native" : L"Sim");
+                } else if (cid == ID_RECORD) {
+                    int rec_on = sb_win_record_is_active();
+                    if (rec_on) {
+                        int n = sb_win_record_step_count();
+                        bg = hovered ? COL_CRIMSON_HOV : COL_CRIMSON;
+                        border = RGB(252, 165, 165);
+                        fg = RGB(255, 248, 248);
+                        has_dot = 1;
+                        dot_col = RGB(255, 255, 255);
+                        swprintf_s(label, 64, L"Rec (%d)", n);
+                    } else {
+                        bg = pressed ? COL_BTN_DOWN : (hovered ? COL_BTN_HOV : RGB(20, 27, 40));
+                        border = hovered ? RGB(248, 113, 113) : COL_BORDER_SOFT;
+                        fg = hovered ? COL_TEXT_HI : COL_TEXT_BODY;
+                        wcscpy_s(label, 64, L"\x25CF Record");
+                    }
                 } else if (cid == ID_LOCK) {
                     int lk = sb_win_is_locked();
                     if (lk) {
@@ -2570,13 +2597,14 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 }
                 return 0;
             }
-            if (id >= MENU_TOOLS_BASE && id < MENU_TOOLS_BASE + 5) {
+            if (id >= MENU_TOOLS_BASE && id < MENU_TOOLS_BASE + 6) {
                 int ti = id - MENU_TOOLS_BASE;
                 if (ti == 0) push_event(EVT_DOCTOR);
                 else if (ti == 1) push_event(EVT_INSPECT);
                 else if (ti == 2) push_event(EVT_HINTS);
                 else if (ti == 3) push_event(EVT_DEMO);
                 else if (ti == 4) push_event(EVT_CAPTURE);
+                else if (ti == 5) push_event(EVT_OCR);
                 return 0;
             }
             if (id == MENU_TRAY_SHOW) {
@@ -2685,6 +2713,24 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             if (id == ID_VOICE_TOGGLE && code == BN_CLICKED) {
                 set_voice_preview(!g_voice_on);
                 sb_sound_play(g_voice_on ? SB_SND_MIC_ON : SB_SND_MIC_OFF);
+                return 0;
+            }
+            if (id == ID_RECORD && code == BN_CLICKED) {
+                if (!sb_win_record_is_active()) {
+                    if (sb_win_record_start() > 0) {
+                        EnterCriticalSection(&g_cs);
+                        wcscpy_s(g_status_text, 512, L"\x25CF Recording workflow (0 tok) — do your task once, then click Rec again to save recipe");
+                        LeaveCriticalSection(&g_cs);
+                        sb_hud_show_toast(L"\x25CF RECORDING — show me once, click Rec to save", 2);
+                        SetTimer(hwnd, TIMER_HUD, 60, NULL);
+                        sb_sound_play(SB_SND_MIC_ON);
+                    }
+                } else {
+                    push_event(EVT_RECORD_DONE);
+                    sb_sound_play(SB_SND_DONE);
+                }
+                if (g_record) InvalidateRect(g_record, NULL, FALSE);
+                InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
             }
             if (id == ID_LOCK && code == BN_CLICKED) {
@@ -2798,9 +2844,10 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                     L"Inspect  (Live UI Automation Tree)",
                     L"Cached App Hints",
                     L"Run Offline Demo",
-                    L"Capture Desktop Screenshot"
+                    L"Capture Desktop Screenshot",
+                    L"OCR Active Window  (0-Token Windows OCR)"
                 };
-                show_selector_menu(g_tools, kToolsMenu, 5, -1, MENU_TOOLS_BASE);
+                show_selector_menu(g_tools, kToolsMenu, 6, -1, MENU_TOOLS_BASE);
             }
             else if (id == ID_CLEAR && code == BN_CLICKED) push_event(EVT_CLEAR);
             return 0;
@@ -2964,6 +3011,8 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             sb_remote_stop();
             sb_voice_stop();
             sb_voice_tts_cleanup();
+            sb_win_record_stop(NULL, 0);
+            sb_ocr_shutdown();
             KillTimer(hwnd, TIMER_VOICE);
             KillTimer(hwnd, TIMER_DONE);
             KillTimer(hwnd, TIMER_CURSOR);
@@ -3123,6 +3172,7 @@ static DWORD WINAPI gui_thread_main(LPVOID param) {
     ShowWindow(g_mini_close, SW_HIDE);
 
     g_tools         = make_btn(g_hwnd, hinst, L"Tools \x25BE", ID_TOOLS);
+    g_record        = make_btn(g_hwnd, hinst, L"\x25CF Record", ID_RECORD);
     g_clear         = make_btn(g_hwnd, hinst, L"Clear", ID_CLEAR);
     g_phone         = make_btn(g_hwnd, hinst, L"Phone", ID_PHONE);
     g_lock          = make_btn(g_hwnd, hinst, L"Lock Target", ID_LOCK);

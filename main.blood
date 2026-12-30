@@ -16,6 +16,7 @@ fn print_help() needs { std.sys.Stdio } {
     print_out("  skyblood watch <until text|change|idle> [then <action>]\n")
     print_out("  skyblood windows\n")
     print_out("  skyblood inspect\n")
+    print_out("  skyblood ocr\n")
     print_out("  skyblood hints\n")
     print_out("  skyblood learn <App Name>\n")
     print_out("  skyblood capture [output.bmp]\n")
@@ -31,6 +32,8 @@ fn print_help() needs { std.sys.Stdio } {
     print_out("  /mode <dry-run|confirm|live>\n")
     print_out("  /native <on|off>          toggle real Win32 actions (hold Esc to stop)\n")
     print_out("  /lock | /unlock           lock/unlock targeting to the current window\n")
+    print_out("  /ocr                      run 0-token offline Windows OCR on active window\n")
+    print_out("  /record                   toggle Teach-by-Demo workflow recorder (0 tokens)\n")
     print_out("  /capture [path.bmp]       save downscaled desktop screenshot\n")
     print_out("  /windows                  list visible open windows (state + size)\n")
     print_out("  /inspect                  dump live UI Automation text tree (no screenshot)\n")
@@ -500,6 +503,31 @@ fn run_gui(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, use
             let st = load_hints()
             gui_append_log("${format_memory_map(st)}\n")
             gui_set_status(format_gui_status(s))
+        } else if ev == 9i32 {
+            gui_set_status("Running 0-token offline Windows OCR...")
+            let ocr_out = win_ocr_active()
+            if ocr_out.is_empty() {
+                gui_append_log("  [OCR] No readable text detected on active window.\n\n")
+            } else {
+                gui_append_log("$ocr_out\n")
+            }
+            gui_set_status(format_gui_status(s))
+        } else if ev == 10i32 {
+            let raw = win_record_stop()
+            if raw.is_empty() {
+                gui_append_log("  [REC] Recording stopped (0 steps captured).\n\n")
+                gui_set_status("Recording stopped (0 steps)")
+            } else {
+                let nl_opt: Option<u64> = try { .Some(raw.find("\n")?) } catch { NotFound => .None }
+                let app_t = match nl_opt { .Some(i) => raw[0u64..i].trim(), .None => win_active_window() }
+                let rec_l = match nl_opt { .Some(i) => raw[(i + 1u64)..raw.len()].trim(), .None => raw.trim() }
+                let saved = record_demo_recipe(app_t, rec_l)
+                let app_k = extract_app_key(app_t)
+                let show_app = if app_k.is_empty() { app_t } else { app_k }
+                gui_append_log("  [REC] Learned adaptive workflow for \"$show_app\" (0 tokens, saved=$saved):\n        $rec_l\n\n")
+                gui_notify_done(1i32, "✓ Learned workflow for $show_app (0 tokens)")
+                gui_set_status(format_gui_status(s))
+            }
         } else if ev == 3i32 {
             Win32Bridge.gui_set_busy(1i32)
             sync_session_from_gui(mut s)
@@ -688,6 +716,28 @@ fn run_chat(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, us
         } else if line == "/unlock" {
             win_set_lock(false)
             print_out("Window Lock OFF (free targeting).\n")
+        } else if line == "/ocr" {
+            let out = win_ocr_active()
+            if out.is_empty() { print_out("No OCR text found on active window.\n") } else { print_out("$out\n") }
+        } else if line == "/record" {
+            if !win_record_is_active() {
+                if win_record_start() > 0i32 {
+                    print_out("Recording ON (0 tokens) — perform your task once, then type /record again to save recipe.\n")
+                } else {
+                    print_out("Failed to start workflow recorder.\n")
+                }
+            } else {
+                let raw = win_record_stop()
+                if raw.is_empty() {
+                    print_out("Recording stopped (0 steps captured).\n")
+                } else {
+                    let nl_opt: Option<u64> = try { .Some(raw.find("\n")?) } catch { NotFound => .None }
+                    let app_t = match nl_opt { .Some(i) => raw[0u64..i].trim(), .None => win_active_window() }
+                    let rec_l = match nl_opt { .Some(i) => raw[(i + 1u64)..raw.len()].trim(), .None => raw.trim() }
+                    let saved = record_demo_recipe(app_t, rec_l)
+                    print_out("Learned recipe for \"$app_t\" (saved=$saved):\n  $rec_l\n")
+                }
+            }
         } else if line.starts_with("/nologin ") {
             let arg = std.text.ascii_lower_str(line[9u64..line.len()].trim())
             if arg == "on" || arg == "true" || arg == "1" {
@@ -775,6 +825,15 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     }
     if cmd == "inspect" || cmd == "ui-tree" || cmd == "tree" {
         print_out(win_ui_snapshot())
+        return 0u8
+    }
+    if cmd == "ocr" {
+        let out = win_ocr_active()
+        if out.is_empty() {
+            print_out("No OCR text detected on active window.\n")
+            return 1u8
+        }
+        print_out("$out")
         return 0u8
     }
     if cmd == "hints" {

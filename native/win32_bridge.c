@@ -231,6 +231,15 @@ static HWND find_window_by_query(const wchar_t *query) {
     return ctx.exact ? ctx.exact : ctx.sub;
 }
 
+typedef struct {
+    int32_t cx;
+    int32_t cy;
+    char text[96];
+} SbOcrItem;
+
+extern int sb_ocr_scan_rect(RECT rc, SbOcrItem *out, int max_out);
+extern int sb_ocr_find_label_in_hwnd(HWND hwnd, const char *needle_u8, int32_t *out_x, int32_t *out_y);
+
 static HWND g_last_target_hwnd = NULL;
 static HWND g_locked_hwnd      = NULL;
 
@@ -362,6 +371,35 @@ static void ensure_target_focused(void) {
 
 void sb_win_ensure_focused_pub(void) {
     ensure_target_focused();
+}
+
+HWND sb_win_active_target_hwnd_pub(void) {
+    return active_target_hwnd();
+}
+
+/* Resolve the UIA Name of the element at screen point `pt` (called off-hook by win32_record.c). */
+int sb_win_uia_name_at_point(POINT pt, char *out_u8, int cap) {
+    if (!out_u8 || cap < 2) return 0;
+    out_u8[0] = '\0';
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    int did_co = SUCCEEDED(hr);
+    IUIAutomation *uia = NULL;
+    int found = 0;
+    if (SUCCEEDED(CoCreateInstance(&CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER, &IID_IUIAutomation, (void **)&uia)) && uia) {
+        IUIAutomationElement *el = NULL;
+        if (SUCCEEDED(IUIAutomation_ElementFromPoint(uia, pt, &el)) && el) {
+            BSTR bname = NULL;
+            if (SUCCEEDED(IUIAutomationElement_get_CurrentName(el, &bname)) && bname && bname[0]) {
+                int n = WideCharToMultiByte(CP_UTF8, 0, bname, -1, out_u8, cap, NULL, NULL);
+                if (n > 1) found = 1;
+            }
+            if (bname) SysFreeString(bname);
+            IUIAutomationElement_Release(el);
+        }
+        IUIAutomation_Release(uia);
+    }
+    if (did_co) CoUninitialize();
+    return found;
 }
 
 int32_t sb_win_set_lock(int32_t lock_on) {
@@ -1900,6 +1938,16 @@ int32_t sb_win_click_label(const uint8_t *label_ptr, uint64_t label_len) {
 
     IUIAutomation_Release(uia);
     if (did_init) CoUninitialize();
+    /* 0-token Windows.Media.Ocr fallback when UIA couldn't find the label (RDP / COBOL / canvas apps). */
+    if (rc != 0 && label_ptr && label_len > 0 && label_len < 120) {
+        char u8[128];
+        memcpy(u8, label_ptr, (size_t)label_len);
+        u8[label_len] = '\0';
+        int32_t ox = 0, oy = 0;
+        if (sb_ocr_find_label_in_hwnd(hwnd, u8, &ox, &oy)) {
+            rc = sb_win_click(ox, oy, 0, 1);
+        }
+    }
     return rc;
 }
 
@@ -3060,7 +3108,28 @@ uint64_t sb_win_ui_snapshot(uint8_t *buf, uint64_t cap) {
                 int low_uia = (emitted <= 1 || is_remote_rt || is_console_rt || (emitted <= 3 && !has_text_input)) ? 1 : 0;
                 InterlockedExchange(&g_low_uia_mode, low_uia);
                 if (low_uia) {
-                    buf_append_cstr(buf, cap, &pos, "Note: Sparse/opaque UIA (legacy/terminal/remote-desktop/custom-canvas) — rely on Vision, scan-code typing (avoid blind Ctrl+A), F1-F24/Tab, and short observe waits.\n");
+                    /* Automatic 0-token offline Windows OCR fallback for opaque / RDP / COBOL / canvas windows! */
+                    SbOcrItem ocr_items[36];
+                    int n_ocr = sb_ocr_scan_rect(wr, ocr_items, 36);
+                    for (int oi = 0; oi < n_ocr && emitted < max_emit && g_snap_elem_count < 128; oi++) {
+                        int eid = g_snap_elem_count + 1;
+                        g_snap_elems[g_snap_elem_count].cx = ocr_items[oi].cx;
+                        g_snap_elems[g_snap_elem_count].cy = ocr_items[oi].cy;
+                        MultiByteToWideChar(CP_UTF8, 0, ocr_items[oi].text, -1, g_snap_elems[g_snap_elem_count].name, 40);
+                        g_snap_elems[g_snap_elem_count].name[39] = L'\0';
+                        g_snap_elem_count++;
+                        buf_append_cstr(buf, cap, &pos, "  #");
+                        buf_append_int(buf, cap, &pos, eid);
+                        buf_append_cstr(buf, cap, &pos, " [OCR] \"");
+                        buf_append_cstr(buf, cap, &pos, ocr_items[oi].text);
+                        buf_append_cstr(buf, cap, &pos, "\" @ (");
+                        buf_append_int(buf, cap, &pos, ocr_items[oi].cx);
+                        buf_append_cstr(buf, cap, &pos, ",");
+                        buf_append_int(buf, cap, &pos, ocr_items[oi].cy);
+                        buf_append_cstr(buf, cap, &pos, ")\n");
+                        emitted++;
+                    }
+                    buf_append_cstr(buf, cap, &pos, "Note: Sparse/opaque UIA (legacy/terminal/remote-desktop/custom-canvas) — offline [OCR] anchors added above; use click #N, scan-code typing, F1-F24/Tab, or Vision if needed.\n");
                 }
                 IUIAutomationElementArray_Release(arr);
             }

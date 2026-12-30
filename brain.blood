@@ -1321,6 +1321,14 @@ priv fn run_watch_spec(
                     trigger_msg = "Detected \"${spec.needle}\" on \"$target_win\" after ${elapsed_s}s (0 tokens)"
                     break
                 }
+                if snap.contains("Sparse/opaque UIA") {
+                    let ocr = win_ocr_active()
+                    if std.text.ascii_lower_str(ocr).contains(needle_low) {
+                        triggered = true
+                        trigger_msg = "Detected \"${spec.needle}\" via offline OCR on \"$target_win\" after ${elapsed_s}s (0 tokens)"
+                        break
+                    }
+                }
             },
             WatchKind.Change => {
                 let h = Win32Bridge.visual_hash()
