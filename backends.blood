@@ -469,9 +469,15 @@ fn call_codex(prompt: str, model: str, timeout_ns: u64) -> BackendReply needs { 
         }
     }
     let out_file = temp_output_path()
-    let cmd = std.sys.command(info.path)
-    std.sys.arg(mut cmd, "exec")
-    std.sys.arg(mut cmd, "--json")
+    let prompt_file = "${out_file}.prompt.txt"
+    let wrote_pf = try {
+        std.sys.Fs.write(prompt_file, std.bytes.of_str(prompt))?
+        true
+    } catch {
+        _ => false,
+    }
+    let cmd = std.sys.command("cmd.exe")
+    let cx_args = "\"${info.path}\" exec --json"
     let m_low = std.text.ascii_lower_str(model.trim())
     let foreign_model = m_low.starts_with("gemini-") || m_low.starts_with("claude-")
     if !model.is_empty() && !foreign_model {
@@ -479,43 +485,38 @@ fn call_codex(prompt: str, model: str, timeout_ns: u64) -> BackendReply needs { 
         let parts = mt.split(":")
         let slug = if parts.len() > 0u64 { parts[0u64].trim() } else { mt }
         if !slug.is_empty() {
-            std.sys.arg(mut cmd, "--model")
-            std.sys.arg(mut cmd, slug)
+            cx_args.push(" --model \"$slug\"")
         }
         if parts.len() > 1u64 {
             let eff = parts[1u64].trim()
             if !eff.is_empty() {
-                std.sys.arg(mut cmd, "--effort")
-                std.sys.arg(mut cmd, eff)
+                cx_args.push(" --effort \"$eff\"")
             }
         }
         if parts.len() > 2u64 {
             let tier = parts[2u64].trim()
             if !tier.is_empty() {
-                std.sys.arg(mut cmd, "--service-tier")
-                std.sys.arg(mut cmd, tier)
+                cx_args.push(" --service-tier \"$tier\"")
             }
         }
     } else {
         let env_model = env_or_empty("SKYBLOOD_CODEX_MODEL")
         if !env_model.is_empty() {
-            std.sys.arg(mut cmd, "--model")
-            std.sys.arg(mut cmd, env_model)
+            cx_args.push(" --model \"$env_model\"")
         }
     }
-    std.sys.arg(mut cmd, "--sandbox")
-    std.sys.arg(mut cmd, "read-only")
-    std.sys.arg(mut cmd, "--ephemeral")
-    std.sys.arg(mut cmd, "--skip-git-repo-check")
-    std.sys.arg(mut cmd, "--color")
-    std.sys.arg(mut cmd, "never")
-    std.sys.arg(mut cmd, "-o")
-    std.sys.arg(mut cmd, out_file)
-    std.sys.arg(mut cmd, prompt)
+    cx_args.push(" --sandbox read-only --ephemeral --skip-git-repo-check --color never -o \"$out_file\" - < \"$prompt_file\"")
+    std.sys.arg(mut cmd, "/d")
+    std.sys.arg(mut cmd, "/s")
+    std.sys.arg(mut cmd, "/c")
+    std.sys.arg(mut cmd, cx_args)
     std.sys.timeout(mut cmd, timeout_ns)
 
     try {
         let out = run_with_null_stdin(cmd)?
+        if wrote_pf && fs_exists(prompt_file) {
+            try { std.sys.Fs.remove(prompt_file)? } catch { _ => {} }
+        }
         let text = if fs_exists(out_file) {
             let t = read_text_or_empty(out_file)
             try { std.sys.Fs.remove(out_file)? } catch { _ => {} }
