@@ -4181,6 +4181,14 @@ void sb_gui_trigger_remote_stop(void) {
     if (g_hwnd) PostMessageW(g_hwnd, WM_COMMAND, MAKEWPARAM(ID_STOP, BN_CLICKED), 0);
 }
 
+int sb_gui_is_voice_on(void) {
+    return g_voice_on ? 1 : 0;
+}
+
+void sb_gui_toggle_remote_mic(void) {
+    if (g_hwnd) PostMessageW(g_hwnd, WM_COMMAND, MAKEWPARAM(MENU_TRAY_MIC, 0), 0);
+}
+
 void sb_gui_answer_remote_confirm(int allow) {
     InterlockedExchange(&g_rem_confirm_ans, allow ? 1 : 0);
     if (g_rem_confirm_evt) SetEvent(g_rem_confirm_evt);

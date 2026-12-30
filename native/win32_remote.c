@@ -12,6 +12,8 @@
 extern volatile LONG g_sb_stop_flag;
 extern int  sb_gui_is_paused(void);
 extern int  sb_gui_is_reasoning(void);
+extern int  sb_gui_is_voice_on(void);
+extern void sb_gui_toggle_remote_mic(void);
 extern int32_t sb_win_capture_bmp(const uint8_t *path_ptr, uint64_t path_len, int32_t max_edge);
 extern int  sb_gui_submit_remote(const char *utf8, size_t len);
 extern void sb_gui_trigger_remote_stop(void);
@@ -184,11 +186,12 @@ static const char kMobileHtml[] =
 "<button class=estop onclick='estop()'>&#9632; EMERGENCY STOP</button>"
 "<div class='card confirm' id=cbox><p id=ctxt></p><div class=row><button class='btn ok' onclick='ans(\"yes\")'>Approve</button><button class='btn no' onclick='ans(\"no\")'>Deny</button></div></div>"
 "<div class='card done' id=dbox></div>"
-"<div class=card><div class=comp><input id=inp placeholder='Ask SkyBlood (or tap Mic)...' autocomplete=off>"
+"<div class=card><div class=comp><input id=inp type=text enterkeyhint=send placeholder='Ask SkyBlood (or tap PC Mic)...' autocomplete=off>"
 "<button class='btn mic' id=mic style='flex:0 0 64px' onclick='toggleMic()'>Mic</button>"
 "<button class='btn pri' style='flex:0 0 64px' onclick='send()'>Run</button></div>"
-"<div class=muted id=mhint style='margin-top:7px'>Tip: Tap Mic (HTTPS) or use your phone keyboard mic anytime.</div></div>"
-"<div class=chips><button class=chip onclick='peek()'>Peek Screen</button>"
+"<div class=muted id=mhint style='margin-top:7px'>Tip: Over HTTP LAN, tap <b>PC Mic</b> below to talk via your PC microphone.</div></div>"
+"<div class=chips><button class=chip id=pcmic onclick='togglePcMic()'>PC Mic</button>"
+"<button class=chip onclick='peek()'>Peek Screen</button>"
 "<button class=chip onclick='quick(\"scroll down\")'>Scroll Down</button>"
 "<button class=chip onclick='quick(\"press playpause\")'>Play/Pause</button>"
 "<button class=chip onclick='quick(\"press mute\")'>Mute</button></div>"
@@ -203,6 +206,7 @@ static const char kMobileHtml[] =
 "async function send(){const i=document.getElementById('inp');const v=i.value.trim();if(!v)return;i.value='';const r=await api('/api/run','POST',v);if(r.status===409){i.value=v;document.getElementById('st').textContent='Busy — wait or tap Stop';}poll();}"
 "async function quick(v){await api('/api/run','POST',v);poll();}"
 "async function estop(){await api('/api/stop','POST','stop');poll();}"
+"async function togglePcMic(){await api('/api/mic','POST','toggle');setTimeout(poll,180);}"
 "async function ans(v){await api('/api/confirm','POST',v);document.getElementById('cbox').style.display='none';poll();}"
 "let lastPeekUrl='';"
 "async function peek(){const r=await api('/api/peek');if(!r.ok)return;if(lastPeekUrl)URL.revokeObjectURL(lastPeekUrl);lastPeekUrl=URL.createObjectURL(await r.blob());const im=document.getElementById('peek');im.src=lastPeekUrl;im.style.display='block';}"
@@ -210,7 +214,7 @@ static const char kMobileHtml[] =
 "let rec=null,recOn=false,isBusy=false;"
 "function toggleMic(){"
 "const SR=window.SpeechRecognition||window.webkitSpeechRecognition;"
-"if(!SR||(!isSecureContext&&location.hostname!=='localhost')){document.getElementById('inp').focus();document.getElementById('mhint').textContent='HTTP LAN mode: tap the microphone icon on your phone keyboard to dictate!';return;}"
+"if(!SR||(!isSecureContext&&location.hostname!=='localhost')){document.getElementById('mhint').textContent='HTTP LAN mode: toggled PC Mic instead (no HTTPS needed).';togglePcMic();return;}"
 "if(recOn&&rec){rec.stop();return;}"
 "rec=new SR();rec.lang=navigator.language||'en-US';rec.interimResults=true;"
 "rec.onstart=()=>{recOn=true;document.getElementById('mic').classList.add('on');document.getElementById('mic').textContent='...';};"
@@ -223,6 +227,7 @@ static const char kMobileHtml[] =
 "document.getElementById('st').textContent=d.paused?'Paused (redirect/resume)':(d.reasoning?'✦ High Reasoning...':(d.busy?'Working...':'Ready'));"
 "document.getElementById('dot').style.background=d.busy?'#60a5fa':(d.done_state===1?'#34d399':(d.done_state===2?'#fbbf24':(d.done_state===3?'#f87171':'#34d399')));"
 "const db=document.getElementById('dbox');if(d.done_state&&d.done_msg){db.style.display='block';db.textContent=d.done_msg;db.style.borderColor=d.done_state===1?'#34d399':(d.done_state===2?'#fbbf24':'#f87171');}else{db.style.display='none';}"
+"const pm=document.getElementById('pcmic');if(pm){pm.textContent=d.voice?'PC Mic: ON':'PC Mic';pm.style.borderColor=d.voice?'#f472b6':'#2c3b57';pm.style.background=d.voice?'#831843':'#1a2436';pm.style.color=d.voice?'#fff':'#cbd5e1';}"
 "const cb=document.getElementById('cbox');if(d.confirm){cb.style.display='block';document.getElementById('ctxt').textContent=d.confirm;}else{cb.style.display='none';}"
 "if(d.log)document.getElementById('log').textContent=d.log;}catch(e){}}"
 "poll();setInterval(poll,1200);"
@@ -307,8 +312,9 @@ static void handle_client(SOCKET c) {
         size_t pos = 0;
         int paused = sb_gui_is_paused();
         int reasoning = sb_gui_is_reasoning();
-        int w = snprintf(json, sizeof(json), "{\"busy\":%s,\"paused\":%s,\"reasoning\":%s,\"done_state\":%d,\"done_msg\":\"",
-                         busy ? "true" : "false", paused ? "true" : "false", reasoning ? "true" : "false", done_state);
+        int voice = sb_gui_is_voice_on();
+        int w = snprintf(json, sizeof(json), "{\"busy\":%s,\"paused\":%s,\"reasoning\":%s,\"voice\":%s,\"done_state\":%d,\"done_msg\":\"",
+                         busy ? "true" : "false", paused ? "true" : "false", reasoning ? "true" : "false", voice ? "true" : "false", done_state);
         if (w > 0) pos = ((size_t)w < sizeof(json)) ? (size_t)w : (sizeof(json) - 1);
         json_append_escaped(json, sizeof(json), &pos, done_msg);
         if (pos + 16 < sizeof(json)) {
@@ -355,6 +361,12 @@ static void handle_client(SOCKET c) {
         InterlockedExchange(&g_sb_stop_flag, 1);
         sb_gui_trigger_remote_stop();
         send_response(c, "200 OK", "application/json; charset=utf-8", "{\"stopped\":true}", 16);
+        return;
+    }
+
+    if (strcmp(method, "POST") == 0 && strcmp(path, "/api/mic") == 0) {
+        sb_gui_toggle_remote_mic();
+        send_response(c, "200 OK", "application/json; charset=utf-8", "{\"ok\":true}", 11);
         return;
     }
 
