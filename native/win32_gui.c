@@ -101,6 +101,7 @@ extern int32_t sb_win_ghost_active(void);
 extern void sb_ghost_shutdown(void);
 extern void sb_hud_set_owner(HWND owner, HWND input_edit);
 extern void sb_hud_set_active(int active);
+extern void sb_hud_set_info(const wchar_t *info);
 extern int  sb_hud_tick(void);
 extern void sb_hud_show_toast(const wchar_t *msg, int kind);
 extern void sb_hud_destroy(void);
@@ -560,6 +561,17 @@ static void update_mini_alpha(void) {
     SetLayeredWindowAttributes(g_hwnd, 0, alpha, LWA_ALPHA);
 }
 
+static void apply_mini_corners(HWND hwnd, int mw, int mh) {
+    /* Hardware-antialiased rounded corners via Windows 11 DWM (no jagged GDI region clipping!) */
+    int pref = 2; /* DWMWCP_ROUND */
+    if (SUCCEEDED(DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref, sizeof(pref)))) {
+        SetWindowRgn(hwnd, NULL, TRUE);
+    } else {
+        HRGN rgn = CreateRoundRectRgn(0, 0, mw + 1, mh + 1, 24, 24);
+        SetWindowRgn(hwnd, rgn, TRUE);
+    }
+}
+
 static void resize_mini_capsule(int want_tall) {
     if (!g_hwnd || !g_mini_mode) return;
     int t = want_tall ? 1 : 0;
@@ -574,8 +586,7 @@ static void resize_mini_capsule(int want_tall) {
     if (ny < 8) ny = 8;
     g_mini_tall = t;
     SetWindowPos(g_hwnd, HWND_TOPMOST, wr.left, ny, mw, new_h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    HRGN rgn = CreateRoundRectRgn(0, 0, mw + 1, new_h + 1, 34, 34);
-    SetWindowRgn(g_hwnd, rgn, TRUE);
+    apply_mini_corners(g_hwnd, mw, new_h);
 }
 
 static void copy_text_to_clipboard(HWND hwnd, const char *utf8) {
@@ -1016,8 +1027,7 @@ static void apply_mini_mode(int enable) {
         int my = wa.bottom - mh - 28;
 
         SetWindowPos(g_hwnd, HWND_TOPMOST, mx, my, mw, mh, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-        HRGN rgn = CreateRoundRectRgn(0, 0, mw + 1, mh + 1, 34, 34);
-        SetWindowRgn(g_hwnd, rgn, TRUE);
+        apply_mini_corners(g_hwnd, mw, mh);
         update_mini_alpha();
         layout_controls(mw, mh);
         SetForegroundWindow(g_hwnd);
@@ -2369,6 +2379,21 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                     KillTimer(hwnd, TIMER_CURSOR);
                 }
             } else if (wp == TIMER_HUD) {
+                if (InterlockedCompareExchange(&g_busy, 0, 0) != 0) {
+                    const ModelItem *ml = NULL; int mc = 0;
+                    get_models_for_backend(g_cur_backend, &ml, &mc);
+                    int mi = (int)InterlockedCompareExchange(&g_cur_model, 0, 0);
+                    const wchar_t *mn = (ml && mi >= 0 && mi < mc) ? ml[mi].short_label : L"Auto";
+                    const wchar_t *detail = g_status_text;
+                    if (InterlockedCompareExchange(&g_reasoning_active, 0, 0) != 0 && g_reasoning_msg[0]) {
+                        detail = g_reasoning_msg;
+                    } else if (g_voice_live_text[0]) {
+                        detail = g_voice_live_text;
+                    }
+                    wchar_t hinfo[220];
+                    swprintf_s(hinfo, 220, L"[%s/%s]  %.160s", kBackends[g_cur_backend % 5], mn, detail);
+                    sb_hud_set_info(hinfo);
+                }
                 if (!sb_hud_tick()) {
                     KillTimer(hwnd, TIMER_HUD);
                 }

@@ -471,6 +471,7 @@ fn call_codex(prompt: str, model: str, timeout_ns: u64) -> BackendReply needs { 
     let out_file = temp_output_path()
     let cmd = std.sys.command(info.path)
     std.sys.arg(mut cmd, "exec")
+    std.sys.arg(mut cmd, "--json")
     let m_low = std.text.ascii_lower_str(model.trim())
     let foreign_model = m_low.starts_with("gemini-") || m_low.starts_with("claude-")
     if !model.is_empty() && !foreign_model {
@@ -536,12 +537,20 @@ fn call_codex(prompt: str, model: str, timeout_ns: u64) -> BackendReply needs { 
                 }
             },
         }
+        let cx_in = extract_json_u64(out.stdout, "\"input_tokens\":")
+        let cx_out = extract_json_u64(out.stdout, "\"output_tokens\":")
+        let cx_cache = extract_json_u64(out.stdout, "\"cached_input_tokens\":")
+        let cx_tot = cx_in + cx_out + cx_cache
         BackendReply {
             kind: BackendKind.Codex,
             ok: true,
             raw_text: text.trim(),
             error: "",
             elapsed_ms: out.elapsed_ms,
+            input_tokens: cx_in,
+            output_tokens: cx_out,
+            cached_tokens: cx_cache,
+            total_tokens: cx_tot,
         }
     } catch {
         e => BackendReply {

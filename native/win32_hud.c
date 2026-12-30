@@ -44,8 +44,8 @@ volatile LONG g_sb_auto_pause_reason = 0; /* 0=manual, 1=user click, 2=user key,
 volatile LONG g_sb_persistent        = 0; /* 0=off, 1=on */
 volatile LONG g_sb_persist_pass      = 0; /* 1-based pass counter while persistent loop runs */
 
-#define HUD_W 636
-#define HUD_H 44
+#define HUD_W 680
+#define HUD_H 64
 
 static HWND     g_owner_hwnd   = NULL;
 static HWND     g_input_hwnd   = NULL;
@@ -72,7 +72,13 @@ static int      g_hud_active   = 0;
 static DWORD    g_hud_start_ms = 0;
 static DWORD    g_hud_toast_until = 0;
 static wchar_t  g_hud_toast_msg[128] = L"";
+static wchar_t  g_hud_info_line[220] = L"";
 static int      g_hud_toast_kind = 0; /* 1=amber, 2=rose */
+
+void sb_hud_set_info(const wchar_t *info) {
+    if (!info) { g_hud_info_line[0] = L'\0'; return; }
+    wcsncpy_s(g_hud_info_line, 220, info, _TRUNCATE);
+}
 
 void sb_hud_set_owner(HWND owner, HWND input_edit) {
     g_owner_hwnd = owner;
@@ -494,14 +500,19 @@ static void render_hud_frame(void) {
         } else {
             swprintf_s(left_txt, 96, L"SKYBLOOD  %u:%02u", (unsigned)(sec / 60), (unsigned)(sec % 60));
         }
-        RECT r_left = { 34, 0, 212, HUD_H };
+        RECT r_left = { 34, 6, 232, 34 };
         blit_text_tinted(left_txt, g_hud_font_b, r_left, DT_LEFT, dr, dg, db, ta);
 
         wchar_t right_txt[160];
         swprintf_s(right_txt, 160, L"[Space] %ls  \x00B7  [Q] Stop move  \x00B7  [K] Kill  \x00B7  [Esc] Stop",
             paused ? L"Resume" : L"Pause");
-        RECT r_right = { 214, 0, HUD_W - 14, HUD_H };
+        RECT r_right = { 234, 6, HUD_W - 14, 34 };
         blit_text_tinted(right_txt, g_hud_font_r, r_right, DT_RIGHT, 210, 222, 238, ta);
+
+        if (g_hud_info_line[0]) {
+            RECT r_sub = { 34, 32, HUD_W - 16, HUD_H - 6 };
+            blit_text_tinted(g_hud_info_line, g_hud_font_r, r_sub, DT_LEFT, 168, 212, 250, ta);
+        }
     }
 }
 
