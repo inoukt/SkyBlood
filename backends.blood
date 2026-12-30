@@ -478,10 +478,9 @@ fn call_codex(prompt: str, model: str, timeout_ns: u64) -> BackendReply needs { 
         std.sys.arg(mut cmd, model)
     } else {
         let env_model = env_or_empty("SKYBLOOD_CODEX_MODEL")
-        if !env_model.is_empty() {
-            std.sys.arg(mut cmd, "--model")
-            std.sys.arg(mut cmd, env_model)
-        }
+        let use_model = if !env_model.is_empty() { env_model } else { "gpt-6-astra" }
+        std.sys.arg(mut cmd, "--model")
+        std.sys.arg(mut cmd, use_model)
     }
     std.sys.arg(mut cmd, "--sandbox")
     std.sys.arg(mut cmd, "read-only")
@@ -491,11 +490,11 @@ fn call_codex(prompt: str, model: str, timeout_ns: u64) -> BackendReply needs { 
     std.sys.arg(mut cmd, "never")
     std.sys.arg(mut cmd, "-o")
     std.sys.arg(mut cmd, out_file)
-    std.sys.arg(mut cmd, "-")
+    std.sys.arg(mut cmd, prompt)
     std.sys.timeout(mut cmd, timeout_ns)
 
     try {
-        let out = run_with_piped_stdin(cmd, prompt)?
+        let out = run_with_null_stdin(cmd)?
         let text = if fs_exists(out_file) {
             let t = read_text_or_empty(out_file)
             try { std.sys.Fs.remove(out_file)? } catch { _ => {} }

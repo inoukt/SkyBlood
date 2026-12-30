@@ -358,17 +358,13 @@ static const ModelItem kAgyModels[] = {
     { L"Claude Opus 5.5 (Hi)",    L"CO-Hi", "claude-opus-5-5-high" },
 };
 
-/* OpenAI Codex CLI (`codex`): real slugs from local models_cache.json */
+/* OpenAI Codex CLI (`codex`): accessible ChatGPT-account slugs from models_cache.json */
 static const ModelItem kCodexModels[] = {
-    { L"Auto (CLI default)", L"Auto",   "" },
-    { L"GPT-6.3 Astra",      L"6.3Ast", "gpt-6.3-astra" },
-    { L"GPT-6.2 Astra",      L"6.2Ast", "gpt-6.2-astra" },
-    { L"GPT-6.2 Sol",        L"6.2Sol", "gpt-6.2-sol" },
-    { L"GPT-6.1 Terra",      L"6.1Ter", "gpt-6.1-terra" },
-    { L"GPT-6.1 Sol",        L"6.1Sol", "gpt-6.1-sol" },
-    { L"GPT-6 Astra",        L"6-Ast",  "gpt-6-astra" },
+    { L"Auto (GPT-6 Astra)", L"Auto",   "" },
+    { L"GPT-6 Astra (fast)", L"6-Ast",  "gpt-6-astra" },
     { L"GPT-6 Sol",          L"6-Sol",  "gpt-6-sol" },
     { L"GPT-6 Luna",         L"6-Luna", "gpt-6-luna" },
+    { L"GPT-5.6 Luna",       L"5.6Lun", "gpt-5.6-luna" },
 };
 
 /* Claude Code CLI (`claude`): official CLI aliases */
