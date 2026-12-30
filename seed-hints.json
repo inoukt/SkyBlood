@@ -3,230 +3,392 @@
     {
       "app_match": "ERA-IGNITE",
       "tip": "Keyboard-first DMS: F1 Help/QPC, F2 Lookup, F5 Search, F9 Add, F12 Save/Update, Ctrl+Enter next required field, PgUp/PgDn subscreens, Esc close modal.",
-      "skills": ["Shift+F3 opens Deal Search in Sales; Alt+End opens App Navigator."],
-      "pitfalls": ["Do NOT assume Ctrl+A is Select All (navigates in some modules). Wait 200-400ms after F2/F5 before typing."]
+      "skills": [
+        "Shift+F3 opens Deal Search in Sales; Alt+End opens App Navigator."
+      ],
+      "pitfalls": [
+        "Do NOT assume Ctrl+A is Select All (navigates in some modules). Wait 200-400ms after F2/F5 before typing."
+      ]
     },
     {
       "app_match": "SAP",
       "tip": "Ctrl+/ focuses Command/T-code bar; F8 executes; F4 opens value lookup; Ctrl+S saves; F3 back; Shift+F3 exit; F12 cancel; Ctrl+F find.",
-      "skills": ["Ctrl+Y enables block selection in ALV grids for copying to Excel."],
-      "pitfalls": ["Watch for modal popups and status bar messages at bottom left after Enter/F8."]
+      "skills": [
+        "Ctrl+Y enables block selection in ALV grids for copying to Excel."
+      ],
+      "pitfalls": [
+        "Watch for modal popups and status bar messages at bottom left after Enter/F8."
+      ]
     },
     {
       "app_match": "QuickBooks",
       "tip": "Keyboard nav: Ctrl+N new, Ctrl+F find, Ctrl+T memorized transactions, F2 product info. In date fields press T=today, M=month start, Y=year start, +/- day.",
-      "skills": ["Use Batch Enter Transactions to copy rows from Excel instead of slow manual clicking."],
-      "pitfalls": ["TRAP: Ctrl+A opens Chart of Accounts and Ctrl+V opens Vendor Center (NOT Select All / Paste!); Ctrl+D deletes line."]
+      "skills": [
+        "Use Batch Enter Transactions to copy rows from Excel instead of slow manual clicking."
+      ],
+      "pitfalls": [
+        "TRAP: Ctrl+A opens Chart of Accounts and Ctrl+V opens Vendor Center (NOT Select All / Paste!); Ctrl+D deletes line."
+      ]
     },
     {
       "app_match": "Excel",
       "tip": "Use Name Box (Ctrl+G or F5) to jump to cells, Tab/Enter to move, Ctrl+S save, Alt keytips for Ribbon. Use <helper kind=\"csv\"> for bulk tables.",
-      "skills": ["Ctrl+Shift+L toggles AutoFilter; Ctrl+Arrow jumps data edges."],
-      "pitfalls": ["Avoid clicking tiny cell borders blind; if file is locked, save copy as -v2.csv."]
+      "skills": [
+        "Ctrl+Shift+L toggles AutoFilter; Ctrl+Arrow jumps data edges."
+      ],
+      "pitfalls": [
+        "Avoid clicking tiny cell borders blind; if file is locked, save copy as -v2.csv."
+      ]
     },
     {
       "app_match": "LibreOffice Calc",
       "tip": "Ctrl+Shift+T focuses Name Box; Tab/Enter move cells; F2 edit cell; Ctrl+S save; use <helper kind=\"csv\"> for bulk tables.",
-      "skills": ["Use Ctrl+Shift+V for Paste Special values."],
-      "pitfalls": ["Verify formula separator matches user locale (, vs ;)."]
+      "skills": [
+        "Use Ctrl+Shift+V for Paste Special values."
+      ],
+      "pitfalls": [
+        "Verify formula separator matches user locale (, vs ;)."
+      ]
     },
     {
       "app_match": "FL Studio",
       "tip": "Space play/stop, Ctrl+Space play/pause, F5 Playlist, F6 Channel Rack, F7 Piano Roll, F9 Mixer. Prefer File > Import > MIDI file with <helper kind=\"mid\">.",
-      "skills": ["Ctrl+T toggles typing-keyboard-to-piano; slow vertical drag turns knobs."],
-      "pitfalls": ["Single letter keys trigger piano notes if Ctrl+T is enabled!"]
+      "skills": [
+        "Ctrl+T toggles typing-keyboard-to-piano; slow vertical drag turns knobs."
+      ],
+      "pitfalls": [
+        "Single letter keys trigger piano notes if Ctrl+T is enabled!"
+      ]
     },
     {
       "app_match": "Ableton",
       "tip": "Space play/stop, Shift+Space continue, F9 record, Tab toggles Session/Arrangement, Ctrl+Shift+M inserts MIDI clip. Import .mid via File menu or drag.",
-      "skills": ["Use slow vertical drag for VST/mixer knobs; press Ctrl+M only for MIDI map."],
-      "pitfalls": ["Single letter keys play notes when Computer MIDI Keyboard toggle is active."]
+      "skills": [
+        "Use slow vertical drag for VST/mixer knobs; press Ctrl+M only for MIDI map."
+      ],
+      "pitfalls": [
+        "Single letter keys play notes when Computer MIDI Keyboard toggle is active."
+      ]
     },
     {
       "app_match": "REAPER",
       "tip": "Space play/stop, Enter play/pause, W return to start, Ctrl+R record, Ctrl+Alt+R Action List. Use Insert > Media file to import .mid; wav-stats for audio.",
-      "skills": ["Double-click empty track area creates a new MIDI item."],
-      "pitfalls": ["Track/FX knobs are custom-drawn; use slow vertical drag instead of normal clicks."]
+      "skills": [
+        "Double-click empty track area creates a new MIDI item."
+      ],
+      "pitfalls": [
+        "Track/FX knobs are custom-drawn; use slow vertical drag instead of normal clicks."
+      ]
     },
     {
       "app_match": "Audacity",
       "tip": "Space play/stop, Ctrl+Shift+I import audio, Ctrl+Shift+E export audio, Home/End jump timeline. Use wav-stats helper to inspect peak/RMS/clips.",
-      "skills": ["Ctrl+A selects whole track in Audacity before applying effects."],
-      "pitfalls": ["Do not edit clips while playback is active; press Space to stop first."]
+      "skills": [
+        "Ctrl+A selects whole track in Audacity before applying effects."
+      ],
+      "pitfalls": [
+        "Do not edit clips while playback is active; press Space to stop first."
+      ]
     },
     {
       "app_match": "signal",
       "tip": "Browser MIDI DAW: Space play/pause, File > Open imports .mid files, BPM edit box sits bottom-center. Use <helper kind=\"mid\"> then File > Open.",
-      "skills": ["Recipe: click \"File\" -> click \"Open\" -> paste <input> -> press enter"],
-      "pitfalls": ["Dismiss Chrome MIDI hardware permission popup (Block) if Initializing stalls."]
+      "skills": [
+        "Recipe: click \"File\" -> click \"Open\" -> paste <input> -> press enter"
+      ],
+      "pitfalls": [
+        "Dismiss Chrome MIDI hardware permission popup (Block) if Initializing stalls."
+      ]
     },
     {
       "app_match": "Blender",
       "tip": "F3 searches ANY command/operator! G=move, R=rotate, S=scale (+ X/Y/Z axis lock), Tab=Object/Edit mode, Shift+A add, MMB drag orbit, Numpad 1/3/7 views.",
-      "skills": ["Frame selected object with Numpad . when lost in viewport."],
-      "pitfalls": ["3D viewport has no UIA buttons; rely on Vision and F3 command search."]
+      "skills": [
+        "Frame selected object with Numpad . when lost in viewport."
+      ],
+      "pitfalls": [
+        "3D viewport has no UIA buttons; rely on Vision and F3 command search."
+      ]
     },
     {
       "app_match": "AutoCAD",
       "tip": "Command-line first: type alias + Enter (L line, PL polyline, C circle, CO copy, M move, TR trim, Z Enter E Enter zoom extents). F8 Ortho, F3 OSNAP, Ctrl+1 Properties.",
-      "skills": ["Esc twice cancels any stuck command cleanly."],
-      "pitfalls": ["Canvas is opaque; avoid clicking ribbon icons when a typed command exists."]
+      "skills": [
+        "Esc twice cancels any stuck command cleanly."
+      ],
+      "pitfalls": [
+        "Canvas is opaque; avoid clicking ribbon icons when a typed command exists."
+      ]
     },
     {
       "app_match": "Photoshop",
       "tip": "Canvas is sparse UIA; rely on Vision and tool hotkeys (B brush, V move, E eraser, Z zoom, Ctrl+Z undo, Ctrl+Shift+N new layer). Wait for dialogs.",
-      "skills": ["Use bracket keys [ and ] to resize brush quickly."],
-      "pitfalls": ["Check active layer before painting or erasing."]
+      "skills": [
+        "Use bracket keys [ and ] to resize brush quickly."
+      ],
+      "pitfalls": [
+        "Check active layer before painting or erasing."
+      ]
     },
     {
       "app_match": "GIMP",
       "tip": "Sparse canvas UIA; use Vision and shortcuts (P paintbrush, N pencil, M move, Shift+E eraser, Ctrl+Shift+N new layer, Ctrl+Z undo).",
-      "skills": ["Bracket keys [ and ] resize brush; X swaps fg/bg colors."],
-      "pitfalls": ["Confirm target layer is selected before drawing."]
+      "skills": [
+        "Bracket keys [ and ] resize brush; X swaps fg/bg colors."
+      ],
+      "pitfalls": [
+        "Confirm target layer is selected before drawing."
+      ]
     },
     {
       "app_match": "Visual Studio Code",
       "tip": "Ctrl+Shift+P Command Palette beats menu clicking; Ctrl+P quick-open file; Ctrl+F find; Ctrl+S save; Ctrl+` toggles terminal.",
-      "skills": ["Prefer Command Palette over hunting nested sidebar icons."],
-      "pitfalls": ["Wait briefly after Ctrl+P/Ctrl+Shift+P for fuzzy list to render."]
+      "skills": [
+        "Prefer Command Palette over hunting nested sidebar icons."
+      ],
+      "pitfalls": [
+        "Wait briefly after Ctrl+P/Ctrl+Shift+P for fuzzy list to render."
+      ]
     },
     {
       "app_match": "Remote Desktop",
       "tip": "Opaque bitmap session: rely on Vision, hardware scan-code typing, Tab/F-keys, and short observe waits. Avoid rapid-fire combos.",
-      "skills": ["Use Ctrl+Alt+Pause to toggle fullscreen if window edges clip."],
-      "pitfalls": ["Local clipboard paste may be disabled or delayed by remote policy."]
+      "skills": [
+        "Use Ctrl+Alt+Pause to toggle fullscreen if window edges clip."
+      ],
+      "pitfalls": [
+        "Local clipboard paste may be disabled or delayed by remote policy."
+      ]
     },
     {
       "app_match": "Command Prompt",
       "tip": "Console host: use scan-code type and Enter. Prefer clean single-line commands and redirect output to a file to verify.",
-      "skills": ["Ctrl+C interrupts a hung console command."],
-      "pitfalls": ["Avoid Ctrl+V blind paste in legacy QuickEdit consoles; type short ASCII commands."]
+      "skills": [
+        "Ctrl+C interrupts a hung console command."
+      ],
+      "pitfalls": [
+        "Avoid Ctrl+V blind paste in legacy QuickEdit consoles; type short ASCII commands."
+      ]
     },
     {
       "app_match": "BeepBox",
       "tip": "NO-LOGIN synth/chiptune web DAW (beepbox.co): song lives in URL, Space play/pause, click pattern grid cells to place notes.",
-      "skills": ["Save/share songs simply by copying the browser URL."],
-      "pitfalls": ["Canvas/SVG pattern bars have sparse UIA; rely on Vision."]
+      "skills": [
+        "Save/share songs simply by copying the browser URL."
+      ],
+      "pitfalls": [
+        "Canvas/SVG pattern bars have sparse UIA; rely on Vision."
+      ]
     },
     {
       "app_match": "Online Sequencer",
       "tip": "NO-LOGIN grid music sequencer (onlinesequencer.net): pick instrument, click grid notes, Space play/pause; supports .mid import.",
-      "skills": ["Use <helper kind=\"mid\"> for complex songs then import."],
-      "pitfalls": ["Grid canvas needs Vision for exact cell alignment."]
+      "skills": [
+        "Use <helper kind=\"mid\"> for complex songs then import."
+      ],
+      "pitfalls": [
+        "Grid canvas needs Vision for exact cell alignment."
+      ]
     },
     {
       "app_match": "Song Maker",
       "tip": "NO-LOGIN grid sequencer (Chrome Music Lab Song Maker): click cells for melody/beats, Space play/stop, adjust Tempo slider below.",
-      "skills": ["Use Settings button to change bars, scale, or octave."],
-      "pitfalls": ["Sparse UIA on note grid; rely on Vision."]
+      "skills": [
+        "Use Settings button to change bars, scale, or octave."
+      ],
+      "pitfalls": [
+        "Sparse UIA on note grid; rely on Vision."
+      ]
     },
     {
       "app_match": "Excalidraw",
       "tip": "NO-LOGIN whiteboard/diagram app (excalidraw.com): R rectangle, O ellipse, A arrow, T text, V select, Ctrl+Z undo, Space+drag pan.",
-      "skills": ["Select shape + Enter adds centered text; Ctrl+Arrow auto-creates connected flowchart."],
-      "pitfalls": ["Drawing canvas is opaque; rely on Vision and Content rect."]
+      "skills": [
+        "Select shape + Enter adds centered text; Ctrl+Arrow auto-creates connected flowchart."
+      ],
+      "pitfalls": [
+        "Drawing canvas is opaque; rely on Vision and Content rect."
+      ]
     },
     {
       "app_match": "Photopea",
       "tip": "NO-LOGIN browser image editor (photopea.com): Photoshop-like keys (B brush, V move, E eraser, T text, Ctrl+Shift+N new layer, Ctrl+Alt+S export).",
-      "skills": ["Ctrl+Z undo; [ and ] resize brush; wait for web fonts/WASM load."],
-      "pitfalls": ["Canvas is sparse UIA; dismiss any ad/consent banner first."]
+      "skills": [
+        "Ctrl+Z undo; [ and ] resize brush; wait for web fonts/WASM load."
+      ],
+      "pitfalls": [
+        "Canvas is sparse UIA; dismiss any ad/consent banner first."
+      ]
     },
     {
       "app_match": "diagrams.net",
       "tip": "NO-LOGIN flowchart/diagram editor (app.diagrams.net / draw.io): double-click canvas to add text, click shape palette, Ctrl+S export.",
-      "skills": ["Choose 'Device' or 'Decide later' on startup storage modal."],
-      "pitfalls": ["Avoid clicking behind the startup storage picker modal."]
+      "skills": [
+        "Choose 'Device' or 'Decide later' on startup storage modal."
+      ],
+      "pitfalls": [
+        "Avoid clicking behind the startup storage picker modal."
+      ]
     },
     {
       "app_match": "Regex101",
       "tip": "NO-LOGIN regex tester (regex101.com): paste pattern in top bar, test string in middle pane; live matches highlight automatically.",
-      "skills": ["Pick flavor (PCRE/JS/Python) in left sidebar before testing."],
-      "pitfalls": ["Wait briefly for live match highlighting after pasting."]
+      "skills": [
+        "Pick flavor (PCRE/JS/Python) in left sidebar before testing."
+      ],
+      "pitfalls": [
+        "Wait briefly for live match highlighting after pasting."
+      ]
     },
     {
       "app_match": "CyberChef",
       "tip": "NO-LOGIN data encoder/decoder (gchq.github.io/CyberChef): search operation on left, drag/double-click to Recipe, paste Input top-right.",
-      "skills": ["Use Magic operation to auto-detect encodings."],
-      "pitfalls": ["Double-clicking an operation adds it cleanly without fragile drags."]
+      "skills": [
+        "Use Magic operation to auto-detect encodings."
+      ],
+      "pitfalls": [
+        "Double-clicking an operation adds it cleanly without fragile drags."
+      ]
     },
     {
       "app_match": "Desmos",
       "tip": "NO-LOGIN graphing calculator (desmos.com/calculator): click expression box, type equations like y=x^2, Enter adds new row.",
-      "skills": ["Use caret ^ and slash /; graph updates live."],
-      "pitfalls": ["Graph canvas has no UIA labels; inspect with Vision if needed."]
+      "skills": [
+        "Use caret ^ and slash /; graph updates live."
+      ],
+      "pitfalls": [
+        "Graph canvas has no UIA labels; inspect with Vision if needed."
+      ]
     },
     {
       "app_match": "Google Sheets",
       "tip": "Web spreadsheet (LOGIN REQUIRED): use Name Box (left of formula bar) to jump cells, Tab/Enter move, Ctrl+/ opens shortcut list.",
-      "skills": ["Prefer File > Import CSV using <helper kind=\"csv\"> for big tables."],
-      "pitfalls": ["Pause with ask-human if Google Sign-In appears."]
+      "skills": [
+        "Prefer File > Import CSV using <helper kind=\"csv\"> for big tables."
+      ],
+      "pitfalls": [
+        "Pause with ask-human if Google Sign-In appears."
+      ]
     },
     {
       "app_match": "Google Docs",
       "tip": "Web document editor (LOGIN REQUIRED): Ctrl+K link, Ctrl+F find, Ctrl+Alt+M comment, Alt+/ searches any menu command.",
-      "skills": ["Use Alt+/ command search instead of hunting Ribbon menus."],
-      "pitfalls": ["Canvas-rendered body text has sparse UIA; pause if login appears."]
+      "skills": [
+        "Use Alt+/ command search instead of hunting Ribbon menus."
+      ],
+      "pitfalls": [
+        "Canvas-rendered body text has sparse UIA; pause if login appears."
+      ]
     },
     {
       "app_match": "GitHub",
       "tip": "Web code platform: press / or Ctrl+K to search/command, T opens file finder in repos, G then I goes to Issues (login needed to write).",
-      "skills": ["Public repos are readable without login."],
-      "pitfalls": ["Pause with ask-human for Sign-In/2FA when editing or pushing."]
+      "skills": [
+        "Public repos are readable without login."
+      ],
+      "pitfalls": [
+        "Pause with ask-human for Sign-In/2FA when editing or pushing."
+      ]
     },
     {
       "app_match": "PayPal",
       "tip": "SENSITIVE FINANCIAL SITE (HUMAN PERMISSION REQUIRED): pause with ask-human for sign-in, 2FA, CAPTCHA, payments, transfers, or account changes.",
-      "skills": ["Read-only navigation only after user signs in and approves."],
-      "pitfalls": ["NEVER enter credentials or card details, NEVER auto-screenshot, NEVER click Pay/Send without explicit human approval."]
+      "skills": [
+        "Read-only navigation only after user signs in and approves."
+      ],
+      "pitfalls": [
+        "NEVER enter credentials or card details, NEVER auto-screenshot, NEVER click Pay/Send without explicit human approval."
+      ]
     },
     {
       "app_match": "Stripe",
       "tip": "SENSITIVE FINANCIAL SITE (HUMAN PERMISSION REQUIRED): pause with ask-human for sign-in, 2FA, keys, payouts, refunds, or live-mode toggles.",
-      "skills": ["Prefer Test mode when inspecting dashboard UI."],
-      "pitfalls": ["NEVER copy, expose, or save access tokens or bank details."]
+      "skills": [
+        "Prefer Test mode when inspecting dashboard UI."
+      ],
+      "pitfalls": [
+        "NEVER copy, expose, or save access tokens or bank details."
+      ]
     },
     {
       "app_match": "Wealthsimple",
       "tip": "SENSITIVE BROKERAGE/TAX SITE (HUMAN PERMISSION REQUIRED): pause with ask-human for sign-in, 2FA, trades, deposits, or withdrawals.",
-      "skills": ["Stop before any Buy/Sell/Transfer confirmation."],
-      "pitfalls": ["NEVER store balances, account IDs, or submit financial orders automatically."]
+      "skills": [
+        "Stop before any Buy/Sell/Transfer confirmation."
+      ],
+      "pitfalls": [
+        "NEVER store balances, account IDs, or submit financial orders automatically."
+      ]
     },
     {
       "app_match": "Coinbase",
       "tip": "SENSITIVE CRYPTO SITE (HUMAN PERMISSION REQUIRED): pause with ask-human for sign-in, 2FA, recovery phrases, trades, or wallet sends.",
-      "skills": ["Only navigate read-only screens after human approval."],
-      "pitfalls": ["NEVER touch wallet recovery words, signing keys, or send confirmations."]
+      "skills": [
+        "Only navigate read-only screens after human approval."
+      ],
+      "pitfalls": [
+        "NEVER touch wallet recovery words, signing keys, or send confirmations."
+      ]
     },
     {
       "app_match": "TurboTax",
       "tip": "SENSITIVE TAX SITE (HUMAN PERMISSION REQUIRED): pause with ask-human for sign-in, tax ID numbers, income docs, bank info, and final filing.",
-      "skills": ["Let the human complete sensitive fields and click Resume."],
-      "pitfalls": ["NEVER save tax IDs or submit returns automatically."]
+      "skills": [
+        "Let the human complete sensitive fields and click Resume."
+      ],
+      "pitfalls": [
+        "NEVER save tax IDs or submit returns automatically."
+      ]
     },
     {
       "app_match": "MyChart",
       "tip": "SENSITIVE HEALTHCARE PORTAL (HUMAN PERMISSION REQUIRED): pause with ask-human for sign-in, 2FA, medical records, and message sends.",
-      "skills": ["Keep all health details private and out of hints/logs."],
-      "pitfalls": ["NEVER screenshot or cache personal medical information."]
+      "skills": [
+        "Keep all health details private and out of hints/logs."
+      ],
+      "pitfalls": [
+        "NEVER screenshot or cache personal medical information."
+      ]
     },
     {
       "app_match": "Gmail",
       "tip": "PERSONAL EMAIL (SIGN-IN & APPROVAL REQUIRED): J/K move, / search, E archive. Always pause with ask-human before Sign-In, deleting, or clicking Send.",
-      "skills": ["Stage drafts cleanly so the human reviews and clicks Send."],
-      "pitfalls": ["NEVER read/save private emails into hints or send emails automatically."]
+      "skills": [
+        "Stage drafts cleanly so the human reviews and clicks Send."
+      ],
+      "pitfalls": [
+        "NEVER read/save private emails into hints or send emails automatically."
+      ]
     },
     {
       "app_match": "Outlook",
       "tip": "PERSONAL/WORK EMAIL (SIGN-IN & APPROVAL REQUIRED): Ctrl+E search, Ctrl+N new draft. Pause with ask-human for sign-in, 2FA, deletes, or Send.",
-      "skills": ["Stage drafts cleanly for human review instead of auto-sending."],
-      "pitfalls": ["NEVER cache email content, addresses, or credentials into hints."]
+      "skills": [
+        "Stage drafts cleanly for human review instead of auto-sending."
+      ],
+      "pitfalls": [
+        "NEVER cache email content, addresses, or credentials into hints."
+      ]
     },
     {
       "app_match": "wide.video",
       "tip": "NO-LOGIN client-side video editor (wide.video): Open Temporary Project, Import Files [Ctrl+I], then Add New Clip > select media > Create Clip From Media.",
-      "skills": ["Recipe: click \"Import Files [Ctrl+I]\" -> paste <input> -> press enter -> click \"Add New Clip\" -> click \"Create Clip From Media\""],
-      "pitfalls": ["HTML5 drag-drop from media panel fails — always use Add New Clip > Create Clip From Media! Dismiss Resize Scene prompt after first image clip."]
+      "skills": [
+        "Recipe: click \"Import Files [Ctrl+I]\" -> paste <input> -> press enter -> click \"Add New Clip\" -> click \"Create Clip From Media\""
+      ],
+      "pitfalls": [
+        "HTML5 drag-drop from media panel fails \u2014 always use Add New Clip > Create Clip From Media! Dismiss Resize Scene prompt after first image clip."
+      ]
+    },
+    {
+      "app_match": "Paint",
+      "tip": "Frame drawings within the visible white canvas area (keep strokes 16px inside right/bottom edges to avoid resize handles). To resize the canvas intentionally, use Ctrl+E (Resize dialog).",
+      "skills": [
+        "Use Ctrl+E to set exact canvas dimensions before drawing when a custom aspect ratio is needed."
+      ],
+      "pitfalls": [
+        "Edge-to-edge drags can accidentally grab Paint's right/bottom white resize handles and shrink the canvas; if canvas shrinks unexpectedly during drawing, undo (Ctrl+Z) before Phase 2."
+      ]
     }
   ]
 }
