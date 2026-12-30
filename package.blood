@@ -31,6 +31,7 @@ Package {
                 "native/win32_media.c",
                 "native/win32_ocr.c",
                 "native/win32_record.c",
+                "native/win32_ghost.c",
             ]
             libs: [
                 "user32",

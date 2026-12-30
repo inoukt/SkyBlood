@@ -117,7 +117,22 @@ int64_t sb_win_cursor_pos(void) {
 
 static HWND active_target_hwnd(void);
 
+extern int32_t  sb_win_ghost_active(void);
+extern int32_t  sb_ghost_open_app(const uint8_t *ptr, uint64_t len);
+extern uint64_t sb_ghost_active_window(uint8_t *buf, uint64_t cap);
+extern uint64_t sb_ghost_list_windows(uint8_t *buf, uint64_t cap);
+extern uint64_t sb_ghost_ui_snapshot(uint8_t *buf, uint64_t cap);
+extern int32_t  sb_ghost_click(int32_t x, int32_t y, int32_t btn, int32_t count);
+extern int32_t  sb_ghost_click_element(int32_t id, int32_t btn, int32_t count);
+extern int32_t  sb_ghost_click_label(const uint8_t *ptr, uint64_t len);
+extern int32_t  sb_ghost_drag(int32_t x1, int32_t y1, int32_t x2, int32_t y2, int32_t steps);
+extern int32_t  sb_ghost_type(const uint8_t *ptr, uint64_t len);
+extern int32_t  sb_ghost_key(const uint8_t *ptr, uint64_t len);
+extern int32_t  sb_ghost_focus(const uint8_t *ptr, uint64_t len);
+extern uint64_t sb_ghost_visual_hash(void);
+
 uint64_t sb_win_active_window(uint8_t *buf, uint64_t cap) {
+    if (sb_win_ghost_active()) return sb_ghost_active_window(buf, cap);
     if (!buf || cap == 0) return 0;
     HWND hwnd = active_target_hwnd();
     if (!hwnd) return 0;
@@ -418,6 +433,7 @@ int32_t sb_win_set_lock(int32_t lock_on) {
 }
 
 int32_t sb_win_focus_window(const uint8_t *query_ptr, uint64_t query_len) {
+    if (sb_win_ghost_active()) return sb_ghost_focus(query_ptr, query_len);
     wchar_t wq[256];
     if (utf8_to_wide_buf(query_ptr, (size_t)query_len, wq, 256) <= 0) return -1;
     HWND hwnd = find_window_by_query(wq);
@@ -518,6 +534,7 @@ static BOOL CALLBACK enum_list_windows(HWND hwnd, LPARAM lp) {
 }
 
 uint64_t sb_win_list_windows(uint8_t *buf, uint64_t cap) {
+    if (sb_win_ghost_active()) return sb_ghost_list_windows(buf, cap);
     if (!buf || cap < 32) return 0;
     ListWinCtx ctx;
     ctx.buf = buf;
@@ -531,6 +548,7 @@ uint64_t sb_win_list_windows(uint8_t *buf, uint64_t cap) {
 }
 
 int32_t sb_win_open_app(const uint8_t *name_ptr, uint64_t name_len) {
+    if (sb_win_ghost_active()) return sb_ghost_open_app(name_ptr, name_len);
     wchar_t wname[512];
     if (utf8_to_wide_buf(name_ptr, (size_t)name_len, wname, 512) <= 0) return -1;
     if (sb_win_is_locked()) {
@@ -727,6 +745,7 @@ static void clamp_canvas_point(int32_t *x, int32_t *y) {
 }
 
 int32_t sb_win_drag(int32_t x1, int32_t y1, int32_t x2, int32_t y2, int32_t steps) {
+    if (sb_win_ghost_active()) return sb_ghost_drag(x1, y1, x2, y2, steps);
     if (steps < 4) steps = 4;
     if (steps > 80) steps = 80;
     if (sb_win_esc_down() || sb_win_soft_stop()) return -99;
@@ -1016,6 +1035,7 @@ int32_t sb_win_poly_str(const uint8_t *ptr, uint64_t len) {
 }
 
 int32_t sb_win_click(int32_t x, int32_t y, int32_t button, int32_t count) {
+    if (sb_win_ghost_active()) return sb_ghost_click(x, y, button, count);
     if (sb_win_esc_down() || sb_win_soft_stop()) return -99;
     ensure_target_focused();
     if (sb_gui_check_pause() < 0) return -99;
@@ -1096,6 +1116,7 @@ static BOOL open_clipboard_retry(void) {
 }
 
 int32_t sb_win_paste_text(const uint8_t *utf8_ptr, uint64_t utf8_len) {
+    if (sb_win_ghost_active()) return sb_ghost_type(utf8_ptr, utf8_len);
     if (!utf8_ptr || utf8_len == 0) return 0;
     if (sb_win_esc_down()) return -99;
     ensure_target_focused();
@@ -1305,6 +1326,7 @@ static const char *detect_window_runtime(HWND hwnd) {
 }
 
 int32_t sb_win_type_text(const uint8_t *utf8_ptr, uint64_t utf8_len) {
+    if (sb_win_ghost_active()) return sb_ghost_type(utf8_ptr, utf8_len);
     if (!utf8_ptr || utf8_len == 0) return 0;
     ensure_target_focused();
     int legacy_term = is_legacy_terminal_hwnd(GetForegroundWindow());
@@ -1442,6 +1464,7 @@ static WORD token_to_vk(const char *tok) {
 }
 
 int32_t sb_win_press_combo(const uint8_t *combo_ptr, uint64_t combo_len) {
+    if (sb_win_ghost_active()) return sb_ghost_key(combo_ptr, combo_len);
     if (!combo_ptr || combo_len == 0 || combo_len >= 128) return -1;
     ensure_target_focused();
     char buf[128];
@@ -1843,6 +1866,7 @@ static int same_process_hwnd(HWND a, HWND b) {
 }
 
 int32_t sb_win_click_label(const uint8_t *label_ptr, uint64_t label_len) {
+    if (sb_win_ghost_active()) return sb_ghost_click_label(label_ptr, label_len);
     wchar_t wlabel[256];
     if (utf8_to_wide_buf(label_ptr, (size_t)label_len, wlabel, 256) <= 0) return -1;
     HWND hwnd = active_target_hwnd();
@@ -2205,6 +2229,7 @@ static int detect_inner_content_rect(RECT pane, RECT *out_rect) {
 }
 
 uint64_t sb_win_window_visual_hash(void) {
+    if (sb_win_ghost_active()) return sb_ghost_visual_hash();
     HWND hwnd = active_target_hwnd();
     if (!hwnd || is_skyblood_window(hwnd)) return 0;
     RECT wr = {0, 0, 0, 0};
@@ -2348,6 +2373,7 @@ static int try_uia_invoke_element(HWND hwnd, const wchar_t *name, int target_cx,
 }
 
 int32_t sb_win_click_element(int32_t id, int32_t button, int32_t count) {
+    if (sb_win_ghost_active()) return sb_ghost_click_element(id, button, count);
     if (id < 1 || id > g_snap_elem_count) return -1;
     /* Safety check: refuse stale element click if a different app took focus (allow same-PID ribbon popups). */
     HWND fg = GetForegroundWindow();
@@ -2589,6 +2615,7 @@ static void emit_detected_color_swatches(RECT pr, uint8_t *buf, uint64_t cap, ui
 }
 
 uint64_t sb_win_ui_snapshot(uint8_t *buf, uint64_t cap) {
+    if (sb_win_ghost_active()) return sb_ghost_ui_snapshot(buf, cap);
     if (!buf || cap < 64) return 0;
     uint64_t pos = 0;
     buf[0] = '\0';

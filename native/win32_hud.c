@@ -36,6 +36,7 @@
 /* Shared atomic control state (owned here, read by win32_bridge.c / win32_gui.c / win32_svg.c) */
 extern volatile LONG g_sb_stop_flag;
 extern volatile LONG g_sb_pause_flag;
+extern int32_t sb_win_ghost_active(void);
 
 volatile LONG g_sb_soft_stop_flag    = 0;
 volatile LONG g_sb_stop_reason       = 0; /* 0=none, 1=K kill, 2=Q soft-stop, 3=mouse, 4=Esc/Stop */
@@ -147,7 +148,7 @@ static int point_in_owner_window(POINT pt) {
 }
 
 static LRESULT CALLBACK sb_ll_mouse_proc(int code, WPARAM wp, LPARAM lp) {
-    if (code == HC_ACTION && InterlockedCompareExchange(&g_hooks_armed, 0, 0) != 0) {
+    if (code == HC_ACTION && InterlockedCompareExchange(&g_hooks_armed, 0, 0) != 0 && !sb_win_ghost_active()) {
         /* Strictly IGNORE mouse moves/hover — only yield on intentional left/right click! */
         if (wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN) {
             const MSLLHOOKSTRUCT *ms = (const MSLLHOOKSTRUCT *)lp;
@@ -203,8 +204,9 @@ static LRESULT CALLBACK sb_ll_kb_proc(int code, WPARAM wp, LPARAM lp) {
                         return 1;
                     }
                 }
-                /* Any other intentional key press yields immediately (never swallowed!). */
-                if (!is_modifier_or_ignore_vk(vk)) {
+                /* Any other intentional key press yields immediately (never swallowed!),
+                   except in Ghost Desktop mode where user is free to type on their main desktop! */
+                if (!is_modifier_or_ignore_vk(vk) && !sb_win_ghost_active()) {
                     sb_hud_trigger_auto_pause(2);
                 }
             }

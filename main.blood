@@ -17,6 +17,7 @@ fn print_help() needs { std.sys.Stdio } {
     print_out("  skyblood windows\n")
     print_out("  skyblood inspect\n")
     print_out("  skyblood ocr\n")
+    print_out("  skyblood ghost-demo\n")
     print_out("  skyblood hints\n")
     print_out("  skyblood learn <App Name>\n")
     print_out("  skyblood capture [output.bmp]\n")
@@ -34,6 +35,7 @@ fn print_help() needs { std.sys.Stdio } {
     print_out("  /lock | /unlock           lock/unlock targeting to the current window\n")
     print_out("  /ocr                      run 0-token offline Windows OCR on active window\n")
     print_out("  /record                   toggle Teach-by-Demo workflow recorder (0 tokens)\n")
+    print_out("  /ghost <on|off>           toggle parallel background Ghost Desktop + live Portal\n")
     print_out("  /capture [path.bmp]       save downscaled desktop screenshot\n")
     print_out("  /windows                  list visible open windows (state + size)\n")
     print_out("  /inspect                  dump live UI Automation text tree (no screenshot)\n")
@@ -738,6 +740,17 @@ fn run_chat(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, us
                     print_out("Learned recipe for \"$app_t\" (saved=$saved):\n  $rec_l\n")
                 }
             }
+        } else if line.starts_with("/ghost ") || line == "/ghost" {
+            let arg = if line.len() > 7u64 { std.text.ascii_lower_str(line[7u64..line.len()].trim()) } else { "" }
+            let want = if arg == "off" || arg == "0" || arg == "false" { false } else if arg == "on" || arg == "1" || arg == "true" { true } else { !win_ghost_active() }
+            let rc = win_ghost_set(want)
+            if want && rc > 0i32 {
+                print_out("Ghost Desktop ON — parallel background Windows desktop + live Portal active!\n")
+            } else if !want {
+                print_out("Ghost Desktop OFF — returned to main desktop.\n")
+            } else {
+                print_out("Failed to start Ghost Desktop (rc=$rc).\n")
+            }
         } else if line.starts_with("/nologin ") {
             let arg = std.text.ascii_lower_str(line[9u64..line.len()].trim())
             if arg == "on" || arg == "true" || arg == "1" {
@@ -834,6 +847,42 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
             return 1u8
         }
         print_out("$out")
+        return 0u8
+    }
+    if cmd == "ghost-demo" {
+        print_out("Starting SkyBlood Ghost Desktop + Live PiP Portal (0 tokens, your real mouse stays 100% free!)...\n")
+        if win_ghost_set(true) <= 0i32 {
+            print_out("Failed to initialize Ghost Desktop.\n")
+            return 1u8
+        }
+        print_out("  1) Launching Notepad invisibly on Ghost Desktop...\n")
+        win_open_app("notepad")
+        Win32Bridge.sleep_ms(500i32)
+        win_type_text("Hello from SkyBlood Ghost Desktop!\nRunning in parallel with ZERO VM, ZERO Docker, and ZERO mouse hijacking!\n")
+        Win32Bridge.sleep_ms(1800i32)
+        print_out("  2) Launching MS Paint invisibly on Ghost Desktop & drawing a live parallel star...\n")
+        win_open_app("paint")
+        Win32Bridge.sleep_ms(700i32)
+        let snap = win_ui_snapshot()
+        print_out("$snap\n")
+        let parsed = parse_snapshot(snap)
+        match parsed.content_rect {
+            .Some(cr) => {
+                let cx = ((cr.left + cr.right) / 2i64).to_i32()
+                let cy = ((cr.top + cr.bottom) / 2i64).to_i32()
+                let r = 130i32
+                Win32Bridge.drag_xy(cx, cy - r, cx + 80i32, cy + r, 18i32)
+                Win32Bridge.drag_xy(cx + 80i32, cy + r, cx - r, cy - 35i32, 18i32)
+                Win32Bridge.drag_xy(cx - r, cy - 35i32, cx + r, cy - 35i32, 18i32)
+                Win32Bridge.drag_xy(cx + r, cy - 35i32, cx - 80i32, cy + r, 18i32)
+                Win32Bridge.drag_xy(cx - 80i32, cy + r, cx, cy - r, 18i32)
+            },
+            .None => {},
+        }
+        print_out("  3) Holding Ghost Portal open for 5s so you can watch it (move your real mouse freely!)...\n")
+        Win32Bridge.sleep_ms(5000i32)
+        win_ghost_set(false)
+        print_out("Ghost Desktop closed cleanly.\n")
         return 0u8
     }
     if cmd == "hints" {

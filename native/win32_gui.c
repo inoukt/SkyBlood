@@ -56,6 +56,7 @@
 #define ID_TOOLS         128
 #define ID_LOCK          129
 #define ID_RECORD        130
+#define ID_GHOST         131
 
 #define MENU_BACKEND_BASE 2000
 #define MENU_MODE_BASE    2100
@@ -92,6 +93,9 @@ extern int32_t sb_win_record_is_active(void);
 extern int32_t sb_win_record_step_count(void);
 extern uint64_t sb_win_record_stop(uint8_t *buf, uint64_t cap);
 extern void sb_ocr_shutdown(void);
+extern int32_t sb_win_ghost_set(int32_t enable);
+extern int32_t sb_win_ghost_active(void);
+extern void sb_ghost_shutdown(void);
 extern void sb_hud_set_owner(HWND owner, HWND input_edit);
 extern void sb_hud_set_active(int active);
 extern int  sb_hud_tick(void);
@@ -238,6 +242,7 @@ static HWND g_phone = NULL;
 static int  g_phone_on = 0;
 static HWND g_lock = NULL;
 static HWND g_record = NULL;
+static HWND g_ghost = NULL;
 
 /* Remote companion state (protected by g_cs) */
 static volatile LONG g_last_turn_remote = 0;
@@ -665,11 +670,12 @@ static void layout_controls(int cw, int ch) {
     int tb_y = bar_y + (bar_h - tb_h) / 2;
     int tgap = 6;
     int tx = g_rc_toolbar.left + 10;
-    MoveWindow(g_vision,  tx, tb_y, 102, tb_h, TRUE); tx += 102 + tgap;
-    MoveWindow(g_persist, tx, tb_y, 108, tb_h, TRUE); tx += 108 + tgap;
-    MoveWindow(g_nologin, tx, tb_y, 104, tb_h, TRUE); tx += 104 + tgap;
-    MoveWindow(g_phone,   tx, tb_y, 70,  tb_h, TRUE); tx += 70 + tgap;
-    MoveWindow(g_lock,    tx, tb_y, 98,  tb_h, TRUE);
+    MoveWindow(g_vision,  tx, tb_y, 98,  tb_h, TRUE); tx += 98  + tgap;
+    MoveWindow(g_persist, tx, tb_y, 102, tb_h, TRUE); tx += 102 + tgap;
+    MoveWindow(g_nologin, tx, tb_y, 100, tb_h, TRUE); tx += 100 + tgap;
+    MoveWindow(g_phone,   tx, tb_y, 64,  tb_h, TRUE); tx += 64  + tgap;
+    MoveWindow(g_lock,    tx, tb_y, 92,  tb_h, TRUE); tx += 92  + tgap;
+    MoveWindow(g_ghost,   tx, tb_y, 88,  tb_h, TRUE);
 
     int tr = g_rc_toolbar.right - 10;
     tr -= 58; MoveWindow(g_clear,  tr, tb_y, 58, tb_h, TRUE); tr -= tgap;
@@ -913,7 +919,7 @@ static void apply_mini_mode(int enable) {
 
     HWND full_only[] = {
         g_backend, g_mode, g_native, g_pin,
-        g_tools, g_clear, g_record, g_phone, g_lock, g_vision, g_nologin,
+        g_tools, g_clear, g_record, g_phone, g_lock, g_ghost, g_vision, g_nologin,
         g_log, g_voice_trigger, g_voice_tts
     };
 
@@ -2045,6 +2051,21 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                     has_dot = 1;
                     dot_col = n ? COL_ACCENT_HOV : COL_TEXT_MUTED;
                     wsprintfW(label, L"%s \x25BE", n ? L"Native" : L"Sim");
+                } else if (cid == ID_GHOST) {
+                    int gh = sb_win_ghost_active();
+                    if (gh) {
+                        bg = hovered ? RGB(26, 62, 114) : RGB(18, 46, 92);
+                        border = COL_CYAN;
+                        fg = RGB(224, 242, 254);
+                        has_dot = 1;
+                        dot_col = COL_CYAN;
+                        wcscpy_s(label, 64, L"Ghost: ON");
+                    } else {
+                        bg = pressed ? COL_BTN_DOWN : (hovered ? COL_BTN_HOV : RGB(20, 27, 40));
+                        border = hovered ? COL_CYAN : COL_BORDER_SOFT;
+                        fg = hovered ? COL_TEXT_HI : COL_TEXT_BODY;
+                        wcscpy_s(label, 64, L"Ghost");
+                    }
                 } else if (cid == ID_RECORD) {
                     int rec_on = sb_win_record_is_active();
                     if (rec_on) {
@@ -2715,6 +2736,24 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 sb_sound_play(g_voice_on ? SB_SND_MIC_ON : SB_SND_MIC_OFF);
                 return 0;
             }
+            if (id == ID_GHOST && code == BN_CLICKED) {
+                int was = sb_win_ghost_active();
+                int rc = sb_win_ghost_set(was ? 0 : 1);
+                EnterCriticalSection(&g_cs);
+                if (rc > 0) {
+                    wcscpy_s(g_status_text, 512, L"Ghost Desktop ON — parallel background Windows desktop + live Portal active (your mouse stays 100% free!)");
+                    sb_sound_play(SB_SND_MIC_ON);
+                } else if (was) {
+                    wcscpy_s(g_status_text, 512, L"Ghost Desktop OFF — back to main desktop");
+                    sb_sound_play(SB_SND_MIC_OFF);
+                } else {
+                    wcscpy_s(g_status_text, 512, L"Could not start Ghost Desktop (CreateDesktopW failed)");
+                }
+                LeaveCriticalSection(&g_cs);
+                if (g_ghost) InvalidateRect(g_ghost, NULL, FALSE);
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
             if (id == ID_RECORD && code == BN_CLICKED) {
                 if (!sb_win_record_is_active()) {
                     if (sb_win_record_start() > 0) {
@@ -2925,7 +2964,7 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 KillTimer(hwnd, TIMER_DONE);
                 sb_hud_set_active(1);
                 SetTimer(hwnd, TIMER_HUD, 60, NULL);
-                if (g_cur_native != 0 && g_cur_mode != 0) {
+                if (g_cur_native != 0 && g_cur_mode != 0 && !sb_win_ghost_active()) {
                     int gold = (InterlockedCompareExchange(&g_reasoning_active, 0, 0) != 0);
                     sb_cursor_set_state(1); /* Start in calm Sky-Blue waiting state until acting/thinking */
                     sb_cursor_set_active(1, gold);
@@ -2950,7 +2989,7 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 }
             } else {
                 if (now_busy) {
-                    if (g_cur_native != 0 && g_cur_mode != 0 && !IsIconic(hwnd)) {
+                    if (g_cur_native != 0 && g_cur_mode != 0 && !IsIconic(hwnd) && !sb_win_ghost_active()) {
                         g_auto_mini = 1;
                         apply_mini_mode(1);
                     }
@@ -3013,6 +3052,7 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             sb_voice_tts_cleanup();
             sb_win_record_stop(NULL, 0);
             sb_ocr_shutdown();
+            sb_ghost_shutdown();
             KillTimer(hwnd, TIMER_VOICE);
             KillTimer(hwnd, TIMER_DONE);
             KillTimer(hwnd, TIMER_CURSOR);
@@ -3176,6 +3216,7 @@ static DWORD WINAPI gui_thread_main(LPVOID param) {
     g_clear         = make_btn(g_hwnd, hinst, L"Clear", ID_CLEAR);
     g_phone         = make_btn(g_hwnd, hinst, L"Phone", ID_PHONE);
     g_lock          = make_btn(g_hwnd, hinst, L"Lock Target", ID_LOCK);
+    g_ghost         = make_btn(g_hwnd, hinst, L"Ghost", ID_GHOST);
     g_vision        = make_btn(g_hwnd, hinst, L"Vision: Off", ID_VISION);
     g_persist       = make_btn(g_hwnd, hinst, L"\x221E Persist: Off", ID_PERSIST);
     g_nologin       = make_btn(g_hwnd, hinst, L"No-Login: ON", ID_NOLOGIN);

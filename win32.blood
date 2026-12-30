@@ -33,6 +33,8 @@ pub extern service Win32Bridge {
     fn record_is_active() -> i32 = "sb_win_record_is_active"
     fn record_step_count() -> i32 = "sb_win_record_step_count"
     fn record_stop_raw(mut buf: [u8]) -> u64 = "sb_win_record_stop"
+    fn ghost_set(enable: i32) -> i32 = "sb_win_ghost_set"
+    fn ghost_active() -> i32 = "sb_win_ghost_active"
     fn open_app_raw(name: [u8]) -> i32 = "sb_win_open_app"
     fn move_xy(x: i32, y: i32) -> i32 = "sb_win_move"
     fn drag_xy(x1: i32, y1: i32, x2: i32, y2: i32, steps: i32) -> i32 = "sb_win_drag"
@@ -415,6 +417,14 @@ pub fn win_record_start() -> i32 needs { Win32Bridge } {
 
 pub fn win_record_is_active() -> bool needs { Win32Bridge } {
     Win32Bridge.record_is_active() != 0i32
+}
+
+pub fn win_ghost_set(enable: bool) -> i32 needs { Win32Bridge } {
+    Win32Bridge.ghost_set(if enable { 1i32 } else { 0i32 })
+}
+
+pub fn win_ghost_active() -> bool needs { Win32Bridge } {
+    Win32Bridge.ghost_active() != 0i32
 }
 
 pub fn win_record_stop() -> str needs { Win32Bridge } {
