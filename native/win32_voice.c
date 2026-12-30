@@ -690,7 +690,7 @@ void sb_voice_tts_cleanup(void) {
 static HANDLE g_smart_thread = NULL;
 static volatile LONG g_smart_running = 0;
 static volatile LONG g_smart_stop_req = 0;
-static int g_smart_prefer_gemini = 0;
+static int g_smart_mode = 0; /* 0=Auto (Whisper->Gemini), 1=Force Whisper, 2=Force Gemini Audio */
 static HWND g_smart_hwnd = NULL;
 
 static int voice_file_exists_w(const wchar_t *p) {
@@ -941,7 +941,8 @@ static DWORD WINAPI smart_voice_thread(LPVOID unused) {
         swprintf_s(wav_p, MAX_PATH, L"%s\\.sb_voice.wav", dir);
         if (write_pcm16_wav(wav_p, pcm, recorded, kRate) == 0) {
             wchar_t cli[MAX_PATH] = {0}, mod[MAX_PATH] = {0};
-            if (find_whisper_paths(cli, MAX_PATH, mod, MAX_PATH)) {
+            int use_wh = (g_smart_mode != 2) && find_whisper_paths(cli, MAX_PATH, mod, MAX_PATH);
+            if (use_wh) {
                 post_voice_str(hwnd, WM_SB_VOICE_PARTIAL, 0, L"Transcribing locally (Whisper EN/FR)...");
                 wchar_t txt[1024] = {0};
                 if (run_whisper_cli(cli, mod, wav_p, txt, 1024) == 0 && txt[0]) {
@@ -950,7 +951,7 @@ static DWORD WINAPI smart_voice_thread(LPVOID unused) {
                     post_voice_str(hwnd, WM_SB_VOICE_PARTIAL, 0, L"(No clear speech detected)");
                 }
                 DeleteFileW(wav_p);
-            } else if (g_smart_prefer_gemini) {
+            } else if (g_smart_mode == 2 || g_smart_mode == 0) {
                 wchar_t cmd_w[MAX_PATH + 32];
                 swprintf_s(cmd_w, MAX_PATH + 32, L"[VOICE_AUDIO] \"%s\"", wav_p);
                 post_voice_str(hwnd, WM_SB_VOICE_FINAL, 0, cmd_w);
@@ -965,10 +966,10 @@ static DWORD WINAPI smart_voice_thread(LPVOID unused) {
     return 0;
 }
 
-int sb_voice_smart_start(HWND hwnd, int prefer_gemini) {
+int sb_voice_smart_start(HWND hwnd, int mode) {
     if (InterlockedCompareExchange(&g_smart_running, 0, 0) != 0) return 0;
     g_smart_hwnd = hwnd;
-    g_smart_prefer_gemini = prefer_gemini ? 1 : 0;
+    g_smart_mode = mode;
     InterlockedExchange(&g_smart_stop_req, 0);
     InterlockedExchange(&g_smart_running, 1);
     g_smart_thread = CreateThread(NULL, 0, smart_voice_thread, NULL, 0, NULL);

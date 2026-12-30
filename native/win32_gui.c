@@ -58,6 +58,7 @@
 #define ID_RECORD        130
 #define ID_GHOST         131
 #define ID_UPDATE        132
+#define ID_VOICE_ENGINE  133
 
 #define MENU_BACKEND_BASE 2000
 #define MENU_MODE_BASE    2100
@@ -67,6 +68,7 @@
 #define MENU_VISION_BASE  2500
 #define MENU_MODEL_BASE   2700
 #define MENU_TOOLS_BASE   2800
+#define MENU_VENG_BASE    2900
 #define MENU_TRAY_SHOW    2600
 #define MENU_TRAY_MINI    2601
 #define MENU_TRAY_MIC     2602
@@ -241,6 +243,7 @@ static HWND g_pin = NULL;
 static HWND g_mini = NULL;
 static HWND g_mini_close = NULL;
 static HWND g_voice_toggle = NULL;
+static HWND g_voice_engine = NULL;
 static HWND g_voice_trigger = NULL;
 static HWND g_voice_tts = NULL;
 static HWND g_phone = NULL;
@@ -265,6 +268,7 @@ static int g_voice_on = 0;
 static int g_voice_smart = 0;       /* 1 when using WinMM waveIn (Local Whisper / Gemini Audio) */
 static int g_voice_ptt_guard = 0;   /* Push-to-Talk stays armed as Urgent Stop Guard while turn runs */
 static int g_voice_trigger_idx = 0; /* 0=Push-to-Talk, 1=Wake Word, 2=Continuous */
+static int g_voice_engine_idx = 0;  /* 0=Auto, 1=Whisper EN/FR, 2=Gemini Audio, 3=Windows SAPI */
 static int g_voice_tts_idx = 0;     /* 0=Off, 1=Brief, 2=Full */
 static int g_voice_tick = 0;
 static int g_voice_speaking = 0;
@@ -595,6 +599,25 @@ static void copy_text_to_clipboard(HWND hwnd, const char *utf8) {
     }
 }
 
+static const wchar_t *kVoiceEngines[4] = {
+    L"Auto  (Whisper -> Gemini -> SAPI)",
+    L"Whisper EN/FR  (Offline, 0 tok)",
+    L"Gemini Audio  (Direct EN/FR via agy)",
+    L"Windows SAPI  (Classic + STOP guard)"
+};
+
+static int resolve_active_voice_engine(void) {
+    /* Returns 1=Whisper, 2=Gemini Audio, 3=SAPI */
+    int has_wh = sb_voice_has_whisper();
+    int is_agy = (g_cur_backend == 0);
+    if (g_voice_engine_idx == 1) return has_wh ? 1 : (is_agy ? 2 : 3);
+    if (g_voice_engine_idx == 2) return is_agy ? 2 : (has_wh ? 1 : 3);
+    if (g_voice_engine_idx == 3) return 3;
+    if (has_wh) return 1;
+    if (is_agy) return 2;
+    return 3;
+}
+
 static void layout_controls(int cw, int ch) {
     if (!g_hwnd || cw <= 0 || ch <= 0) return;
 
@@ -730,6 +753,7 @@ static void layout_controls(int cw, int ch) {
     int vtrg_w = 122;
     int vmic_w = 112;
     int vrx = g_rc_voice_card.right - 10;
+    MoveWindow(g_voice_engine, g_rc_voice_card.left + 142, vby + 1, 122, vbh - 2, TRUE);
     vrx -= vtts_w; MoveWindow(g_voice_tts,     vrx, vby, vtts_w, vbh, TRUE); vrx -= gap;
     vrx -= vtrg_w; MoveWindow(g_voice_trigger, vrx, vby, vtrg_w, vbh, TRUE); vrx -= gap;
     vrx -= vmic_w; MoveWindow(g_voice_toggle,  vrx, vby, vmic_w, vbh, TRUE);
@@ -758,10 +782,9 @@ static void set_voice_preview(int enable) {
     int want = enable ? 1 : 0;
     if (want == g_voice_on) return;
     if (want) {
-        int has_wh = sb_voice_has_whisper();
-        int is_agy = (g_cur_backend == 0);
-        if (has_wh || is_agy) {
-            if (sb_voice_smart_start(g_hwnd, is_agy) != 0) {
+        int eng = resolve_active_voice_engine();
+        if (eng == 1 || eng == 2) {
+            if (sb_voice_smart_start(g_hwnd, eng) != 0) {
                 wcscpy_s(g_status_text, 512, L"Could not start Windows microphone (waveIn)");
                 InvalidateRect(g_hwnd, NULL, FALSE);
                 return;
@@ -773,7 +796,7 @@ static void set_voice_preview(int enable) {
             g_voice_live_text[0] = L'\0';
             g_voice_tick = 1;
             SetTimer(g_hwnd, TIMER_VOICE, 90, NULL);
-            wcscpy_s(g_status_text, 512, has_wh
+            wcscpy_s(g_status_text, 512, (eng == 1)
                 ? L"Mic listening (Local Whisper EN/FR, 0 tok) — speak, auto-stops on pause"
                 : L"Mic listening (Gemini Audio EN/FR) — speak, auto-stops on pause");
         } else {
@@ -956,7 +979,7 @@ static void apply_mini_mode(int enable) {
     HWND full_only[] = {
         g_backend, g_mode, g_native, g_pin,
         g_tools, g_update, g_clear, g_record, g_phone, g_lock, g_ghost, g_vision, g_nologin,
-        g_log, g_voice_trigger, g_voice_tts
+        g_log, g_voice_engine, g_voice_trigger, g_voice_tts
     };
 
     if (g_mini_mode) {
@@ -2215,35 +2238,16 @@ static void paint_window_chrome(HWND hwnd, HDC hdc, int cw, int ch) {
     SetTextColor(hdc, g_voice_on ? RGB(251, 207, 232) : COL_TEXT_HI);
     DrawTextW(hdc, L"Voice Mode", -1, &r_vtitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    /* Active Voice Engine badge inside Voice section */
-    int has_wh = sb_voice_has_whisper();
-    int is_agy_v = (g_cur_backend == 0);
-    RECT r_vbadge = { g_rc_voice_card.left + 144, vcy - 10, g_rc_voice_card.left + 252, vcy + 10 };
-    COLORREF vbg = g_voice_on ? COL_ROSE_DEEP : (has_wh ? RGB(14, 54, 42) : (is_agy_v ? RGB(18, 44, 76) : COL_VIOLET_DEEP));
-    COLORREF vbd = g_voice_on ? COL_ROSE : (has_wh ? COL_EMERALD : (is_agy_v ? RGB(56, 189, 248) : RGB(109, 86, 178)));
-    COLORREF vfg = g_voice_on ? RGB(252, 231, 243) : (has_wh ? RGB(110, 231, 183) : (is_agy_v ? RGB(125, 211, 252) : COL_VIOLET));
-    HBRUSH br_vb = CreateSolidBrush(vbg);
-    HPEN pen_vb = CreatePen(PS_SOLID, 1, vbd);
-    ob = SelectObject(hdc, br_vb);
-    op = SelectObject(hdc, pen_vb);
-    RoundRect(hdc, r_vbadge.left, r_vbadge.top, r_vbadge.right, r_vbadge.bottom, 10, 10);
-    SelectObject(hdc, ob);
-    SelectObject(hdc, op);
-    DeleteObject(br_vb);
-    DeleteObject(pen_vb);
-    SelectObject(hdc, g_font_small);
-    SetTextColor(hdc, vfg);
-    const wchar_t *idle_vbadge = has_wh ? L"Whisper EN/FR" : (is_agy_v ? L"Gemini Audio" : L"Local Mic");
-    DrawTextW(hdc, g_voice_on ? (g_voice_ptt_guard ? L"Stop Guard" : (sb_voice_is_urgent_level() ? L"Urgent!" : (g_voice_speaking ? L"Hearing..." : L"Listening"))) : idle_vbadge, -1, &r_vbadge, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
+    /* Subtitle beside clickable Voice Engine selector */
+    int eng_cur = resolve_active_voice_engine();
     if (cw >= 860) {
-        RECT r_vsub = { g_rc_voice_card.left + 264, g_rc_voice_card.top, g_rc_voice_card.right - 365, g_rc_voice_card.bottom };
+        RECT r_vsub = { g_rc_voice_card.left + 276, g_rc_voice_card.top, g_rc_voice_card.right - 365, g_rc_voice_card.bottom };
         SetTextColor(hdc, sb_voice_is_urgent_level() ? COL_AMBER : (g_voice_speaking ? RGB(244, 180, 214) : COL_TEXT_MUTED));
-        const wchar_t *vsub = has_wh
+        const wchar_t *vsub = (eng_cur == 1)
             ? L"Offline Local Whisper (0 tok)  \x00B7  auto-stops on pause"
-            : (is_agy_v
+            : ((eng_cur == 2)
                 ? L"Direct Gemini EN/FR voice  \x00B7  Tools -> Install Whisper (0 tok)"
-                : L"Windows SAPI fallback  \x00B7  Tools -> Install Whisper (57 MB EN/FR)");
+                : L"Windows SAPI + STOP/WAIT barge-in  \x00B7  click pill to switch");
         if (g_voice_on) {
             vsub = g_voice_live_text[0] ? g_voice_live_text
                 : (g_voice_smart ? L"Speak now (EN/FR)  \x00B7  auto-stops after 1s pause"
@@ -2381,7 +2385,7 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 BOOL is_busy = (InterlockedCompareExchange(&g_busy, 0, 0) != 0);
                 int cid = (int)dis->CtlID;
                 BOOL is_hdr = (!g_mini_mode && (cid == ID_BACKEND || cid == ID_MODE || cid == ID_NATIVE || cid == ID_PIN || cid == ID_MINI));
-                BOOL is_voice_row = (!g_mini_mode && (cid == ID_VOICE_TOGGLE || cid == ID_VOICE_TRIGGER || cid == ID_VOICE_TTS));
+                BOOL is_voice_row = (!g_mini_mode && (cid == ID_VOICE_TOGGLE || cid == ID_VOICE_ENGINE || cid == ID_VOICE_TRIGGER || cid == ID_VOICE_TTS));
                 BOOL is_primary = (cid == ID_SEND);
                 BOOL is_stop = (cid == ID_STOP);
                 BOOL is_pin_on = (cid == ID_PIN && InterlockedCompareExchange(&g_pinned, 0, 0) != 0);
@@ -2481,6 +2485,15 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                         dot_col = COL_VIOLET;
                         wcscpy_s(label, 64, g_mini_mode ? L"Mic" : L"Mic Off");
                     }
+                } else if (cid == ID_VOICE_ENGINE) {
+                    int eng = resolve_active_voice_engine();
+                    bg = (eng == 1) ? (hovered ? RGB(18, 72, 56) : RGB(14, 54, 42))
+                       : ((eng == 2) ? (hovered ? RGB(22, 58, 98) : RGB(18, 44, 76))
+                                     : (hovered ? RGB(52, 40, 88) : COL_VIOLET_DEEP));
+                    border = (eng == 1) ? COL_EMERALD : ((eng == 2) ? RGB(56, 189, 248) : RGB(109, 86, 178));
+                    fg = (eng == 1) ? RGB(110, 231, 183) : ((eng == 2) ? RGB(125, 211, 252) : COL_VIOLET);
+                    const wchar_t *enm = (eng == 1) ? L"Whisper EN/FR" : ((eng == 2) ? L"Gemini Audio" : L"Windows SAPI");
+                    wsprintfW(label, L"%s \x25BE", enm);
                 } else if (cid == ID_VOICE_TRIGGER) {
                     bg = pressed ? COL_BTN_DOWN : (hovered ? COL_BTN_HOV : RGB(26, 31, 50));
                     border = hovered ? RGB(92, 104, 146) : RGB(48, 56, 86);
@@ -3059,6 +3072,17 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 push_event(EVT_CHANGED);
                 return 0;
             }
+            if (id >= MENU_VENG_BASE && id < MENU_VENG_BASE + 4) {
+                int sel = id - MENU_VENG_BASE;
+                if (sel == 1 && !sb_voice_has_whisper()) {
+                    start_whisper_install();
+                }
+                g_voice_engine_idx = sel;
+                if (g_voice_on) set_voice_preview(0);
+                if (g_voice_engine) InvalidateRect(g_voice_engine, NULL, FALSE);
+                InvalidateRect(hwnd, &g_rc_voice_card, FALSE);
+                return 0;
+            }
             if (id >= MENU_VTRIG_BASE && id < MENU_VTRIG_BASE + 3) {
                 g_voice_trigger_idx = id - MENU_VTRIG_BASE;
                 if (g_voice_trigger) InvalidateRect(g_voice_trigger, NULL, FALSE);
@@ -3205,6 +3229,10 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             }
             if (id == ID_NATIVE && code == BN_CLICKED) {
                 show_selector_menu(g_native, kTargets, 2, (int)InterlockedCompareExchange(&g_cur_native, 0, 0), MENU_NATIVE_BASE);
+                return 0;
+            }
+            if (id == ID_VOICE_ENGINE && code == BN_CLICKED) {
+                show_selector_menu(g_voice_engine, kVoiceEngines, 4, g_voice_engine_idx, MENU_VENG_BASE);
                 return 0;
             }
             if (id == ID_VOICE_TRIGGER && code == BN_CLICKED) {
@@ -3710,6 +3738,7 @@ static DWORD WINAPI gui_thread_main(LPVOID param) {
     g_nologin       = make_btn(g_hwnd, hinst, L"No-Login: ON", ID_NOLOGIN);
 
     g_voice_toggle  = make_btn(g_hwnd, hinst, L"Mic Off", ID_VOICE_TOGGLE);
+    g_voice_engine  = make_btn(g_hwnd, hinst, L"Auto", ID_VOICE_ENGINE);
     g_voice_trigger = make_btn(g_hwnd, hinst, L"Push-to-Talk", ID_VOICE_TRIGGER);
     g_voice_tts     = make_btn(g_hwnd, hinst, L"TTS: Off", ID_VOICE_TTS);
 
