@@ -1363,6 +1363,249 @@ static void pick_line_style(const wchar_t *line, size_t len, COLORREF *out_col, 
     }
 }
 
+static volatile LONG g_updating = 0;
+
+static void gui_log_str(const char *s) {
+    if (s && s[0]) sb_gui_append_log((const uint8_t *)s, (uint64_t)strlen(s));
+}
+
+static DWORD WINAPI github_update_thread(LPVOID unused) {
+    (void)unused;
+    wchar_t exe_path[MAX_PATH] = {0}, exe_dir[MAX_PATH] = {0};
+    DWORD el = GetModuleFileNameW(NULL, exe_path, MAX_PATH);
+    if (el == 0 || el >= MAX_PATH) {
+        gui_log_str("\n[Update] Failed to locate SkyBlood executable path.\n");
+        InterlockedExchange(&g_updating, 0);
+        return 1;
+    }
+    wcscpy_s(exe_dir, MAX_PATH, exe_path);
+    wchar_t *sl = wcsrchr(exe_dir, L'\\');
+    if (sl) *sl = L'\0';
+
+    gui_log_str("\n[Update] Checking GitHub (inoukt/SkyBlood) for the latest build...\n");
+
+    wchar_t ps_path[MAX_PATH] = {0};
+    swprintf_s(ps_path, MAX_PATH, L"%s\\.sb_update_check.ps1", exe_dir);
+    HANDLE hf = CreateFileW(ps_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) {
+        gui_log_str("[Update] Could not create temporary update script.\n");
+        InterlockedExchange(&g_updating, 0);
+        return 1;
+    }
+    static const char kCheckPs[] =
+        "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12\r\n"
+        "$ErrorActionPreference = 'Stop'\r\n"
+        "$h = @{ 'User-Agent' = 'SkyBlood-Updater' }\r\n"
+        "try {\r\n"
+        "  $c = Invoke-RestMethod -Uri 'https://api.github.com/repos/inoukt/SkyBlood/commits/main' -Headers $h -TimeoutSec 15\r\n"
+        "  $sha = $c.sha.Substring(0, 7)\r\n"
+        "  $date = $c.commit.committer.date\r\n"
+        "  $msg = ($c.commit.message -split \"`n\")[0]\r\n"
+        "  Write-Output \"OK|$sha|$date|$msg\"\r\n"
+        "} catch {\r\n"
+        "  Write-Output \"ERR|$($_.Exception.Message)\"\r\n"
+        "  exit 1\r\n"
+        "}\r\n";
+    DWORD bw = 0;
+    WriteFile(hf, kCheckPs, (DWORD)(sizeof(kCheckPs) - 1), &bw, NULL);
+    CloseHandle(hf);
+
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa); sa.bInheritHandle = TRUE; sa.lpSecurityDescriptor = NULL;
+    HANDLE rpipe = NULL, wpipe = NULL;
+    CreatePipe(&rpipe, &wpipe, &sa, 0);
+    SetHandleInformation(rpipe, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si; PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si)); memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = wpipe;
+    si.hStdError  = wpipe;
+    wchar_t cmd[1024];
+    swprintf_s(cmd, 1024, L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%s\"", ps_path);
+    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, exe_dir, &si, &pi);
+    CloseHandle(wpipe);
+
+    char out_buf[1024] = {0};
+    DWORD total = 0;
+    if (ok) {
+        while (total + 1 < sizeof(out_buf)) {
+            DWORD nr = 0;
+            if (!ReadFile(rpipe, out_buf + total, (DWORD)(sizeof(out_buf) - 1 - total), &nr, NULL) || nr == 0) break;
+            total += nr;
+        }
+        WaitForSingleObject(pi.hProcess, 20000);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    }
+    CloseHandle(rpipe);
+    DeleteFileW(ps_path);
+    while (total > 0 && (out_buf[total - 1] == '\r' || out_buf[total - 1] == '\n' || out_buf[total - 1] == ' '))
+        out_buf[--total] = '\0';
+
+    if (!ok || strncmp(out_buf, "OK|", 3) != 0) {
+        char log[1200];
+        snprintf(log, sizeof(log), "[Update] Check failed: %s\n", out_buf[0] ? out_buf : "Could not reach GitHub");
+        gui_log_str(log);
+        InterlockedExchange(&g_updating, 0);
+        return 1;
+    }
+
+    char *p_sha = out_buf + 3;
+    char *p_date = strchr(p_sha, '|');
+    char *p_msg = p_date ? strchr(p_date + 1, '|') : NULL;
+    if (p_date) *p_date++ = '\0';
+    if (p_msg)  *p_msg++  = '\0';
+
+    char log_info[768];
+    snprintf(log_info, sizeof(log_info), "[Update] Latest commit on GitHub: %s (%s)\n         %s\n",
+             p_sha, p_date ? p_date : "", p_msg ? p_msg : "");
+    gui_log_str(log_info);
+
+    wchar_t wsha[32] = {0}, wdate[64] = {0}, wmsg[256] = {0}, prompt[768];
+    MultiByteToWideChar(CP_UTF8, 0, p_sha, -1, wsha, 32);
+    if (p_date) MultiByteToWideChar(CP_UTF8, 0, p_date, -1, wdate, 64);
+    if (p_msg)  MultiByteToWideChar(CP_UTF8, 0, p_msg,  -1, wmsg,  256);
+    swprintf_s(prompt, 768,
+        L"Update SkyBlood from GitHub?\n\n"
+        L"Latest commit: %s\n"
+        L"Date: %s\n"
+        L"Summary: %s\n\n"
+        L"Your app-hints.json, skyblood-prefs.json, and .ghost-browser profile will be kept.\n"
+        L"SkyBlood will download the new build, verify it, and restart automatically.",
+        wsha, wdate, wmsg);
+    if (MessageBoxW(g_hwnd, prompt, L"SkyBlood — Update from GitHub", MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) != IDYES) {
+        gui_log_str("[Update] Cancelled.\n");
+        InterlockedExchange(&g_updating, 0);
+        return 0;
+    }
+
+    gui_log_str("[Update] Downloading skyblood.exe, seed-hints.json, and README.md...\n");
+    swprintf_s(ps_path, MAX_PATH, L"%s\\.sb_update_dl.ps1", exe_dir);
+    hf = CreateFileW(ps_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) {
+        gui_log_str("[Update] Could not create download script.\n");
+        InterlockedExchange(&g_updating, 0);
+        return 1;
+    }
+    static const char kDlPs[] =
+        "param([string]$Dir)\r\n"
+        "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12\r\n"
+        "$ErrorActionPreference = 'Stop'\r\n"
+        "$base = 'https://raw.githubusercontent.com/inoukt/SkyBlood/main'\r\n"
+        "$exeNew = Join-Path $Dir 'skyblood.exe.new'\r\n"
+        "Invoke-WebRequest -Uri \"$base/skyblood.exe\" -OutFile $exeNew -UseBasicParsing -TimeoutSec 60\r\n"
+        "$fi = Get-Item $exeNew\r\n"
+        "if ($fi.Length -lt 500000) { Remove-Item $exeNew -Force; throw 'Downloaded exe is too small' }\r\n"
+        "$fs = [IO.File]::OpenRead($exeNew)\r\n"
+        "$b0 = $fs.ReadByte(); $b1 = $fs.ReadByte(); $fs.Close()\r\n"
+        "if ($b0 -ne 0x4D -or $b1 -ne 0x5A) { Remove-Item $exeNew -Force; throw 'Invalid PE header' }\r\n"
+        "try { Invoke-WebRequest -Uri \"$base/seed-hints.json\" -OutFile (Join-Path $Dir 'seed-hints.json.new') -UseBasicParsing -TimeoutSec 20 } catch {}\r\n"
+        "try { Invoke-WebRequest -Uri \"$base/README.md\" -OutFile (Join-Path $Dir 'README.md.new') -UseBasicParsing -TimeoutSec 20 } catch {}\r\n"
+        "Write-Output 'DL_OK'\r\n";
+    WriteFile(hf, kDlPs, (DWORD)(sizeof(kDlPs) - 1), &bw, NULL);
+    CloseHandle(hf);
+
+    rpipe = NULL; wpipe = NULL;
+    CreatePipe(&rpipe, &wpipe, &sa, 0);
+    SetHandleInformation(rpipe, HANDLE_FLAG_INHERIT, 0);
+    memset(&si, 0, sizeof(si)); memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = wpipe;
+    si.hStdError  = wpipe;
+    swprintf_s(cmd, 1024, L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%s\" -Dir \"%s\"", ps_path, exe_dir);
+    ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, exe_dir, &si, &pi);
+    CloseHandle(wpipe);
+
+    memset(out_buf, 0, sizeof(out_buf));
+    total = 0;
+    if (ok) {
+        while (total + 1 < sizeof(out_buf)) {
+            DWORD nr = 0;
+            if (!ReadFile(rpipe, out_buf + total, (DWORD)(sizeof(out_buf) - 1 - total), &nr, NULL) || nr == 0) break;
+            total += nr;
+        }
+        WaitForSingleObject(pi.hProcess, 70000);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    }
+    CloseHandle(rpipe);
+    DeleteFileW(ps_path);
+
+    if (!ok || strstr(out_buf, "DL_OK") == NULL) {
+        char log[1200];
+        snprintf(log, sizeof(log), "[Update] Download/verify failed: %s\n", out_buf[0] ? out_buf : "Unknown error");
+        gui_log_str(log);
+        InterlockedExchange(&g_updating, 0);
+        return 1;
+    }
+
+    gui_log_str("[Update] Verified PE header & size. Installing update and restarting...\n");
+    DWORD my_pid = GetCurrentProcessId();
+    wchar_t bat_path[MAX_PATH];
+    swprintf_s(bat_path, MAX_PATH, L"%s\\.sb_apply_update.cmd", exe_dir);
+    HANDLE bh = CreateFileW(bat_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (bh == INVALID_HANDLE_VALUE) {
+        gui_log_str("[Update] Could not create apply script.\n");
+        InterlockedExchange(&g_updating, 0);
+        return 1;
+    }
+    char dir_u8[MAX_PATH * 2] = {0};
+    WideCharToMultiByte(CP_ACP, 0, exe_dir, -1, dir_u8, (int)sizeof(dir_u8), NULL, NULL);
+    char bat[2048];
+    int bl = snprintf(bat, sizeof(bat),
+        "@echo off\r\n"
+        "setlocal\r\n"
+        "cd /d \"%s\"\r\n"
+        ":waitloop\r\n"
+        "tasklist /FI \"PID eq %lu\" 2>NUL | find \"%lu\" >NUL\r\n"
+        "if not errorlevel 1 (\r\n"
+        "  timeout /t 1 /nobreak >NUL\r\n"
+        "  goto waitloop\r\n"
+        ")\r\n"
+        "if exist skyblood.exe.new (\r\n"
+        "  if exist skyblood.exe.bak del /f /q skyblood.exe.bak >NUL 2>&1\r\n"
+        "  move /y skyblood.exe skyblood.exe.bak >NUL 2>&1\r\n"
+        "  move /y skyblood.exe.new skyblood.exe >NUL 2>&1\r\n"
+        ")\r\n"
+        "if exist seed-hints.json.new move /y seed-hints.json.new seed-hints.json >NUL 2>&1\r\n"
+        "if exist README.md.new move /y README.md.new README.md >NUL 2>&1\r\n"
+        "start \"\" \"%s\\skyblood.exe\" gui\r\n"
+        "del /f /q \"%%~f0\" >NUL 2>&1\r\n",
+        dir_u8, (unsigned long)my_pid, (unsigned long)my_pid, dir_u8);
+    WriteFile(bh, bat, (DWORD)bl, &bw, NULL);
+    CloseHandle(bh);
+
+    STARTUPINFOW bsi; PROCESS_INFORMATION bpi;
+    memset(&bsi, 0, sizeof(bsi)); memset(&bpi, 0, sizeof(bpi));
+    bsi.cb = sizeof(bsi);
+    wchar_t bcmd[1024];
+    swprintf_s(bcmd, 1024, L"cmd.exe /c \"%s\"", bat_path);
+    if (CreateProcessW(NULL, bcmd, NULL, NULL, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS, NULL, exe_dir, &bsi, &bpi)) {
+        CloseHandle(bpi.hProcess);
+        CloseHandle(bpi.hThread);
+        Sleep(150);
+        if (g_hwnd) PostMessageW(g_hwnd, WM_COMMAND, MAKEWPARAM(MENU_TRAY_QUIT, 0), 0);
+    } else {
+        gui_log_str("[Update] Could not launch updater swap script.\n");
+        DeleteFileW(bat_path);
+        InterlockedExchange(&g_updating, 0);
+    }
+    return 0;
+}
+
+static void start_github_update(void) {
+    if (InterlockedCompareExchange(&g_updating, 1, 0) != 0) {
+        gui_log_str("\n[Update] Already checking/updating from GitHub...\n");
+        return;
+    }
+    HANDLE th = CreateThread(NULL, 0, github_update_thread, NULL, 0, NULL);
+    if (th) CloseHandle(th);
+    else InterlockedExchange(&g_updating, 0);
+}
+
 static void append_colored_log(const wchar_t *wtext) {
     if (!wtext || !g_log) return;
     if (!g_use_richedit) {
@@ -2618,7 +2861,7 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 }
                 return 0;
             }
-            if (id >= MENU_TOOLS_BASE && id < MENU_TOOLS_BASE + 6) {
+            if (id >= MENU_TOOLS_BASE && id < MENU_TOOLS_BASE + 7) {
                 int ti = id - MENU_TOOLS_BASE;
                 if (ti == 0) push_event(EVT_DOCTOR);
                 else if (ti == 1) push_event(EVT_INSPECT);
@@ -2626,6 +2869,7 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 else if (ti == 3) push_event(EVT_DEMO);
                 else if (ti == 4) push_event(EVT_CAPTURE);
                 else if (ti == 5) push_event(EVT_OCR);
+                else if (ti == 6) start_github_update();
                 return 0;
             }
             if (id == MENU_TRAY_SHOW) {
@@ -2884,9 +3128,10 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                     L"Cached App Hints",
                     L"Run Offline Demo",
                     L"Capture Desktop Screenshot",
-                    L"OCR Active Window  (0-Token Windows OCR)"
+                    L"OCR Active Window  (0-Token Windows OCR)",
+                    L"Update from GitHub  (Latest Build)"
                 };
-                show_selector_menu(g_tools, kToolsMenu, 6, -1, MENU_TOOLS_BASE);
+                show_selector_menu(g_tools, kToolsMenu, 7, -1, MENU_TOOLS_BASE);
             }
             else if (id == ID_CLEAR && code == BN_CLICKED) push_event(EVT_CLEAR);
             return 0;
