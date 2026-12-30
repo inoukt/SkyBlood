@@ -92,6 +92,7 @@ pub extern service Win32Bridge {
     fn gui_choice_timeout_raw(q: [u8], a: [u8], b: [u8], seconds: i32) -> i32 = "sb_gui_choice_timeout"
     fn prompt_cli_setup() -> i32 = "sb_win_prompt_cli_setup"
     fn run_cli_setup(kind: i32) -> i32 = "sb_win_run_cli_setup"
+    fn run_cmd_cancelable_raw(path: [u8], timeout_ms: i32) -> i32 = "sb_win_run_cmd_cancelable"
     fn gui_close() = "sb_gui_close"
 }
 
@@ -444,4 +445,9 @@ pub fn win_record_stop() -> str needs { Win32Bridge } {
 pub fn gui_pause_for_human(reason: str) -> i32 needs { Win32Bridge } {
     let b = std.bytes.of_str(reason)
     Win32Bridge.gui_pause_for_human_raw(b.view_of())
+}
+
+pub fn win_run_cmd_cancelable(path: str, timeout_ms: i32) -> i32 needs { Win32Bridge } {
+    let b = std.bytes.of_str(path)
+    Win32Bridge.run_cmd_cancelable_raw(b.view_of(), timeout_ms)
 }

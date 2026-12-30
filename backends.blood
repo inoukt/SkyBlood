@@ -470,6 +470,7 @@ fn call_codex(prompt: str, model: str, timeout_ns: u64) -> BackendReply needs { 
     }
     let out_file = temp_output_path()
     let prompt_file = "${out_file}.prompt.txt"
+    let json_file = "${out_file}.json.log"
     let run_file = "${out_file}.run.cmd"
     let tmp_base = env_or_empty("TEMP")
     let cx_cwd = std.path.join(if tmp_base.is_empty() { "." } else { tmp_base }, "skyblood_codex_cwd")
@@ -510,90 +511,80 @@ fn call_codex(prompt: str, model: str, timeout_ns: u64) -> BackendReply needs { 
             cx_line.push(" --model \"gpt-6-luna\" --effort \"low\" --service-tier \"fast\"")
         }
     }
-    cx_line.push(" --ignore-user-config --ignore-rules --no-read-memories --no-subagents --web-search disabled -c approval_policy=\"never\" --sandbox read-only --ephemeral --skip-git-repo-check --color never -o \"$out_file\" - < \"$prompt_file\"\r\n")
+    cx_line.push(" --ignore-user-config --ignore-rules --no-read-memories --no-subagents --web-search disabled -c approval_policy=\"never\" --sandbox read-only --ephemeral --skip-git-repo-check --color never -o \"$out_file\" - < \"$prompt_file\" > \"$json_file\" 2>&1\r\n")
     let wrote_rf = try {
         std.sys.Fs.write(run_file, std.bytes.of_str(cx_line))?
         true
     } catch {
         _ => false,
     }
-    let cmd = std.sys.command("cmd.exe")
-    std.sys.arg(mut cmd, "/d")
-    std.sys.arg(mut cmd, "/c")
-    std.sys.arg(mut cmd, run_file)
-    std.sys.timeout(mut cmd, timeout_ns)
-
-    try {
-        let out = run_with_null_stdin(cmd)?
-        if wrote_pf && fs_exists(prompt_file) {
-            try { std.sys.Fs.remove(prompt_file)? } catch { _ => {} }
-        }
-        if wrote_rf && fs_exists(run_file) {
-            try { std.sys.Fs.remove(run_file)? } catch { _ => {} }
-        }
-        let text = if fs_exists(out_file) {
-            let t = read_text_or_empty(out_file)
-            try { std.sys.Fs.remove(out_file)? } catch { _ => {} }
-            t
-        } else {
-            out.stdout
-        }
-        if out.timed_out {
-            return BackendReply {
-                kind: BackendKind.Codex,
-                ok: false,
-                raw_text: text,
-                error: "codex timed out",
-                elapsed_ms: out.elapsed_ms,
-            }
-        }
-        match out.status {
-            std.sys.Exit.Code { code } => {
-                if code != 0u8 {
-                    let raw_msg = if out.stderr.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() }
-                    let msg = pick_codex_error_line(raw_msg)
-                    return BackendReply {
-                        kind: BackendKind.Codex,
-                        ok: false,
-                        raw_text: text,
-                        error: "codex exit $code: $msg",
-                        elapsed_ms: out.elapsed_ms,
-                    }
-                }
-            },
-            _ => {
-                return BackendReply {
-                    kind: BackendKind.Codex,
-                    ok: false,
-                    raw_text: text,
-                    error: "codex terminated abnormally",
-                    elapsed_ms: out.elapsed_ms,
-                }
-            },
-        }
-        let cx_in = extract_json_u64(out.stdout, "\"input_tokens\":")
-        let cx_out = extract_json_u64(out.stdout, "\"output_tokens\":")
-        let cx_cache = extract_json_u64(out.stdout, "\"cached_input_tokens\":")
-        let cx_tot = cx_in + cx_out + cx_cache
-        BackendReply {
-            kind: BackendKind.Codex,
-            ok: true,
-            raw_text: text.trim(),
-            error: "",
-            elapsed_ms: out.elapsed_ms,
-            input_tokens: cx_in,
-            output_tokens: cx_out,
-            cached_tokens: cx_cache,
-            total_tokens: cx_tot,
-        }
-    } catch {
-        e => BackendReply {
+    let t0 = std.perf.now_ns()
+    let to_ms = (timeout_ns / 1_000_000u64).to_i32()
+    let rc = win_run_cmd_cancelable(run_file, if to_ms > 1000i32 { to_ms } else { 60000i32 })
+    let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    if wrote_pf && fs_exists(prompt_file) {
+        try { std.sys.Fs.remove(prompt_file)? } catch { _ => {} }
+    }
+    if wrote_rf && fs_exists(run_file) {
+        try { std.sys.Fs.remove(run_file)? } catch { _ => {} }
+    }
+    let raw_log = if fs_exists(json_file) {
+        let s = read_text_or_empty(json_file)
+        try { std.sys.Fs.remove(json_file)? } catch { _ => {} }
+        s
+    } else {
+        ""
+    }
+    let text = if fs_exists(out_file) {
+        let t = read_text_or_empty(out_file)
+        try { std.sys.Fs.remove(out_file)? } catch { _ => {} }
+        t
+    } else {
+        ""
+    }
+    if rc == -99i32 {
+        return BackendReply {
             kind: BackendKind.Codex,
             ok: false,
             raw_text: "",
-            error: "codex spawn failed: ${fmt_io_err(e)}",
-            elapsed_ms: 0u64,
-        },
+            error: "stopped by user",
+            elapsed_ms: elapsed_ms,
+        }
+    }
+    if rc == -98i32 {
+        let hint = pick_codex_error_line(raw_log)
+        return BackendReply {
+            kind: BackendKind.Codex,
+            ok: false,
+            raw_text: text,
+            error: if hint.is_empty() { "codex timed out (${elapsed_ms}ms)" } else { "codex timed out (${elapsed_ms}ms): $hint" },
+            elapsed_ms: elapsed_ms,
+        }
+    }
+    if rc != 0i32 {
+        let msg = pick_codex_error_line(raw_log)
+        return BackendReply {
+            kind: BackendKind.Codex,
+            ok: false,
+            raw_text: text,
+            error: "codex exit $rc: $msg",
+            elapsed_ms: elapsed_ms,
+        }
+    }
+    let cx_in = extract_json_u64(raw_log, "\"input_tokens\":")
+    let cx_out = extract_json_u64(raw_log, "\"output_tokens\":")
+    let cx_cache = extract_json_u64(raw_log, "\"cached_input_tokens\":")
+    let cx_tot = cx_in + cx_out + cx_cache
+    BackendReply {
+        kind: BackendKind.Codex,
+        ok: true,
+        raw_text: text.trim(),
+        error: "",
+        elapsed_ms: elapsed_ms,
+        input_tokens: cx_in,
+        output_tokens: cx_out,
+        cached_tokens: cx_cache,
+        total_tokens: cx_tot,
     }
 }
 

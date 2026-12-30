@@ -3284,3 +3284,63 @@ int32_t sb_win_run_cli_setup(int32_t kind) {
     CloseHandle(pi.hProcess);
     return 0;
 }
+
+/* Run a .cmd wrapper hidden inside a Windows Job Object with 50ms Esc/Stop/K cancellation
+   and zero pipe-buffer deadlocks (caller redirects output to files inside the .cmd).
+   Returns: child exit code (>=0), -99 if stopped by user, -98 if timed out, <0 on spawn error. */
+int32_t sb_win_run_cmd_cancelable(const uint8_t *path_ptr, uint64_t path_len, int32_t timeout_ms) {
+    if (!path_ptr || path_len == 0) return -1;
+    wchar_t wpath[MAX_PATH] = {0};
+    if (utf8_to_wide_buf(path_ptr, (size_t)path_len, wpath, MAX_PATH) <= 0) return -2;
+
+    wchar_t cmdline[MAX_PATH + 32];
+    swprintf_s(cmdline, MAX_PATH + 32, L"cmd.exe /d /c \"%s\"", wpath);
+
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    if (job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
+        memset(&jeli, 0, sizeof(jeli));
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+    }
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    if (!CreateProcessW(NULL, cmdline, NULL, NULL, FALSE,
+                        CREATE_NO_WINDOW | CREATE_SUSPENDED, NULL, NULL, &si, &pi)) {
+        if (job) CloseHandle(job);
+        return -3;
+    }
+    if (job) AssignProcessToJobObject(job, pi.hProcess);
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+
+    DWORD t0 = GetTickCount();
+    DWORD limit = (timeout_ms > 0) ? (DWORD)timeout_ms : 60000u;
+    int32_t res = 0;
+    while (1) {
+        DWORD w = WaitForSingleObject(pi.hProcess, 50);
+        if (w == WAIT_OBJECT_0) {
+            DWORD ec = 0;
+            GetExitCodeProcess(pi.hProcess, &ec);
+            res = (int32_t)ec;
+            break;
+        }
+        if (sb_win_esc_down() || sb_win_soft_stop()) {
+            TerminateProcess(pi.hProcess, 1);
+            res = -99;
+            break;
+        }
+        if ((GetTickCount() - t0) >= limit) {
+            TerminateProcess(pi.hProcess, 1);
+            res = -98;
+            break;
+        }
+    }
+    CloseHandle(pi.hProcess);
+    if (job) CloseHandle(job); /* KILL_ON_JOB_CLOSE guarantees codex.exe child is also terminated! */
+    return res;
+}
