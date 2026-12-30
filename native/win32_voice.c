@@ -1,10 +1,14 @@
+#define _CRT_SECURE_NO_WARNINGS
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
 #include <windows.h>
+#include <mmsystem.h>
 #include <sapi.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <wctype.h>
 
 /* Bridge hooks from win32_bridge.c / win32_gui.c */
@@ -672,4 +676,315 @@ void sb_voice_tts_cleanup(void) {
         CoUninitialize();
         g_tts_com_init = 0;
     }
+}
+
+/* ============================================================================
+   Smart PC Mic (WinMM waveIn 16kHz PCM WAV + Local whisper.cpp OR Gemini Audio)
+   - Uses WAVE_MAPPER (modern Windows default mic, no legacy SAPI mismatch).
+   - Streams live RMS level to g_voice_level (0..100).
+   - Auto-stops after ~1.1s of silence once speech is heard (or on manual stop).
+   - Priority: 1) Local whisper-cli (0 tokens, offline EN/FR, all backends)
+               2) Gemini Audio via agy read_file (0 MB install, EN/FR)
+   ============================================================================ */
+
+static HANDLE g_smart_thread = NULL;
+static volatile LONG g_smart_running = 0;
+static volatile LONG g_smart_stop_req = 0;
+static int g_smart_prefer_gemini = 0;
+static HWND g_smart_hwnd = NULL;
+
+static int voice_file_exists_w(const wchar_t *p) {
+    DWORD a = GetFileAttributesW(p);
+    return (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY));
+}
+
+static void voice_exe_dir_w(wchar_t *out, size_t cap) {
+    wchar_t ep[MAX_PATH] = {0};
+    DWORD el = GetModuleFileNameW(NULL, ep, MAX_PATH);
+    if (el > 0 && el < MAX_PATH) {
+        wchar_t *sl = wcsrchr(ep, L'\\');
+        if (sl) *sl = L'\0';
+        wcsncpy_s(out, cap, ep, _TRUNCATE);
+    } else {
+        wcsncpy_s(out, cap, L".", _TRUNCATE);
+    }
+}
+
+static int find_whisper_paths(wchar_t *cli_out, size_t cli_cap, wchar_t *mod_out, size_t mod_cap) {
+    wchar_t dir[MAX_PATH] = {0};
+    voice_exe_dir_w(dir, MAX_PATH);
+    static const wchar_t *kBins[] = { L"whisper\\whisper-cli.exe", L"whisper\\main.exe" };
+    static const wchar_t *kMods[] = {
+        L"whisper\\ggml-base-q5_1.bin",
+        L"whisper\\ggml-base.bin",
+        L"whisper\\ggml-tiny-q5_1.bin",
+        L"whisper\\ggml-tiny.bin",
+        L"whisper\\ggml-small-q5_1.bin"
+    };
+    int got_bin = 0, got_mod = 0;
+    for (int i = 0; i < 2; i++) {
+        wchar_t p[MAX_PATH];
+        swprintf_s(p, MAX_PATH, L"%s\\%s", dir, kBins[i]);
+        if (voice_file_exists_w(p)) {
+            if (cli_out && cli_cap) wcsncpy_s(cli_out, cli_cap, p, _TRUNCATE);
+            got_bin = 1;
+            break;
+        }
+    }
+    for (int i = 0; i < 5; i++) {
+        wchar_t p[MAX_PATH];
+        swprintf_s(p, MAX_PATH, L"%s\\%s", dir, kMods[i]);
+        if (voice_file_exists_w(p)) {
+            if (mod_out && mod_cap) wcsncpy_s(mod_out, mod_cap, p, _TRUNCATE);
+            got_mod = 1;
+            break;
+        }
+    }
+    return (got_bin && got_mod) ? 1 : 0;
+}
+
+int sb_voice_has_whisper(void) {
+    return find_whisper_paths(NULL, 0, NULL, 0);
+}
+
+static int write_pcm16_wav(const wchar_t *path, const int16_t *samples, size_t n_samples, uint32_t rate) {
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return -1;
+    uint32_t data_bytes = (uint32_t)(n_samples * 2);
+    uint32_t riff_size = 36u + data_bytes;
+    uint16_t fmt = 1, ch = 1, align = 2, bits = 16;
+    uint32_t fmt_sz = 16, byte_rate = rate * 2;
+    uint8_t hdr[44];
+    memcpy(hdr + 0, "RIFF", 4);
+    memcpy(hdr + 4, &riff_size, 4);
+    memcpy(hdr + 8, "WAVEfmt ", 8);
+    memcpy(hdr + 16, &fmt_sz, 4);
+    memcpy(hdr + 20, &fmt, 2);
+    memcpy(hdr + 22, &ch, 2);
+    memcpy(hdr + 24, &rate, 4);
+    memcpy(hdr + 28, &byte_rate, 4);
+    memcpy(hdr + 32, &align, 2);
+    memcpy(hdr + 34, &bits, 2);
+    memcpy(hdr + 36, "data", 4);
+    memcpy(hdr + 40, &data_bytes, 4);
+    DWORD bw = 0;
+    BOOL ok = WriteFile(f, hdr, 44, &bw, NULL);
+    if (ok && data_bytes > 0) ok = WriteFile(f, samples, data_bytes, &bw, NULL);
+    CloseHandle(f);
+    return ok ? 0 : -2;
+}
+
+static int run_whisper_cli(const wchar_t *cli, const wchar_t *mod, const wchar_t *wav, wchar_t *out_w, size_t out_cap) {
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa); sa.bInheritHandle = TRUE; sa.lpSecurityDescriptor = NULL;
+    HANDLE rp = NULL, wp = NULL;
+    if (!CreatePipe(&rp, &wp, &sa, 0)) return -1;
+    SetHandleInformation(rp, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si; PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si)); memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = wp;
+    si.hStdError  = NULL;
+
+    wchar_t cmd[1536];
+    swprintf_s(cmd, 1536, L"\"%s\" -m \"%s\" -f \"%s\" -l auto -nt --no-prints", cli, mod, wav);
+    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    CloseHandle(wp);
+    if (!ok) {
+        CloseHandle(rp);
+        return -2;
+    }
+
+    char buf[2048] = {0};
+    DWORD total = 0;
+    while (total + 1 < sizeof(buf)) {
+        DWORD nr = 0;
+        if (!ReadFile(rp, buf + total, (DWORD)(sizeof(buf) - 1 - total), &nr, NULL) || nr == 0) break;
+        total += nr;
+    }
+    WaitForSingleObject(pi.hProcess, 15000);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    CloseHandle(rp);
+
+    /* Collapse newlines & trim whitespace */
+    for (DWORD i = 0; i < total; i++) {
+        if (buf[i] == '\r' || buf[i] == '\n') buf[i] = ' ';
+    }
+    char *s = buf;
+    while (*s == ' ' || *s == '\t') s++;
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) s[--len] = '\0';
+    if (len == 0 || strstr(s, "[BLANK_AUDIO]") != NULL || strstr(s, "(silence)") != NULL) return -3;
+
+    int wn = MultiByteToWideChar(CP_UTF8, 0, s, -1, out_w, (int)out_cap);
+    return (wn > 1) ? 0 : -4;
+}
+
+static DWORD WINAPI smart_voice_thread(LPVOID unused) {
+    (void)unused;
+    HWND hwnd = g_smart_hwnd;
+    const uint32_t kRate = 16000;
+    const size_t kChunkSamples = 1600; /* 100 ms */
+    const size_t kMaxSamples = kRate * 12; /* 12s max clip */
+
+    WAVEFORMATEX wfx;
+    memset(&wfx, 0, sizeof(wfx));
+    wfx.wFormatTag = WAVE_FORMAT_PCM;
+    wfx.nChannels = 1;
+    wfx.nSamplesPerSec = kRate;
+    wfx.wBitsPerSample = 16;
+    wfx.nBlockAlign = 2;
+    wfx.nAvgBytesPerSec = kRate * 2;
+
+    HANDLE h_evt = CreateEventW(NULL, FALSE, FALSE, NULL);
+    HWAVEIN hwi = NULL;
+    MMRESULT mr = waveInOpen(&hwi, WAVE_MAPPER, &wfx, (DWORD_PTR)h_evt, 0, CALLBACK_EVENT);
+    if (mr != MMSYSERR_NOERROR || !hwi) {
+        if (h_evt) CloseHandle(h_evt);
+        post_voice_str(hwnd, WM_SB_VOICE_ERR, 0, L"Could not open default Windows microphone (waveIn)");
+        InterlockedExchange(&g_smart_running, 0);
+        return 1;
+    }
+
+    int16_t *pcm = (int16_t *)malloc(kMaxSamples * sizeof(int16_t));
+    int16_t *b0  = (int16_t *)malloc(kChunkSamples * sizeof(int16_t));
+    int16_t *b1  = (int16_t *)malloc(kChunkSamples * sizeof(int16_t));
+    if (!pcm || !b0 || !b1) {
+        free(pcm); free(b0); free(b1);
+        waveInClose(hwi);
+        if (h_evt) CloseHandle(h_evt);
+        InterlockedExchange(&g_smart_running, 0);
+        return 1;
+    }
+
+    WAVEHDR hdrs[2];
+    memset(hdrs, 0, sizeof(hdrs));
+    hdrs[0].lpData = (LPSTR)b0; hdrs[0].dwBufferLength = (DWORD)(kChunkSamples * 2);
+    hdrs[1].lpData = (LPSTR)b1; hdrs[1].dwBufferLength = (DWORD)(kChunkSamples * 2);
+    waveInPrepareHeader(hwi, &hdrs[0], sizeof(WAVEHDR));
+    waveInPrepareHeader(hwi, &hdrs[1], sizeof(WAVEHDR));
+    waveInAddBuffer(hwi, &hdrs[0], sizeof(WAVEHDR));
+    waveInAddBuffer(hwi, &hdrs[1], sizeof(WAVEHDR));
+    waveInStart(hwi);
+
+    size_t recorded = 0;
+    int heard_speech = 0;
+    int silent_chunks = 0;
+    int idle_chunks = 0;
+
+    while (InterlockedCompareExchange(&g_smart_stop_req, 0, 0) == 0 && recorded + kChunkSamples <= kMaxSamples) {
+        WaitForSingleObject(h_evt, 150);
+        int any = 0;
+        for (int i = 0; i < 2; i++) {
+            if (hdrs[i].dwFlags & WHDR_DONE) {
+                any = 1;
+                size_t ns = hdrs[i].dwBytesRecorded / 2;
+                const int16_t *src = (const int16_t *)hdrs[i].lpData;
+                double sum_sq = 0.0;
+                for (size_t k = 0; k < ns; k++) {
+                    double v = (double)src[k];
+                    sum_sq += v * v;
+                }
+                int lvl = 0;
+                if (ns > 0) {
+                    double rms = sqrt(sum_sq / (double)ns);
+                    lvl = (int)(rms / 160.0);
+                    if (lvl > 100) lvl = 100;
+                }
+                InterlockedExchange(&g_voice_level, lvl);
+
+                if (recorded + ns <= kMaxSamples) {
+                    memcpy(pcm + recorded, src, ns * 2);
+                    recorded += ns;
+                }
+
+                if (lvl >= 6) {
+                    if (!heard_speech) {
+                        heard_speech = 1;
+                        if (hwnd) PostMessageW(hwnd, WM_SB_VOICE_SPEAKING, 1, 0);
+                    }
+                    silent_chunks = 0;
+                } else if (heard_speech) {
+                    silent_chunks++;
+                } else {
+                    idle_chunks++;
+                }
+
+                hdrs[i].dwFlags &= ~WHDR_DONE;
+                if (InterlockedCompareExchange(&g_smart_stop_req, 0, 0) == 0) {
+                    waveInAddBuffer(hwi, &hdrs[i], sizeof(WAVEHDR));
+                }
+            }
+        }
+        if (heard_speech && silent_chunks >= 11) break; /* ~1.1s silence after speaking */
+        if (!heard_speech && idle_chunks >= 80) break;  /* 8s with no speech */
+        if (!any && InterlockedCompareExchange(&g_smart_stop_req, 0, 0) != 0) break;
+    }
+
+    waveInStop(hwi);
+    waveInReset(hwi);
+    waveInUnprepareHeader(hwi, &hdrs[0], sizeof(WAVEHDR));
+    waveInUnprepareHeader(hwi, &hdrs[1], sizeof(WAVEHDR));
+    waveInClose(hwi);
+    if (h_evt) CloseHandle(h_evt);
+    free(b0);
+    free(b1);
+    InterlockedExchange(&g_voice_level, 0);
+    if (hwnd) PostMessageW(hwnd, WM_SB_VOICE_SPEAKING, 0, 0);
+
+    if (recorded >= 3200 && heard_speech) {
+        wchar_t dir[MAX_PATH] = {0}, wav_p[MAX_PATH] = {0};
+        voice_exe_dir_w(dir, MAX_PATH);
+        swprintf_s(wav_p, MAX_PATH, L"%s\\.sb_voice.wav", dir);
+        if (write_pcm16_wav(wav_p, pcm, recorded, kRate) == 0) {
+            wchar_t cli[MAX_PATH] = {0}, mod[MAX_PATH] = {0};
+            if (find_whisper_paths(cli, MAX_PATH, mod, MAX_PATH)) {
+                post_voice_str(hwnd, WM_SB_VOICE_PARTIAL, 0, L"Transcribing locally (Whisper EN/FR)...");
+                wchar_t txt[1024] = {0};
+                if (run_whisper_cli(cli, mod, wav_p, txt, 1024) == 0 && txt[0]) {
+                    post_voice_str(hwnd, WM_SB_VOICE_FINAL, 0, txt);
+                } else {
+                    post_voice_str(hwnd, WM_SB_VOICE_PARTIAL, 0, L"(No clear speech detected)");
+                }
+                DeleteFileW(wav_p);
+            } else if (g_smart_prefer_gemini) {
+                wchar_t cmd_w[MAX_PATH + 32];
+                swprintf_s(cmd_w, MAX_PATH + 32, L"[VOICE_AUDIO] \"%s\"", wav_p);
+                post_voice_str(hwnd, WM_SB_VOICE_FINAL, 0, cmd_w);
+            }
+        }
+    } else if (hwnd) {
+        post_voice_str(hwnd, WM_SB_VOICE_PARTIAL, 0, L"(No speech heard — tap Mic and speak)");
+    }
+
+    free(pcm);
+    InterlockedExchange(&g_smart_running, 0);
+    return 0;
+}
+
+int sb_voice_smart_start(HWND hwnd, int prefer_gemini) {
+    if (InterlockedCompareExchange(&g_smart_running, 0, 0) != 0) return 0;
+    g_smart_hwnd = hwnd;
+    g_smart_prefer_gemini = prefer_gemini ? 1 : 0;
+    InterlockedExchange(&g_smart_stop_req, 0);
+    InterlockedExchange(&g_smart_running, 1);
+    g_smart_thread = CreateThread(NULL, 0, smart_voice_thread, NULL, 0, NULL);
+    if (!g_smart_thread) {
+        InterlockedExchange(&g_smart_running, 0);
+        return -1;
+    }
+    return 0;
+}
+
+void sb_voice_smart_stop(void) {
+    InterlockedExchange(&g_smart_stop_req, 1);
+    if (g_smart_thread) {
+        WaitForSingleObject(g_smart_thread, 2500);
+        CloseHandle(g_smart_thread);
+        g_smart_thread = NULL;
+    }
+    InterlockedExchange(&g_smart_running, 0);
 }

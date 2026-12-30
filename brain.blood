@@ -1468,7 +1468,17 @@ pub fn run_turn_with(
     let sys = build_system_prompt()
     let all_steps: Vec<StepResult> = Vec.new()
     let notes: Vec<str> = Vec.new()
-    let audio_req = extract_local_audio_path(request)
+    let effective_req = if request.starts_with("[VOICE_AUDIO] ") {
+        let wav_p = extract_local_audio_path(request)
+        if !wav_p.is_empty() {
+            "Call read_file on \"$wav_p\" to listen to the user's spoken voice command (English or French), say what you heard, and execute it directly."
+        } else {
+            request.clone()
+        }
+    } else {
+        request.clone()
+    }
+    let audio_req = if request.starts_with("[VOICE_AUDIO] ") { "" } else { extract_local_audio_path(request) }
     let req_low_a = std.text.ascii_lower_str(request)
     let wants_audio_analysis = !audio_req.is_empty() && (
         req_low_a.contains("listen")
@@ -2283,7 +2293,7 @@ pub fn run_turn_with(
         }
         // Always inject learned App Memory Map skills/adaptations for the active app when present!
         let want_skills = true
-        let p = build_user_prompt_and_snap_ex(mut s, request, (hop == 0u64 && !preopened) || use_hr, hop == 0u64 || use_hr, force_vision_hop, want_skills)
+        let p = build_user_prompt_and_snap_ex(mut s, effective_req, (hop == 0u64 && !preopened) || use_hr, hop == 0u64 || use_hr, force_vision_hop, want_skills)
         let snap_win = if s.target == ExecTarget.Native { win_active_window() } else { "" }
         force_vision_hop = false
 

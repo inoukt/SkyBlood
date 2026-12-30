@@ -160,6 +160,9 @@ extern void sb_sound_play(int kind);
 #define SB_SND_MIC_OFF 6
 extern int  sb_voice_start(HWND hwnd);
 extern void sb_voice_stop(void);
+extern int  sb_voice_has_whisper(void);
+extern int  sb_voice_smart_start(HWND hwnd, int prefer_gemini);
+extern void sb_voice_smart_stop(void);
 extern int  sb_voice_get_level(void);
 extern int  sb_voice_is_urgent_level(void);
 extern void sb_voice_speak_async(const wchar_t *text);
@@ -259,6 +262,7 @@ static int g_auto_minimized = 0;
 static int g_auto_mini = 0;
 static int g_mini_mode = 0;
 static int g_voice_on = 0;
+static int g_voice_smart = 0;       /* 1 when using WinMM waveIn (Local Whisper / Gemini Audio) */
 static int g_voice_ptt_guard = 0;   /* Push-to-Talk stays armed as Urgent Stop Guard while turn runs */
 static int g_voice_trigger_idx = 0; /* 0=Push-to-Talk, 1=Wake Word, 2=Continuous */
 static int g_voice_tts_idx = 0;     /* 0=Off, 1=Brief, 2=Full */
@@ -754,25 +758,51 @@ static void set_voice_preview(int enable) {
     int want = enable ? 1 : 0;
     if (want == g_voice_on) return;
     if (want) {
-        if (sb_voice_start(g_hwnd) != 0) {
-            wcscpy_s(g_status_text, 512, L"Could not start Windows microphone listener");
-            InvalidateRect(g_hwnd, NULL, FALSE);
-            return;
+        int has_wh = sb_voice_has_whisper();
+        int is_agy = (g_cur_backend == 0);
+        if (has_wh || is_agy) {
+            if (sb_voice_smart_start(g_hwnd, is_agy) != 0) {
+                wcscpy_s(g_status_text, 512, L"Could not start Windows microphone (waveIn)");
+                InvalidateRect(g_hwnd, NULL, FALSE);
+                return;
+            }
+            g_voice_smart = 1;
+            g_voice_on = 1;
+            g_voice_ptt_guard = 0;
+            g_voice_speaking = 0;
+            g_voice_live_text[0] = L'\0';
+            g_voice_tick = 1;
+            SetTimer(g_hwnd, TIMER_VOICE, 90, NULL);
+            wcscpy_s(g_status_text, 512, has_wh
+                ? L"Mic listening (Local Whisper EN/FR, 0 tok) — speak, auto-stops on pause"
+                : L"Mic listening (Gemini Audio EN/FR) — speak, auto-stops on pause");
+        } else {
+            if (sb_voice_start(g_hwnd) != 0) {
+                wcscpy_s(g_status_text, 512, L"Could not start Windows microphone listener");
+                InvalidateRect(g_hwnd, NULL, FALSE);
+                return;
+            }
+            g_voice_smart = 0;
+            g_voice_on = 1;
+            g_voice_ptt_guard = 0;
+            g_voice_speaking = 0;
+            g_voice_live_text[0] = L'\0';
+            g_voice_tick = 1;
+            SetTimer(g_hwnd, TIMER_VOICE, 90, NULL);
+            wcscpy_s(g_status_text, 512, L"Mic listening (Windows SAPI) — Tip: Tools -> Install Local Whisper (57 MB EN/FR)");
         }
-        g_voice_on = 1;
-        g_voice_ptt_guard = 0;
-        g_voice_speaking = 0;
-        g_voice_live_text[0] = L'\0';
-        g_voice_tick = 1;
-        SetTimer(g_hwnd, TIMER_VOICE, 90, NULL);
-        wcscpy_s(g_status_text, 512, L"Mic listening (Windows SAPI) — speak, or say STOP / WAIT anytime");
     } else {
         g_voice_on = 0;
         g_voice_ptt_guard = 0;
         g_voice_speaking = 0;
         g_voice_live_text[0] = L'\0';
         KillTimer(g_hwnd, TIMER_VOICE);
-        sb_voice_stop();
+        if (g_voice_smart) {
+            g_voice_smart = 0;
+            sb_voice_smart_stop();
+        } else {
+            sb_voice_stop();
+        }
         wcscpy_s(g_status_text, 512, L"Mic off");
     }
     if (g_mini_mode) {
@@ -905,7 +935,10 @@ static void handle_voice_final_phrase(HWND hwnd, const wchar_t *raw) {
 
     if (InterlockedCompareExchange(&g_busy, 0, 0) != 0) return;
     if (g_input) {
-        if (g_voice_trigger_idx == 0) {
+        if (g_voice_smart) {
+            /* Smart waveIn capture finished this utterance — disarm mic cleanly */
+            set_voice_preview(0);
+        } else if (g_voice_trigger_idx == 0) {
             /* Keep Push-to-Talk mic armed as an Urgent Stop Guard while this command runs,
                then auto-disarm when WM_SB_DONE arrives! */
             g_voice_ptt_guard = 1;
@@ -1693,6 +1726,100 @@ static void start_github_update(void) {
         InterlockedExchange(&g_updating, 0);
         if (g_update) InvalidateRect(g_update, NULL, FALSE);
     }
+}
+
+static volatile LONG g_whisper_installing = 0;
+
+static DWORD WINAPI whisper_install_thread(LPVOID unused) {
+    (void)unused;
+    wchar_t exe_dir[MAX_PATH] = {0};
+    get_exe_dir_w(exe_dir, MAX_PATH);
+    if (sb_voice_has_whisper()) {
+        gui_log_str("\n[Whisper] Local Whisper (EN/FR offline voice) is already installed in whisper\\.\n");
+        InterlockedExchange(&g_whisper_installing, 0);
+        return 0;
+    }
+    if (MessageBoxW(g_hwnd,
+            L"Install Local Whisper (whisper.cpp + ggml-base-q5_1.bin)?\n\n"
+            L"Download size: ~66 MB total (9 MB engine + 57 MB bilingual EN/FR model).\n"
+            L"Works 100% offline at 0 tokens across ALL backends (agy, codex, claude, demo).",
+            L"SkyBlood — Install Local Whisper", MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) != IDYES) {
+        InterlockedExchange(&g_whisper_installing, 0);
+        return 0;
+    }
+    gui_log_str("\n[Whisper] Downloading whisper-bin-x64.zip (~9 MB) + ggml-base-q5_1.bin (~57 MB)...\n");
+    wchar_t ps_p[MAX_PATH];
+    swprintf_s(ps_p, MAX_PATH, L"%s\\.sb_install_whisper.ps1", exe_dir);
+    HANDLE hf = CreateFileW(ps_p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) {
+        gui_log_str("[Whisper] Could not create installer script.\n");
+        InterlockedExchange(&g_whisper_installing, 0);
+        return 1;
+    }
+    static const char kWhPs[] =
+        "param([string]$Dir)\r\n"
+        "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12\r\n"
+        "$ErrorActionPreference = 'Stop'\r\n"
+        "$wdir = Join-Path $Dir 'whisper'\r\n"
+        "New-Item -ItemType Directory -Path $wdir -Force | Out-Null\r\n"
+        "$zip = Join-Path $wdir 'whisper-bin-x64.zip'\r\n"
+        "Invoke-WebRequest -Uri 'https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip' -OutFile $zip -UseBasicParsing -TimeoutSec 120\r\n"
+        "Expand-Archive -Path $zip -DestinationPath $wdir -Force\r\n"
+        "Remove-Item $zip -Force -ErrorAction SilentlyContinue\r\n"
+        "$cli = Get-ChildItem $wdir -Recurse -Filter 'whisper-cli.exe' | Select-Object -First 1\r\n"
+        "if ($cli -and $cli.DirectoryName -ne $wdir) {\r\n"
+        "  Get-ChildItem $cli.DirectoryName -File | Copy-Item -Destination $wdir -Force\r\n"
+        "}\r\n"
+        "$mod = Join-Path $wdir 'ggml-base-q5_1.bin'\r\n"
+        "Invoke-WebRequest -Uri 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin' -OutFile $mod -UseBasicParsing -TimeoutSec 240\r\n"
+        "Write-Output 'WHISPER_OK'\r\n";
+    DWORD bw = 0;
+    WriteFile(hf, kWhPs, (DWORD)(sizeof(kWhPs) - 1), &bw, NULL);
+    CloseHandle(hf);
+
+    SECURITY_ATTRIBUTES sa; sa.nLength = sizeof(sa); sa.bInheritHandle = TRUE; sa.lpSecurityDescriptor = NULL;
+    HANDLE rp = NULL, wp = NULL;
+    CreatePipe(&rp, &wp, &sa, 0);
+    SetHandleInformation(rp, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si; PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si)); memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si); si.dwFlags = STARTF_USESTDHANDLES; si.hStdOutput = wp; si.hStdError = wp;
+    wchar_t cmd[1024];
+    swprintf_s(cmd, 1024, L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%s\" -Dir \"%s\"", ps_p, exe_dir);
+    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, exe_dir, &si, &pi);
+    CloseHandle(wp);
+    char out[1024] = {0}; DWORD tot = 0;
+    if (ok) {
+        while (tot + 1 < sizeof(out)) {
+            DWORD nr = 0;
+            if (!ReadFile(rp, out + tot, (DWORD)(sizeof(out) - 1 - tot), &nr, NULL) || nr == 0) break;
+            tot += nr;
+        }
+        WaitForSingleObject(pi.hProcess, 300000);
+        CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    }
+    CloseHandle(rp);
+    DeleteFileW(ps_p);
+
+    if (ok && strstr(out, "WHISPER_OK") != NULL && sb_voice_has_whisper()) {
+        gui_log_str("[Whisper] Installed! PC Mic now uses Local Whisper (0-token offline EN/FR) across all backends.\n");
+    } else {
+        gui_log_str("[Whisper] Install failed: ");
+        gui_log_str(out[0] ? out : "network/download error");
+        gui_log_str("\n");
+    }
+    InterlockedExchange(&g_whisper_installing, 0);
+    return 0;
+}
+
+static void start_whisper_install(void) {
+    if (InterlockedCompareExchange(&g_whisper_installing, 1, 0) != 0) {
+        gui_log_str("\n[Whisper] Already installing Local Whisper...\n");
+        return;
+    }
+    HANDLE th = CreateThread(NULL, 0, whisper_install_thread, NULL, 0, NULL);
+    if (th) CloseHandle(th);
+    else InterlockedExchange(&g_whisper_installing, 0);
 }
 
 static void append_colored_log(const wchar_t *wtext) {
@@ -2960,7 +3087,7 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 }
                 return 0;
             }
-            if (id >= MENU_TOOLS_BASE && id < MENU_TOOLS_BASE + 7) {
+            if (id >= MENU_TOOLS_BASE && id < MENU_TOOLS_BASE + 8) {
                 int ti = id - MENU_TOOLS_BASE;
                 if (ti == 0) push_event(EVT_DOCTOR);
                 else if (ti == 1) push_event(EVT_INSPECT);
@@ -2969,6 +3096,7 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 else if (ti == 4) push_event(EVT_CAPTURE);
                 else if (ti == 5) push_event(EVT_OCR);
                 else if (ti == 6) start_github_update();
+                else if (ti == 7) start_whisper_install();
                 return 0;
             }
             if (id == MENU_TRAY_SHOW) {
@@ -3228,9 +3356,10 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                     L"Run Offline Demo",
                     L"Capture Desktop Screenshot",
                     L"OCR Active Window  (0-Token Windows OCR)",
-                    L"Update from GitHub  (Latest Build)"
+                    L"Update from GitHub  (Latest Build)",
+                    L"Install Local Whisper  (57 MB Offline EN/FR Mic)"
                 };
-                show_selector_menu(g_tools, kToolsMenu, 7, -1, MENU_TOOLS_BASE);
+                show_selector_menu(g_tools, kToolsMenu, 8, -1, MENU_TOOLS_BASE);
             }
             else if (id == ID_UPDATE && code == BN_CLICKED) start_github_update();
             else if (id == ID_CLEAR && code == BN_CLICKED) push_event(EVT_CLEAR);
