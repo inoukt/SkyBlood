@@ -359,15 +359,20 @@ static const ModelItem kAgyModels[] = {
     { L"Claude Opus 5.5 (Hi)",    L"CO-Hi", "claude-opus-5-5-high" },
 };
 
-/* OpenAI Codex CLI (`codex`): CLI default + GPT-6 / GPT-5.6 slugs */
+/* OpenAI Codex CLI (`codex`): CLI default + GPT-6 / GPT-5.6 slugs with optional :effort */
 static const ModelItem kCodexModels[] = {
-    { L"Auto (CLI default)", L"Auto",   "" },
-    { L"GPT-6.3 Astra",      L"6.3Ast", "gpt-6.3-astra" },
-    { L"GPT-6.2 Astra",      L"6.2Ast", "gpt-6.2-astra" },
-    { L"GPT-6 Astra (fast)", L"6-Ast",  "gpt-6-astra" },
-    { L"GPT-6 Sol",          L"6-Sol",  "gpt-6-sol" },
-    { L"GPT-6 Luna",         L"6-Luna", "gpt-6-luna" },
-    { L"GPT-5.6 Luna",       L"5.6Lun", "gpt-5.6-luna" },
+    { L"Auto (CLI default)",    L"Auto",      "" },
+    { L"GPT-6 Luna (Low)",      L"6Lun-Lo",   "gpt-6-luna:low" },
+    { L"GPT-6 Luna (Medium)",   L"6Lun-Med",  "gpt-6-luna:medium" },
+    { L"GPT-6 Luna (High)",     L"6Lun-Hi",   "gpt-6-luna:high" },
+    { L"GPT-6 Astra (Low)",     L"6Ast-Lo",   "gpt-6-astra:low" },
+    { L"GPT-6 Astra (Medium)",  L"6Ast-Med",  "gpt-6-astra:medium" },
+    { L"GPT-6.3 Astra (Low)",   L"6.3A-Lo",   "gpt-6.3-astra:low" },
+    { L"GPT-6.3 Astra (Med)",   L"6.3A-Med",  "gpt-6.3-astra:medium" },
+    { L"GPT-6.3 Astra (High)",  L"6.3A-Hi",   "gpt-6.3-astra:high" },
+    { L"GPT-6 Sol (Low)",       L"6Sol-Lo",   "gpt-6-sol:low" },
+    { L"GPT-6 Sol (Medium)",    L"6Sol-Med",  "gpt-6-sol:medium" },
+    { L"GPT-5.6 Luna (Low)",    L"5.6L-Lo",   "gpt-5.6-luna:low" },
 };
 
 /* Claude Code CLI (`claude`): official CLI aliases */

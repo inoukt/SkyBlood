@@ -475,8 +475,20 @@ fn call_codex(prompt: str, model: str, timeout_ns: u64) -> BackendReply needs { 
     let m_low = std.text.ascii_lower_str(model.trim())
     let foreign_model = m_low.starts_with("gemini-") || m_low.starts_with("claude-")
     if !model.is_empty() && !foreign_model {
-        std.sys.arg(mut cmd, "--model")
-        std.sys.arg(mut cmd, model)
+        let mt = model.trim()
+        let parts = mt.split(":")
+        let slug = if parts.len() > 0u64 { parts[0u64].trim() } else { mt }
+        if !slug.is_empty() {
+            std.sys.arg(mut cmd, "--model")
+            std.sys.arg(mut cmd, slug)
+        }
+        if parts.len() > 1u64 {
+            let eff = parts[1u64].trim()
+            if !eff.is_empty() {
+                std.sys.arg(mut cmd, "-c")
+                std.sys.arg(mut cmd, "model_reasoning_effort=\"$eff\"")
+            }
+        }
     } else {
         let env_model = env_or_empty("SKYBLOOD_CODEX_MODEL")
         if !env_model.is_empty() {
