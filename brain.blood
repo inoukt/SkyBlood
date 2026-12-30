@@ -890,7 +890,7 @@ priv fn call_agy_fast_fallback(
     if Win32Bridge.esc_down() != 0i32 || Win32Bridge.soft_stop() != 0i32 {
         return BackendReply { kind: BackendKind.Agy, ok: false, raw_text: "", error: "stopped by user", elapsed_ms: 0u64 }
     }
-    emit_gui(opts, "  \u{2726} [FALLBACK] Provider/model failed (${clip_str(orig_reason, 72u64)}) — retrying via agy/$DEFAULT_AGY_MODEL...\n")
+    emit_gui(opts, "  \u{2726} [FALLBACK] Provider/model failed (${clip_str(orig_reason, 140u64)}) — retrying via agy/$DEFAULT_AGY_MODEL...\n")
     log_debug("PROVIDER FALLBACK", "orig=$orig_reason -> agy/$DEFAULT_AGY_MODEL")
     stop_agy_worker(mut s.agy_worker)
     let saved_backend = s.backend

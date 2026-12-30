@@ -413,7 +413,33 @@ fn run_with_piped_stdin(cmd: std.sys.Command, input: str) -> std.sys.Output need
     child.close()?
 }
 
+fn extract_json_message(s: str) -> str {
+    let key = "\"message\":\""
+    let i = 0u64
+    let n = s.len()
+    let kl = key.len()
+    while i + kl < n {
+        if s[i..i + kl] == key {
+            let start = i + kl
+            let j = start
+            while j < n {
+                if s[j..j + 1u64] == "\"" && (j == start || s[j - 1u64..j] != "\\") {
+                    return s[start..j].clone()
+                }
+                j = j + 1u64
+            }
+            return s[start..n].clone()
+        }
+        i = i + 1u64
+    }
+    ""
+}
+
 fn pick_codex_error_line(raw: str) -> str {
+    let jmsg = extract_json_message(raw)
+    if !jmsg.is_empty() {
+        return jmsg
+    }
     let best = ""
     for line in raw.split("\n") {
         let t = line.trim()
@@ -445,7 +471,9 @@ fn call_codex(prompt: str, model: str, timeout_ns: u64) -> BackendReply needs { 
     let out_file = temp_output_path()
     let cmd = std.sys.command(info.path)
     std.sys.arg(mut cmd, "exec")
-    if !model.is_empty() {
+    let m_low = std.text.ascii_lower_str(model.trim())
+    let foreign_model = m_low.starts_with("gemini-") || m_low.starts_with("claude-")
+    if !model.is_empty() && !foreign_model {
         std.sys.arg(mut cmd, "--model")
         std.sys.arg(mut cmd, model)
     } else {
@@ -545,7 +573,9 @@ fn call_claude(system_prompt: str, user_prompt: str, model: str, timeout_ns: u64
         c
     }
     std.sys.arg(mut cmd, "-p")
-    if !model.is_empty() {
+    let m_low = std.text.ascii_lower_str(model.trim())
+    let foreign_model = m_low.starts_with("gemini-") || m_low.starts_with("claude-")
+    if !model.is_empty() && !foreign_model {
         std.sys.arg(mut cmd, "--model")
         std.sys.arg(mut cmd, model)
     } else {
