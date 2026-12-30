@@ -57,6 +57,7 @@
 #define ID_LOCK          129
 #define ID_RECORD        130
 #define ID_GHOST         131
+#define ID_UPDATE        132
 
 #define MENU_BACKEND_BASE 2000
 #define MENU_MODE_BASE    2100
@@ -230,6 +231,7 @@ static HWND g_input = NULL;
 static HWND g_send = NULL;
 static HWND g_stop = NULL;
 static HWND g_tools = NULL;
+static HWND g_update = NULL;
 static HWND g_clear = NULL;
 static RECT g_rc_toolbar = {0, 0, 0, 0};
 static HWND g_pin = NULL;
@@ -679,6 +681,7 @@ static void layout_controls(int cw, int ch) {
 
     int tr = g_rc_toolbar.right - 10;
     tr -= 58; MoveWindow(g_clear,  tr, tb_y, 58, tb_h, TRUE); tr -= tgap;
+    tr -= 84; MoveWindow(g_update, tr, tb_y, 84, tb_h, TRUE); tr -= tgap;
     tr -= 82; MoveWindow(g_tools,  tr, tb_y, 82, tb_h, TRUE); tr -= tgap;
     tr -= 82; MoveWindow(g_record, tr, tb_y, 82, tb_h, TRUE);
 
@@ -919,7 +922,7 @@ static void apply_mini_mode(int enable) {
 
     HWND full_only[] = {
         g_backend, g_mode, g_native, g_pin,
-        g_tools, g_clear, g_record, g_phone, g_lock, g_ghost, g_vision, g_nologin,
+        g_tools, g_update, g_clear, g_record, g_phone, g_lock, g_ghost, g_vision, g_nologin,
         g_log, g_voice_trigger, g_voice_tts
     };
 
@@ -1445,10 +1448,11 @@ static DWORD WINAPI github_update_thread(LPVOID unused) {
         out_buf[--total] = '\0';
 
     if (!ok || strncmp(out_buf, "OK|", 3) != 0) {
-        char log[1200];
-        snprintf(log, sizeof(log), "[Update] Check failed: %s\n", out_buf[0] ? out_buf : "Could not reach GitHub");
-        gui_log_str(log);
+        gui_log_str("[Update] Check failed: ");
+        gui_log_str(out_buf[0] ? out_buf : "Could not reach GitHub");
+        gui_log_str("\n");
         InterlockedExchange(&g_updating, 0);
+        if (g_update) InvalidateRect(g_update, NULL, FALSE);
         return 1;
     }
 
@@ -1478,6 +1482,7 @@ static DWORD WINAPI github_update_thread(LPVOID unused) {
     if (MessageBoxW(g_hwnd, prompt, L"SkyBlood — Update from GitHub", MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) != IDYES) {
         gui_log_str("[Update] Cancelled.\n");
         InterlockedExchange(&g_updating, 0);
+        if (g_update) InvalidateRect(g_update, NULL, FALSE);
         return 0;
     }
 
@@ -1593,6 +1598,8 @@ static DWORD WINAPI github_update_thread(LPVOID unused) {
         DeleteFileW(bat_path);
         InterlockedExchange(&g_updating, 0);
     }
+    InterlockedExchange(&g_updating, 0);
+    if (g_update) InvalidateRect(g_update, NULL, FALSE);
     return 0;
 }
 
@@ -1601,9 +1608,13 @@ static void start_github_update(void) {
         gui_log_str("\n[Update] Already checking/updating from GitHub...\n");
         return;
     }
+    if (g_update) InvalidateRect(g_update, NULL, FALSE);
     HANDLE th = CreateThread(NULL, 0, github_update_thread, NULL, 0, NULL);
     if (th) CloseHandle(th);
-    else InterlockedExchange(&g_updating, 0);
+    else {
+        InterlockedExchange(&g_updating, 0);
+        if (g_update) InvalidateRect(g_update, NULL, FALSE);
+    }
 }
 
 static void append_colored_log(const wchar_t *wtext) {
@@ -2201,6 +2212,12 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                     border = hovered ? RGB(74, 96, 132) : COL_BORDER;
                     fg = hovered ? COL_TEXT_HI : COL_TEXT_BODY;
                     wcscpy_s(label, 64, L"Tools \x25BE");
+                } else if (cid == ID_UPDATE) {
+                    int upd = (InterlockedCompareExchange(&g_updating, 0, 0) != 0);
+                    bg = upd ? RGB(26, 48, 86) : (pressed ? RGB(18, 52, 86) : (hovered ? RGB(24, 68, 112) : RGB(18, 46, 78)));
+                    border = upd ? RGB(56, 189, 248) : (hovered ? RGB(56, 189, 248) : RGB(42, 112, 168));
+                    fg = upd ? RGB(186, 230, 253) : (hovered ? RGB(240, 249, 255) : RGB(125, 211, 252));
+                    wcscpy_s(label, 64, upd ? L"Updating..." : L"\x21BB Update");
                 } else if (cid == ID_NOLOGIN) {
                     int nl_on = (InterlockedCompareExchange(&g_prefer_no_login, 0, 0) != 0);
                     bg = nl_on ? (hovered ? RGB(20, 78, 66) : RGB(16, 60, 52))
@@ -3133,6 +3150,7 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 };
                 show_selector_menu(g_tools, kToolsMenu, 7, -1, MENU_TOOLS_BASE);
             }
+            else if (id == ID_UPDATE && code == BN_CLICKED) start_github_update();
             else if (id == ID_CLEAR && code == BN_CLICKED) push_event(EVT_CLEAR);
             return 0;
         }
@@ -3457,6 +3475,7 @@ static DWORD WINAPI gui_thread_main(LPVOID param) {
     ShowWindow(g_mini_close, SW_HIDE);
 
     g_tools         = make_btn(g_hwnd, hinst, L"Tools \x25BE", ID_TOOLS);
+    g_update        = make_btn(g_hwnd, hinst, L"\x21BB Update", ID_UPDATE);
     g_record        = make_btn(g_hwnd, hinst, L"\x25CF Record", ID_RECORD);
     g_clear         = make_btn(g_hwnd, hinst, L"Clear", ID_CLEAR);
     g_phone         = make_btn(g_hwnd, hinst, L"Phone", ID_PHONE);
