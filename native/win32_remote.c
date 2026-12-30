@@ -29,6 +29,8 @@ extern void sb_gui_snapshot_remote_state(
 );
 
 static HANDLE g_rem_thread = NULL;
+static HANDLE g_https_proc = NULL;
+static wchar_t g_https_script[MAX_PATH] = {0};
 static volatile LONG g_rem_running = 0;
 static SOCKET g_listen_sock = INVALID_SOCKET;
 static char g_token[40] = {0};
@@ -190,7 +192,7 @@ static const char kMobileHtml[] =
 "<div class=card><div class=comp><input id=inp type=text enterkeyhint=send placeholder='Ask SkyBlood (or tap PC Mic)...' autocomplete=off>"
 "<button class='btn mic' id=mic style='flex:0 0 64px' onclick='toggleMic()'>Mic</button>"
 "<button class='btn pri' style='flex:0 0 64px' onclick='send()'>Run</button></div>"
-"<div class=muted id=mhint style='margin-top:7px'>Tip: Over HTTP LAN, tap <b>PC Mic</b> below to talk via your PC microphone.</div></div>"
+"<div class=muted id=mhint style='margin-top:7px'>Tap <b>Mic</b> to speak into your phone (HTTPS active).</div></div>"
 "<div class=chips><button class=chip id=pcmic onclick='togglePcMic()'>PC Mic</button>"
 "<button class=chip onclick='peek()'>Peek Screen</button>"
 "<button class=chip onclick='quick(\"scroll down\")'>Scroll Down</button>"
@@ -215,7 +217,7 @@ static const char kMobileHtml[] =
 "let rec=null,recOn=false,isBusy=false;"
 "function toggleMic(){"
 "const SR=window.SpeechRecognition||window.webkitSpeechRecognition;"
-"if(!SR||(!isSecureContext&&location.hostname!=='localhost')){document.getElementById('mhint').textContent='HTTP LAN mode: toggled PC Mic instead (no HTTPS needed).';togglePcMic();return;}"
+"if(!SR||(!isSecureContext&&location.hostname!=='localhost')){document.getElementById('mhint').textContent='Phone mic needs HTTPS — open the https:// QR link (port 7879) and accept the local cert once.';return;}"
 "if(recOn&&rec){rec.stop();return;}"
 "rec=new SR();rec.lang=navigator.language||'en-US';rec.interimResults=true;"
 "rec.onstart=()=>{recOn=true;document.getElementById('mic').classList.add('on');document.getElementById('mic').textContent='...';};"
@@ -449,6 +451,122 @@ static DWORD WINAPI remote_server_thread(LPVOID param) {
     return 0;
 }
 
+static int start_https_proxy(uint16_t http_port, uint16_t https_port, const char *lan_ip) {
+    wchar_t exe_p[MAX_PATH] = {0}, exe_dir[MAX_PATH] = {0};
+    DWORD el = GetModuleFileNameW(NULL, exe_p, MAX_PATH);
+    if (el > 0 && el < MAX_PATH) {
+        wcscpy_s(exe_dir, MAX_PATH, exe_p);
+        wchar_t *sl = wcsrchr(exe_dir, L'\\');
+        if (sl) *sl = L'\0';
+    } else {
+        wcscpy_s(exe_dir, MAX_PATH, L".");
+    }
+    swprintf_s(g_https_script, MAX_PATH, L"%s\\.sb_https_proxy.ps1", exe_dir);
+    HANDLE hf = CreateFileW(g_https_script, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return -1;
+
+    static const char kProxyPs[] =
+        "param([int]$HttpPort, [int]$HttpsPort, [string]$LanIp, [int]$ParentPid)\r\n"
+        "$ErrorActionPreference = 'Stop'\r\n"
+        "$cert = Get-ChildItem Cert:\\CurrentUser\\My | Where-Object { $_.Subject -eq 'CN=SkyBlood-Remote-LAN' -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date).AddDays(7) } | Select-Object -First 1\r\n"
+        "if (-not $cert) {\r\n"
+        "  $san = @('localhost')\r\n"
+        "  if ($LanIp -and $LanIp -ne '127.0.0.1') { $san += $LanIp }\r\n"
+        "  $cert = New-SelfSignedCertificate -Subject 'CN=SkyBlood-Remote-LAN' -DnsName $san -KeyExportPolicy Exportable -CertStoreLocation 'Cert:\\CurrentUser\\My' -NotAfter (Get-Date).AddYears(2)\r\n"
+        "}\r\n"
+        "$cs = @'\r\n"
+        "using System;\r\n"
+        "using System.IO;\r\n"
+        "using System.Net;\r\n"
+        "using System.Net.Sockets;\r\n"
+        "using System.Net.Security;\r\n"
+        "using System.Security.Authentication;\r\n"
+        "using System.Security.Cryptography.X509Certificates;\r\n"
+        "using System.Threading;\r\n"
+        "public class SbTlsProxy {\r\n"
+        "  public static void Run(int httpPort, int httpsPort, X509Certificate2 cert, int parentPid) {\r\n"
+        "    var listener = new TcpListener(IPAddress.Any, httpsPort);\r\n"
+        "    listener.Start();\r\n"
+        "    var wt = new Thread(() => {\r\n"
+        "      while (true) {\r\n"
+        "        Thread.Sleep(1500);\r\n"
+        "        try { var p = System.Diagnostics.Process.GetProcessById(parentPid); if (p.HasExited) { listener.Stop(); Environment.Exit(0); } }\r\n"
+        "        catch { listener.Stop(); Environment.Exit(0); }\r\n"
+        "      }\r\n"
+        "    });\r\n"
+        "    wt.IsBackground = true; wt.Start();\r\n"
+        "    while (true) {\r\n"
+        "      TcpClient client;\r\n"
+        "      try { client = listener.AcceptTcpClient(); } catch { break; }\r\n"
+        "      ThreadPool.QueueUserWorkItem(_ => Handle(client, httpPort, cert));\r\n"
+        "    }\r\n"
+        "  }\r\n"
+        "  static void Handle(TcpClient client, int httpPort, X509Certificate2 cert) {\r\n"
+        "    using (client) {\r\n"
+        "      try {\r\n"
+        "        client.ReceiveTimeout = 5000; client.SendTimeout = 5000;\r\n"
+        "        using (var ssl = new SslStream(client.GetStream(), false)) {\r\n"
+        "          ssl.AuthenticateAsServer(cert, false, SslProtocols.Tls12, false);\r\n"
+        "          using (var back = new TcpClient(\"127.0.0.1\", httpPort)) {\r\n"
+        "            back.ReceiveTimeout = 5000; back.SendTimeout = 5000;\r\n"
+        "            using (var bstr = back.GetStream()) {\r\n"
+        "              var t1 = ssl.CopyToAsync(bstr);\r\n"
+        "              var t2 = bstr.CopyToAsync(ssl);\r\n"
+        "              System.Threading.Tasks.Task.WhenAny(t1, t2).Wait(6000);\r\n"
+        "            }\r\n"
+        "          }\r\n"
+        "        }\r\n"
+        "      } catch {}\r\n"
+        "    }\r\n"
+        "  }\r\n"
+        "}\r\n"
+        "'@\r\n"
+        "Add-Type -TypeDefinition $cs -Language CSharp\r\n"
+        "[SbTlsProxy]::Run($HttpPort, $HttpsPort, $cert, $ParentPid)\r\n";
+
+    DWORD bw = 0;
+    WriteFile(hf, kProxyPs, (DWORD)(sizeof(kProxyPs) - 1), &bw, NULL);
+    CloseHandle(hf);
+
+    wchar_t wip[64] = {0};
+    MultiByteToWideChar(CP_UTF8, 0, lan_ip ? lan_ip : "127.0.0.1", -1, wip, 64);
+    wchar_t cmd[1024];
+    swprintf_s(cmd, 1024,
+        L"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"%s\" -HttpPort %u -HttpsPort %u -LanIp \"%s\" -ParentPid %lu",
+        g_https_script, (unsigned)http_port, (unsigned)https_port, wip, (unsigned long)GetCurrentProcessId());
+
+    STARTUPINFOW si; PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si)); memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP, NULL, exe_dir, &si, &pi)) {
+        DeleteFileW(g_https_script);
+        g_https_script[0] = L'\0';
+        return -2;
+    }
+    CloseHandle(pi.hThread);
+    g_https_proc = pi.hProcess;
+    Sleep(350);
+    if (WaitForSingleObject(g_https_proc, 0) == WAIT_OBJECT_0) {
+        CloseHandle(g_https_proc);
+        g_https_proc = NULL;
+        return -3;
+    }
+    return 0;
+}
+
+static void stop_https_proxy(void) {
+    if (g_https_proc) {
+        TerminateProcess(g_https_proc, 0);
+        WaitForSingleObject(g_https_proc, 800);
+        CloseHandle(g_https_proc);
+        g_https_proc = NULL;
+    }
+    if (g_https_script[0]) {
+        DeleteFileW(g_https_script);
+        g_https_script[0] = L'\0';
+    }
+}
+
 int sb_remote_start(uint16_t port, char *out_url, size_t out_cap) {
     if (InterlockedCompareExchange(&g_rem_running, 0, 0) != 0) {
         if (out_url && out_cap > 0) strcpy_s(out_url, out_cap, g_url);
@@ -483,7 +601,12 @@ int sb_remote_start(uint16_t port, char *out_url, size_t out_cap) {
 
     char ip[64];
     detect_lan_ip(ip);
-    snprintf(g_url, sizeof(g_url), "http://%s:%u/#t=%s", ip, (unsigned)port, g_token);
+    uint16_t https_port = (uint16_t)(port + 1);
+    if (start_https_proxy(port, https_port, ip) == 0) {
+        snprintf(g_url, sizeof(g_url), "https://%s:%u/#t=%s", ip, (unsigned)https_port, g_token);
+    } else {
+        snprintf(g_url, sizeof(g_url), "http://%s:%u/#t=%s", ip, (unsigned)port, g_token);
+    }
     if (out_url && out_cap > 0) strcpy_s(out_url, out_cap, g_url);
 
     InterlockedExchange(&g_rem_running, 1);
@@ -501,6 +624,7 @@ int sb_remote_start(uint16_t port, char *out_url, size_t out_cap) {
 void sb_remote_stop(void) {
     if (InterlockedCompareExchange(&g_rem_running, 0, 0) == 0 && g_listen_sock == INVALID_SOCKET) return;
     InterlockedExchange(&g_rem_running, 0);
+    stop_https_proxy();
     if (g_listen_sock != INVALID_SOCKET) {
         closesocket(g_listen_sock);
         g_listen_sock = INVALID_SOCKET;
