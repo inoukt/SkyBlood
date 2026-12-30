@@ -127,19 +127,6 @@ pub fn probe_codex() -> BackendInfo needs { std.sys.Env, std.sys.Fs } {
             note: "override via SKYBLOOD_CODEX_BIN",
         }
     }
-    let local = env_or_empty("LOCALAPPDATA")
-    if !local.is_empty() {
-        let p = std.path.join(local, "Programs\\OpenAI\\Codex\\bin\\codex.exe")
-        if fs_exists(p) {
-            return BackendInfo {
-                kind: BackendKind.Codex,
-                available: true,
-                path: p,
-                runner: "",
-                note: "OpenAI Codex CLI (uses your ChatGPT login)",
-            }
-        }
-    }
     let appdata = env_or_empty("APPDATA")
     if !appdata.is_empty() {
         let p = std.path.join(appdata, "npm\\codex.cmd")
@@ -150,6 +137,19 @@ pub fn probe_codex() -> BackendInfo needs { std.sys.Env, std.sys.Fs } {
                 path: p,
                 runner: "",
                 note: "OpenAI Codex CLI via npm (uses your ChatGPT login)",
+            }
+        }
+    }
+    let local = env_or_empty("LOCALAPPDATA")
+    if !local.is_empty() {
+        let p = std.path.join(local, "Programs\\OpenAI\\Codex\\bin\\codex.exe")
+        if fs_exists(p) {
+            return BackendInfo {
+                kind: BackendKind.Codex,
+                available: true,
+                path: p,
+                runner: "",
+                note: "OpenAI Codex CLI (uses your ChatGPT login)",
             }
         }
     }
