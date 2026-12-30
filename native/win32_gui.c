@@ -2033,10 +2033,10 @@ static void paint_mini_capsule(HDC hdc, int cw, int ch) {
     else if (is_busy || g_input_focused) rim_col = COL_ACCENT;
 
     HBRUSH br_bg = CreateSolidBrush(COL_MINI_BG);
-    HPEN pen_rim = CreatePen(PS_SOLID, 2, rim_col);
+    HPEN pen_rim = CreatePen(PS_SOLID, 1, rim_col);
     HGDIOBJ ob = SelectObject(hdc, br_bg);
     HGDIOBJ op = SelectObject(hdc, pen_rim);
-    RoundRect(hdc, 1, 1, cw - 1, ch - 1, 34, 34);
+    RoundRect(hdc, 0, 0, cw, ch, 16, 16);
     SelectObject(hdc, ob);
     SelectObject(hdc, op);
     DeleteObject(br_bg);
