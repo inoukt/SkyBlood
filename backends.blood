@@ -399,6 +399,38 @@ fn run_with_null_stdin(cmd: std.sys.Command) -> std.sys.Output needs { std.sys.P
     child.close()?
 }
 
+fn run_with_piped_stdin(cmd: std.sys.Command, input: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts)?
+    try { child.write_all(std.bytes.of_str(input))? } catch { _ => {} }
+    child.close()?
+}
+
+fn pick_codex_error_line(raw: str) -> str {
+    let best = ""
+    for line in raw.split("\n") {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let low = std.text.ascii_lower_str(t)
+        if low.starts_with("reading additional input") || low.starts_with("reading prompt from stdin") {
+            continue
+        }
+        if low.contains("error") || low.contains("invalid") || low.contains("unauthorized") || low.contains("quota") || low.contains("model") {
+            best = t.clone()
+        } else if best.is_empty() {
+            best = t.clone()
+        }
+    }
+    if best.is_empty() { raw.trim() } else { best }
+}
+
 fn call_codex(prompt: str, model: str, timeout_ns: u64) -> BackendReply needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
     let info = probe_codex()
     if !info.available {
@@ -431,11 +463,11 @@ fn call_codex(prompt: str, model: str, timeout_ns: u64) -> BackendReply needs { 
     std.sys.arg(mut cmd, "never")
     std.sys.arg(mut cmd, "-o")
     std.sys.arg(mut cmd, out_file)
-    std.sys.arg(mut cmd, prompt)
+    std.sys.arg(mut cmd, "-")
     std.sys.timeout(mut cmd, timeout_ns)
 
     try {
-        let out = run_with_null_stdin(cmd)?
+        let out = run_with_piped_stdin(cmd, prompt)?
         let text = if fs_exists(out_file) {
             let t = read_text_or_empty(out_file)
             try { std.sys.Fs.remove(out_file)? } catch { _ => {} }
@@ -455,7 +487,8 @@ fn call_codex(prompt: str, model: str, timeout_ns: u64) -> BackendReply needs { 
         match out.status {
             std.sys.Exit.Code { code } => {
                 if code != 0u8 {
-                    let msg = if out.stderr.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() }
+                    let raw_msg = if out.stderr.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() }
+                    let msg = pick_codex_error_line(raw_msg)
                     return BackendReply {
                         kind: BackendKind.Codex,
                         ok: false,
@@ -1330,7 +1363,8 @@ fn call_agy_ex(prompt: str, model: str, effort: str, timeout_ns: u64) -> Backend
         match out.status {
             std.sys.Exit.Code { code } => {
                 if code != 0u8 {
-                    let msg = if out.stderr.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() }
+                    let raw_msg = if out.stderr.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() }
+                    let msg = pick_codex_error_line(raw_msg)
                     return BackendReply {
                         kind: BackendKind.Agy,
                         ok: false,
