@@ -506,9 +506,11 @@ fn call_codex(prompt: str, model: str, timeout_ns: u64) -> BackendReply needs { 
         let env_model = env_or_empty("SKYBLOOD_CODEX_MODEL")
         if !env_model.is_empty() {
             cx_line.push(" --model \"$env_model\"")
+        } else {
+            cx_line.push(" --model \"gpt-6-luna\" --effort \"low\" --service-tier \"fast\"")
         }
     }
-    cx_line.push(" --ignore-user-config --ignore-rules --no-read-memories --no-subagents --web-search disabled --sandbox read-only --ephemeral --skip-git-repo-check --color never -o \"$out_file\" - < \"$prompt_file\"\r\n")
+    cx_line.push(" --ignore-user-config --ignore-rules --no-read-memories --no-subagents --web-search disabled -c approval_policy=\"never\" --sandbox read-only --ephemeral --skip-git-repo-check --color never -o \"$out_file\" - < \"$prompt_file\"\r\n")
     let wrote_rf = try {
         std.sys.Fs.write(run_file, std.bytes.of_str(cx_line))?
         true

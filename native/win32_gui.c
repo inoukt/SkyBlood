@@ -1599,6 +1599,8 @@ static DWORD WINAPI github_update_thread(LPVOID unused) {
     char *p_msg = p_date ? strchr(p_date + 1, '|') : NULL;
     if (p_date) *p_date++ = '\0';
     if (p_msg)  *p_msg++  = '\0';
+    char saved_sha[32] = {0};
+    strncpy_s(saved_sha, sizeof(saved_sha), p_sha, _TRUNCATE);
 
     char cur_sha[32] = {0};
     get_local_sha_a(cur_sha, sizeof(cur_sha));
@@ -1700,7 +1702,7 @@ static DWORD WINAPI github_update_thread(LPVOID unused) {
         swprintf_s(vn_path, MAX_PATH, L"%s\\.skyblood-version.new", exe_dir);
         HANDLE vh = CreateFileW(vn_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         if (vh != INVALID_HANDLE_VALUE) {
-            WriteFile(vh, p_sha, (DWORD)strlen(p_sha), &bw, NULL);
+            WriteFile(vh, saved_sha, (DWORD)strlen(saved_sha), &bw, NULL);
             CloseHandle(vh);
         }
     }
