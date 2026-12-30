@@ -445,7 +445,7 @@ fn pick_codex_error_line(raw: str) -> str {
         let t = line.trim()
         if t.is_empty() { continue }
         let low = std.text.ascii_lower_str(t)
-        if low.starts_with("reading additional input") || low.starts_with("reading prompt from stdin") {
+        if low.starts_with("reading additional input") || low.starts_with("reading prompt from stdin") || low.starts_with("warning:") {
             continue
         }
         if low.contains("error") || low.contains("invalid") || low.contains("unauthorized") || low.contains("quota") || low.contains("model") {
@@ -485,8 +485,8 @@ fn call_codex(prompt: str, model: str, timeout_ns: u64) -> BackendReply needs { 
         if parts.len() > 1u64 {
             let eff = parts[1u64].trim()
             if !eff.is_empty() {
-                std.sys.arg(mut cmd, "-c")
-                std.sys.arg(mut cmd, "model_reasoning_effort=\"$eff\"")
+                std.sys.arg(mut cmd, "--effort")
+                std.sys.arg(mut cmd, eff)
             }
         }
     } else {
