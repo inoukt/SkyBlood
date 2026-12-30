@@ -1141,6 +1141,7 @@ priv fn call_agy_svg_interruptible(
     user_prompt: str,
     request: str,
 ) -> BackendReply needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
+    Win32Bridge.gui_set_cursor_state(1i32) // Waiting for model (sky-blue/indigo)
     if resolve_backend(s.backend) == BackendKind.Agy
         && agy_stream_start(mut s.agy_worker, sys, user_prompt, s.model, s.timeout_ns)
     {
@@ -1159,11 +1160,16 @@ priv fn call_agy_svg_interruptible(
             match agy_stream_next(mut s.agy_worker, 60_000_000u64) {
                 StreamPoll.Wait => continue,
                 StreamPoll.Line { .. } => continue,
-                StreamPoll.Done { reply } => return reply,
+                StreamPoll.Done { reply } => {
+                    if !reply.ok { Win32Bridge.gui_set_cursor_state(3i32) }
+                    return reply
+                },
             }
         }
     }
-    call_backend_warm(s.backend, s.model, mut s.agy_worker, sys, user_prompt, request, s.timeout_ns)
+    let rep = call_backend_warm(s.backend, s.model, mut s.agy_worker, sys, user_prompt, request, s.timeout_ns)
+    if !rep.ok { Win32Bridge.gui_set_cursor_state(3i32) }
+    rep
 }
 
 pub fn run_turn_with(
@@ -2101,12 +2107,15 @@ pub fn run_turn_with(
         let stream_ran_any = false
 
         let reply = if use_hr {
+            Win32Bridge.gui_set_cursor_state(2i32) // Thinking / High Reasoning (gold)
             let hr_res = call_backend_high_reasoning_warm(s.backend, mut s.hr_worker, sys, prompt_text, request, s.timeout_ns)
             last_backend = hr_res.1.clone()
             emit_gui(opts, "  \u{2726} [HIGH-REASONING] Model: ${hr_res.1} (${hr_res.0.elapsed_ms}ms)\n")
             log_debug("HIGH-REASONING MODEL", "${hr_res.1} (${hr_res.0.elapsed_ms}ms)")
+            if !hr_res.0.ok { Win32Bridge.gui_set_cursor_state(3i32) }
             hr_res.0
         } else if can_stream && agy_stream_start(mut s.agy_worker, sys, prompt_text, s.model, s.timeout_ns) {
+            Win32Bridge.gui_set_cursor_state(1i32) // Waiting for model (sky-blue/indigo)
             streamed_mode = true
             last_backend = "agy"
             h_before_stream = Win32Bridge.visual_hash()
@@ -2186,6 +2195,7 @@ pub fn run_turn_with(
             }
             done_reply
         } else {
+            Win32Bridge.gui_set_cursor_state(1i32) // Waiting for model (sky-blue/indigo)
             let r = call_backend_warm(s.backend, s.model, mut s.agy_worker, sys, prompt_text, request, s.timeout_ns)
             if !r.ok
                 && Win32Bridge.esc_down() == 0i32
@@ -2195,9 +2205,11 @@ pub fn run_turn_with(
             {
                 let fb = call_agy_fast_fallback(mut s, sys, prompt_text, request, r.error, opts)
                 last_backend = "agy/$DEFAULT_AGY_MODEL"
+                if !fb.ok { Win32Bridge.gui_set_cursor_state(3i32) }
                 fb
             } else {
                 last_backend = backend_name(r.kind)
+                if !r.ok { Win32Bridge.gui_set_cursor_state(3i32) }
                 r
             }
         }
@@ -2408,6 +2420,7 @@ pub fn run_turn_with(
                     }
                 }
             } else if st.status == ExecStatus.Failed {
+                Win32Bridge.gui_set_cursor_state(3i32) // Error flash (crimson)
                 fail_cnt = fail_cnt + 1u64
                 failed_lines.push("- ${st.cmd_text}\n")
             }

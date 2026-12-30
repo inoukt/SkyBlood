@@ -75,6 +75,7 @@ pub extern service Win32Bridge {
     fn gui_clear_log() = "sb_gui_clear_log"
     fn gui_set_status_raw(text: [u8]) = "sb_gui_set_status"
     fn gui_set_reasoning_raw(active: i32, text: [u8]) = "sb_gui_set_reasoning"
+    fn gui_set_cursor_state(state: i32) = "sb_gui_set_cursor_state"
     fn gui_speak_thought_raw(text: [u8]) = "sb_gui_speak_thought"
     fn gui_notify_done_raw(state: i32, text: [u8]) = "sb_gui_notify_done"
     fn gui_confirm_raw(text: [u8]) -> i32 = "sb_gui_confirm"

@@ -79,7 +79,8 @@
 #define TIMER_HUD         4
 
 extern void sb_cursor_set_active(int active, int gold_mode);
-extern void sb_cursor_tick(int paused, int gold_mode);
+extern int  sb_cursor_tick(int paused, int gold_mode);
+extern void sb_cursor_set_state(int state);
 extern void sb_cursor_destroy(void);
 extern void sb_hud_set_owner(HWND owner, HWND input_edit);
 extern void sb_hud_set_active(int active);
@@ -1841,7 +1842,9 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             } else if (wp == TIMER_CURSOR) {
                 int paused = (InterlockedCompareExchange(&g_sb_pause_flag, 0, 0) != 0);
                 int gold = (InterlockedCompareExchange(&g_reasoning_active, 0, 0) != 0);
-                sb_cursor_tick(paused, gold);
+                if (!sb_cursor_tick(paused, gold) && InterlockedCompareExchange(&g_busy, 0, 0) == 0) {
+                    KillTimer(hwnd, TIMER_CURSOR);
+                }
             } else if (wp == TIMER_HUD) {
                 if (!sb_hud_tick()) {
                     KillTimer(hwnd, TIMER_HUD);
@@ -2358,6 +2361,11 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             InvalidateRect(hwnd, NULL, FALSE);
             /* Synthesized crystal completion chime + optional SAPI TTS + gentle taskbar flash when unfocused */
             sb_sound_play((g_done_state == 1) ? SB_SND_DONE : ((g_done_state == 2) ? SB_SND_STOP : SB_SND_ERROR));
+            if (g_done_state == 3) {
+                sb_cursor_set_state(3);
+                sb_cursor_set_active(0, 0);
+                SetTimer(hwnd, TIMER_CURSOR, 16, NULL);
+            }
             if (g_voice_tts_idx == 1) {
                 sb_voice_speak_async((g_done_state == 1) ? L"Done" : ((g_done_state == 2) ? L"Stopped" : L"Failed"));
             } else if (g_voice_tts_idx == 2) {
@@ -2821,12 +2829,13 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 SetTimer(hwnd, TIMER_HUD, 60, NULL);
                 if (g_cur_native != 0 && g_cur_mode != 0) {
                     int gold = (InterlockedCompareExchange(&g_reasoning_active, 0, 0) != 0);
+                    sb_cursor_set_state(1); /* Start in calm Sky-Blue waiting state until acting/thinking */
                     sb_cursor_set_active(1, gold);
                     SetTimer(hwnd, TIMER_CURSOR, 16, NULL);
                 }
             } else {
-                KillTimer(hwnd, TIMER_CURSOR);
                 sb_cursor_set_active(0, 0);
+                if (!sb_cursor_tick(0, 0)) KillTimer(hwnd, TIMER_CURSOR);
                 sb_hud_set_active(0);
             }
             if (g_mini_mode) {
@@ -3375,6 +3384,10 @@ void sb_gui_set_status(const uint8_t *ptr, uint64_t len) {
             free(wtext);
         }
     }
+}
+
+void sb_gui_set_cursor_state(int32_t state) {
+    sb_cursor_set_state((int)state);
 }
 
 void sb_gui_set_reasoning(int32_t active, const uint8_t *ptr, uint64_t len) {

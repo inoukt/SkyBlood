@@ -13,6 +13,12 @@
 #define SB_PI     3.14159265358979323846f
 #define SB_TAU    6.28318530717958647692f
 
+/* Cursor aura visual states */
+#define SB_CURSOR_ACTING   0 /* Emerald / Cyan — clicking, dragging, typing */
+#define SB_CURSOR_WAITING  1 /* Sky-Blue / Indigo — waiting for model response */
+#define SB_CURSOR_THINKING 2 /* Radiant Gold / Amber — deep thinking / reasoning / blueprint */
+#define SB_CURSOR_ERROR    3 /* Crimson / Rose flash — step or backend error */
+
 static HWND     g_aura_hwnd    = NULL;
 static HDC      g_aura_dc      = NULL;
 static HBITMAP  g_aura_bmp     = NULL;
@@ -26,15 +32,29 @@ static float    g_aura_phase   = 0.0f;
 static float    g_aura_alpha   = 0.0f;
 static float    g_ripple_t     = 1.0f; /* 0.0 -> 1.0 expanding shockwave */
 static DWORD    g_last_tick    = 0;
+static DWORD    g_error_until  = 0;
 
-static volatile LONG g_pulse_req = 0;
-static volatile LONG g_dragging  = 0;
+static volatile LONG g_pulse_req    = 0;
+static volatile LONG g_dragging     = 0;
+static volatile LONG g_cursor_state = SB_CURSOR_ACTING;
+
+void sb_cursor_set_state(int state) {
+    if (state < 0 || state > 3) state = SB_CURSOR_ACTING;
+    if (state == SB_CURSOR_ERROR) {
+        g_error_until = GetTickCount() + 1600;
+        InterlockedExchange(&g_pulse_req, 1);
+    } else {
+        InterlockedExchange(&g_cursor_state, (LONG)state);
+    }
+}
 
 void sb_cursor_pulse(void) {
+    InterlockedExchange(&g_cursor_state, SB_CURSOR_ACTING);
     InterlockedExchange(&g_pulse_req, 1);
 }
 
 void sb_cursor_set_dragging(int dragging) {
+    if (dragging) InterlockedExchange(&g_cursor_state, SB_CURSOR_ACTING);
     InterlockedExchange(&g_dragging, dragging ? 1 : 0);
 }
 
@@ -115,25 +135,36 @@ static float smoothstep_f(float e0, float e1, float x) {
     return t * t * (3.0f - 2.0f * t);
 }
 
-static void render_aura_frame(int gold_mode, int is_drag) {
+static void render_aura_frame(int state, int is_drag) {
     if (!g_aura_bits) return;
 
-    /* Primary & secondary colors (RGB in 0..255) */
+    /* Primary & secondary colors (RGB in 0..255) by live agent phase:
+       - ERROR:    Crimson + Bright Rose flash
+       - THINKING: Radiant Gold + Pale Amber (High Reasoning / Blueprint / Critique)
+       - WAITING:  Electric Sky-Blue + Indigo (Waiting for LLM / Model network)
+       - ACTING:   Vivid Emerald + Bright Cyan (Executing clicks / drags / strokes) */
     float pr, pg, pb; /* inner glow / click ripple */
     float sr, sg, sb; /* orbiting arcs */
-    if (gold_mode) {
+    if (state == SB_CURSOR_ERROR) {
+        pr = 239.0f; pg = 68.0f;  pb = 68.0f;  /* Vivid Crimson #EF4444 */
+        sr = 253.0f; sg = 164.0f; sb = 175.0f; /* Bright Coral-Rose #FDA4AF */
+    } else if (state == SB_CURSOR_THINKING) {
         pr = 251.0f; pg = 191.0f; pb = 36.0f;  /* Radiant Gold #FBBF24 */
         sr = 254.0f; sg = 240.0f; sb = 138.0f; /* Bright Amber-White #FEF08A */
+    } else if (state == SB_CURSOR_WAITING) {
+        pr = 56.0f;  pg = 189.0f; pb = 248.0f; /* Electric Sky-Blue #38BDF8 */
+        sr = 129.0f; sg = 140.0f; sb = 248.0f; /* Luminous Indigo #818CF8 */
     } else {
-        pr = 255.0f; pg = 59.0f;  pb = 107.0f; /* SkyBlood Crimson-Coral #FF3B6B */
-        sr = 168.0f; sg = 85.0f;  sb = 247.0f; /* Electric Violet #A855F7 */
+        pr = 16.0f;  pg = 185.0f; pb = 129.0f; /* Vivid Emerald #10B981 */
+        sr = 34.0f;  sg = 211.0f; sb = 238.0f; /* Bright Cyan #22D3EE */
     }
 
-    float breath = 0.5f + 0.5f * sinf(g_aura_phase * 1.4f);
-    float ring_r = is_drag ? (14.5f + 1.0f * breath) : (17.5f + 1.4f * breath);
-    float ring_w = is_drag ? 2.1f : 1.75f;
-    float halo_sigma = is_drag ? 13.0f : 11.5f;
-    float halo_peak = (is_drag ? 0.34f : 0.24f) + 0.06f * breath;
+    float breath = 0.5f + 0.5f * sinf(g_aura_phase * ((state == SB_CURSOR_ERROR) ? 3.2f : 1.4f));
+    float ring_r = is_drag ? (14.5f + 1.0f * breath)
+                 : ((state == SB_CURSOR_WAITING) ? (19.0f + 1.8f * breath) : (17.5f + 1.4f * breath));
+    float ring_w = (is_drag || state == SB_CURSOR_ERROR) ? 2.2f : 1.75f;
+    float halo_sigma = (is_drag || state == SB_CURSOR_ERROR) ? 13.5f : 11.5f;
+    float halo_peak = ((state == SB_CURSOR_ERROR) ? 0.42f : (is_drag ? 0.34f : 0.24f)) + 0.08f * breath;
 
     int has_ripple = (g_ripple_t < 0.999f);
     float rip_r = 10.0f + g_ripple_t * 27.0f;
@@ -255,29 +286,43 @@ static void hide_aura(void) {
     InterlockedExchange(&g_dragging, 0);
 }
 
+static int resolve_effective_state(int gold_mode, DWORD now, int *out_err_active) {
+    int err_active = (g_error_until != 0 && (int)(g_error_until - now) > 0);
+    if (out_err_active) *out_err_active = err_active;
+    if (err_active) return SB_CURSOR_ERROR;
+    g_error_until = 0;
+    if (gold_mode) return SB_CURSOR_THINKING;
+    return (int)InterlockedCompareExchange(&g_cursor_state, 0, 0);
+}
+
 void sb_cursor_set_active(int active, int gold_mode) {
     g_aura_active = active ? 1 : 0;
     g_aura_gold = gold_mode ? 1 : 0;
-    if (!g_aura_active) {
+    DWORD now = GetTickCount();
+    int err_active = 0;
+    int eff = resolve_effective_state(g_aura_gold, now, &err_active);
+    if (!g_aura_active && !err_active) {
         hide_aura();
         return;
     }
     if (!ensure_aura_window()) return;
-    g_last_tick = GetTickCount();
-    g_aura_alpha = 0.25f;
-    render_aura_frame(g_aura_gold, 0);
+    g_last_tick = now;
+    if (g_aura_alpha < 0.25f) g_aura_alpha = 0.25f;
+    render_aura_frame(eff, 0);
     push_aura_to_cursor();
 }
 
-void sb_cursor_tick(int paused, int gold_mode) {
+int sb_cursor_tick(int paused, int gold_mode) {
     g_aura_gold = gold_mode ? 1 : 0;
-    if (!g_aura_active || paused) {
-        hide_aura();
-        return;
-    }
-    if (!ensure_aura_window()) return;
-
     DWORD now = GetTickCount();
+    int err_active = 0;
+    int eff = resolve_effective_state(g_aura_gold, now, &err_active);
+    if ((!g_aura_active && !err_active) || (paused && !err_active)) {
+        hide_aura();
+        return 0;
+    }
+    if (!ensure_aura_window()) return 0;
+
     float dt = (g_last_tick != 0) ? (float)(now - g_last_tick) / 1000.0f : 0.016f;
     if (dt < 0.001f) dt = 0.001f;
     if (dt > 0.08f)  dt = 0.08f;
@@ -288,10 +333,17 @@ void sb_cursor_tick(int paused, int gold_mode) {
     }
     int is_drag = (InterlockedCompareExchange(&g_dragging, 0, 0) != 0);
 
-    g_aura_phase += dt * (is_drag ? 6.2f : 4.2f);
+    float speed = (eff == SB_CURSOR_ERROR) ? 7.8f
+                : ((eff == SB_CURSOR_WAITING) ? 2.5f
+                : ((eff == SB_CURSOR_THINKING) ? 3.5f
+                : (is_drag ? 6.6f : 4.8f)));
+    g_aura_phase += dt * speed;
     if (g_aura_phase > SB_TAU) g_aura_phase -= SB_TAU;
 
-    if (g_aura_alpha < 1.0f) {
+    if (err_active && !g_aura_active) {
+        int rem = (int)(g_error_until - now);
+        g_aura_alpha = (rem < 400) ? clampf_01((float)rem / 400.0f) : 1.0f;
+    } else if (g_aura_alpha < 1.0f) {
         g_aura_alpha += dt * 7.5f;
         if (g_aura_alpha > 1.0f) g_aura_alpha = 1.0f;
     }
@@ -300,8 +352,9 @@ void sb_cursor_tick(int paused, int gold_mode) {
         if (g_ripple_t > 1.0f) g_ripple_t = 1.0f;
     }
 
-    render_aura_frame(g_aura_gold, is_drag);
+    render_aura_frame(eff, is_drag);
     push_aura_to_cursor();
+    return 1;
 }
 
 void sb_cursor_destroy(void) {

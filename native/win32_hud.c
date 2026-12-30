@@ -610,7 +610,7 @@ void sb_hud_destroy(void) {
 /* Lightweight background UI/hook pump so CLI live runs (`skyblood ask --mode live --native`)
    always show the transparent HUD + pulsing cursor ring and arm K / Q / Esc stop. */
 extern void sb_cursor_set_active(int active, int gold_mode);
-extern void sb_cursor_tick(int paused, int gold_mode);
+extern int  sb_cursor_tick(int paused, int gold_mode);
 extern void sb_hud_reset_turn_flags(void);
 
 static HANDLE g_cli_guard_thread = NULL;
