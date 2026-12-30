@@ -552,8 +552,22 @@ fn strip_polite_prefix(low: str) -> str {
 }
 
 // Fast local grammar: handles common natural EN/FR voice & text phrases with zero LLM call.
+fn strip_trailing_punct(s: str) -> str {
+    let t = s.trim()
+    while !t.is_empty() {
+        let last = t[t.len() - 1u64..t.len()]
+        if last == "." || last == "!" || last == "?" || last == ";" {
+            t = t[0u64..t.len() - 1u64].trim()
+        } else {
+            break
+        }
+    }
+    t
+}
+
 pub fn instant_match(input: str) -> Option<Cmd> {
-    let low = strip_polite_prefix(std.text.ascii_lower_str(input.trim()))
+    let cleaned_in = strip_trailing_punct(input.trim())
+    let low = strip_polite_prefix(std.text.ascii_lower_str(cleaned_in))
     if low.is_empty() {
         return .None
     }
@@ -653,9 +667,9 @@ pub fn instant_match(input: str) -> Option<Cmd> {
             return .Some(Cmd.WindowAction { action: "center" })
         }
     }
-    let raw_low = std.text.ascii_lower_str(input.trim())
+    let raw_low = std.text.ascii_lower_str(cleaned_in)
     if raw_low.starts_with("focus ") || raw_low.starts_with("switch to ") {
-        let raw_t = input.trim()
+        let raw_t = cleaned_in
         let p_len = if raw_low.starts_with("focus ") { 6u64 } else { 10u64 }
         let target = raw_t[p_len..raw_t.len()].trim()
         let t_low = std.text.ascii_lower_str(target)
@@ -686,7 +700,7 @@ pub fn instant_match(input: str) -> Option<Cmd> {
         }
     }
     if raw_low.starts_with("open ") || raw_low.starts_with("ouvre ") {
-        let raw_t = input.trim()
+        let raw_t = cleaned_in
         let p_len = if raw_low.starts_with("open ") { 5u64 } else { 6u64 }
         let app = raw_t[p_len..raw_t.len()].trim()
         let app_low = std.text.ascii_lower_str(app)
