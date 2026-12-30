@@ -468,6 +468,20 @@ fn call_codex(prompt: str, model: str, timeout_ns: u64) -> BackendReply needs { 
             elapsed_ms: 0u64,
         }
     }
+    let home = env_or_empty("USERPROFILE")
+    let api_key = env_or_empty("OPENAI_API_KEY")
+    if !home.is_empty() && api_key.is_empty() {
+        let auth_p = std.path.join(home, ".codex\\auth.json")
+        if !fs_exists(auth_p) {
+            return BackendReply {
+                kind: BackendKind.Codex,
+                ok: false,
+                raw_text: "",
+                error: "codex not signed in (~/.codex/auth.json missing) — run `codex` once in a terminal to sign in",
+                elapsed_ms: 0u64,
+            }
+        }
+    }
     let out_file = temp_output_path()
     let prompt_file = "${out_file}.prompt.txt"
     let json_file = "${out_file}.json.log"
@@ -557,7 +571,7 @@ fn call_codex(prompt: str, model: str, timeout_ns: u64) -> BackendReply needs { 
             kind: BackendKind.Codex,
             ok: false,
             raw_text: text,
-            error: if hint.is_empty() { "codex timed out (${elapsed_ms}ms)" } else { "codex timed out (${elapsed_ms}ms): $hint" },
+            error: if hint.is_empty() { "codex timed out (${elapsed_ms}ms) — tip: open `codex` once in a terminal after updating" } else { "codex timed out (${elapsed_ms}ms): $hint" },
             elapsed_ms: elapsed_ms,
         }
     }

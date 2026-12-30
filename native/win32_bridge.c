@@ -3257,7 +3257,8 @@ int32_t sb_win_run_cli_setup(int32_t kind) {
         ps_script =
             L"Write-Host '=== Installing OpenAI Codex CLI (codex) ===' -ForegroundColor Cyan; "
             L"irm https://chatgpt.com/codex/install.ps1 | iex; "
-            L"Write-Host ''; Write-Host 'After installing, run: codex (to sign in), then click Doctor or restart SkyBlood.' -ForegroundColor Green";
+            L"Write-Host ''; Write-Host 'Starting codex once so you can sign in & initialize cache (close when done)...' -ForegroundColor Green; "
+            L"if (Get-Command codex -ErrorAction SilentlyContinue) { codex }";
     } else if (kind == 3) {
         ps_script =
             L"Write-Host '=== Installing Claude Code CLI (claude) ===' -ForegroundColor Cyan; "
