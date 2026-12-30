@@ -3256,9 +3256,7 @@ int32_t sb_win_run_cli_setup(int32_t kind) {
     } else if (kind == 2) {
         ps_script =
             L"Write-Host '=== Installing OpenAI Codex CLI (codex) ===' -ForegroundColor Cyan; "
-            L"if (Get-Command winget -ErrorAction SilentlyContinue) { winget install -e --id OpenAI.Codex } "
-            L"elseif (Get-Command npm -ErrorAction SilentlyContinue) { npm install -g @openai/codex } "
-            L"else { Write-Host 'Neither winget nor npm found. Install Node.js LTS or App Installer, then run: npm install -g @openai/codex' -ForegroundColor Yellow }; "
+            L"irm https://chatgpt.com/codex/install.ps1 | iex; "
             L"Write-Host ''; Write-Host 'After installing, run: codex (to sign in), then click Doctor or restart SkyBlood.' -ForegroundColor Green";
     } else if (kind == 3) {
         ps_script =
