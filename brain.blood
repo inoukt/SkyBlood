@@ -1361,6 +1361,27 @@ pub fn parse_watch_request(req: str) -> Option<WatchSpec> {
     } else {
         return .None
     }
+    // Optional trailing timeout token (e.g. "watch until text foo 2s" or "... for 10s")
+    let b_parts = body.split(" ")
+    if b_parts.len() >= 2u64 {
+        let last_tok = std.text.ascii_lower_str(b_parts[b_parts.len() - 1u64].trim())
+        let t_mult = if last_tok.ends_with("m") { 60u64 } else if last_tok.ends_with("s") { 1u64 } else if last_tok.ends_with("h") { 3600u64 } else { 0u64 }
+        if t_mult > 0u64 && last_tok.len() >= 2u64 {
+            let tn = parse_small_u64(last_tok[0u64..(last_tok.len() - 1u64)])
+            if tn > 0u64 {
+                timeout_secs = tn * t_mult
+                if timeout_secs > 7200u64 { timeout_secs = 7200u64 }
+                let cut = body.len() - last_tok.len()
+                body = body[0u64..cut].trim()
+                if std.text.ascii_lower_str(body).ends_with(" for") && body.len() > 4u64 {
+                    body = body[0u64..(body.len() - 4u64)].trim()
+                }
+            }
+        }
+    }
+    if std.text.ascii_lower_str(body).starts_with("text ") && body.len() > 5u64 {
+        body = body[5u64..body.len()].trim()
+    }
 
     if body.is_empty() { return .None }
 
@@ -2659,11 +2680,11 @@ priv fn run_turn_inner(
                                 Cmd.FocusWindow { .. } => true,
                                 _ => false,
                             }
-                            if is_done_c { stream_has_done = true }
-                            if is_obs_c { stream_has_obs = true }
-                            if stream_aborted || stream_redir || stream_hit_obs {
+                            if stream_aborted || stream_redir || stream_hit_obs || stream_has_done {
                                 continue
                             }
+                            if is_done_c { stream_has_done = true }
+                            if is_obs_c { stream_has_obs = true }
                             if !stream_deferred.is_empty() || is_defer_kind {
                                 stream_deferred.push(move cmd)
                                 continue

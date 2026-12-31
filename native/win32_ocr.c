@@ -328,16 +328,32 @@ int sb_ocr_scan_rect(RECT rc, SbOcrItem *out, int max_out) {
 
 /* Public FFI helper: run offline Windows OCR on the active target window and format readable lines. */
 extern HWND sb_win_active_target_hwnd_pub(void);
+extern int32_t sb_win_ghost_active(void);
+extern int32_t sb_ghost_capture_png(const uint8_t *path_ptr, uint64_t path_len, int32_t max_edge);
 
 uint64_t sb_win_ocr_active(uint8_t *buf, uint64_t cap) {
     if (!buf || cap < 32) return 0;
-    HWND hwnd = sb_win_active_target_hwnd_pub();
-    if (!hwnd || !IsWindow(hwnd)) return 0;
-    RECT wr;
-    if (!GetWindowRect(hwnd, &wr)) return 0;
-
     SbOcrItem items[64];
-    int n = sb_ocr_scan_rect(wr, items, 64);
+    int n = 0;
+    if (sb_win_ghost_active()) {
+        wchar_t tmp_dir[MAX_PATH] = {0}, bmp_w[MAX_PATH] = {0};
+        char bmp_u8[MAX_PATH * 2] = {0};
+        DWORD tl = GetTempPathW(MAX_PATH, tmp_dir);
+        if (tl > 0 && tl < MAX_PATH - 32) {
+            swprintf_s(bmp_w, MAX_PATH, L"%ssb_ghost_ocr.bmp", tmp_dir);
+            int bl = WideCharToMultiByte(CP_UTF8, 0, bmp_w, -1, bmp_u8, (int)sizeof(bmp_u8) - 1, NULL, NULL);
+            if (bl > 1 && sb_ghost_capture_png((const uint8_t *)bmp_u8, (uint64_t)(bl - 1), 1600) == 0) {
+                n = sb_ocr_scan_bmp_file(bmp_w, 0, 0, items, 64);
+                DeleteFileW(bmp_w);
+            }
+        }
+    } else {
+        HWND hwnd = sb_win_active_target_hwnd_pub();
+        if (!hwnd || !IsWindow(hwnd)) return 0;
+        RECT wr;
+        if (!GetWindowRect(hwnd, &wr)) return 0;
+        n = sb_ocr_scan_rect(wr, items, 64);
+    }
     uint64_t pos = 0;
     int hdr = snprintf((char *)buf, (size_t)cap, "OCR (%d lines, 0-token Windows.Media.Ocr):\n", n);
     if (hdr > 0 && (uint64_t)hdr < cap) pos = (uint64_t)hdr;
