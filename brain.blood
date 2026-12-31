@@ -2150,7 +2150,19 @@ priv fn run_turn_inner(
         }
         last_backend = backend_name(svg_reply.kind)
         log_debug("SVG ART REPLY (paste=$is_paste ${svg_reply.elapsed_ms}ms ok=${svg_reply.ok})", if svg_reply.ok { svg_reply.raw_text } else { svg_reply.error })
-        emit_gui(opts, "  \u{00B7} [SVG-REPLY] ${svg_reply.elapsed_ms}ms · ${svg_reply.raw_text.len()}B · ok=${svg_reply.ok}\n")
+        if svg_reply.ok {
+            emit_gui(opts, "  \u{00B7} [SVG-REPLY] ${svg_reply.elapsed_ms}ms · ${svg_reply.raw_text.len()}B · ok=true (${format_tok_num(svg_reply.total_tokens)} tok)\n")
+            let shown_svg = 0u64
+            for sline in svg_reply.raw_text.lines() {
+                let st = sline.trim()
+                if !st.is_empty() && shown_svg < 8u64 && !contains_sensitive_data(st) {
+                    emit_gui(opts, "      ${clip_str(st, 120u64)}\n")
+                    shown_svg = shown_svg + 1u64
+                }
+            }
+        } else {
+            emit_gui(opts, "  \u{00B7} [SVG-REPLY] ${svg_reply.elapsed_ms}ms · ${svg_reply.raw_text.len()}B · ok=false · err: ${clip_str(svg_reply.error, 140u64)}\n")
+        }
         if Win32Bridge.esc_down() != 0i32 || Win32Bridge.soft_stop() != 0i32 {
             if opts.gui_mode { gui_set_reasoning(false, "") }
             let rec = TurnRecord {
@@ -2694,12 +2706,12 @@ priv fn run_turn_inner(
         if reply.ok {
             let dbg_parsed = parse_plan(reply.raw_text)
             emit_gui(opts, "  \u{00B7} [REPLY] hop ${hop + 1u64} · ${reply.elapsed_ms}ms · ${reply.raw_text.len()}B · ${dbg_parsed.cmds.len()} cmd(s)\n")
-            let note_shown = 0u64
-            for nline in dbg_parsed.skipped {
-                let nt = nline.trim()
-                if !nt.is_empty() && note_shown < 4u64 && !contains_sensitive_data(nt) {
-                    emit_gui(opts, "  \u{00B7} [THOUGHT] ${clip_str(nt, 140u64)}\n")
-                    note_shown = note_shown + 1u64
+            let raw_shown = 0u64
+            for rline in reply.raw_text.lines() {
+                let rt = rline.trim()
+                if !rt.is_empty() && raw_shown < 12u64 && !contains_sensitive_data(rt) {
+                    emit_gui(opts, "      [ANS] ${clip_str(rt, 130u64)}\n")
+                    raw_shown = raw_shown + 1u64
                 }
             }
         } else {

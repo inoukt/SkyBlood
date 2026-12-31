@@ -15,6 +15,11 @@ extern int32_t sb_win_esc_down(void);
 extern int32_t sb_win_soft_stop(void);
 extern int32_t sb_win_ghost_active(void);
 extern void    sb_ghost_set_svg_progress(int shape_num);
+extern void    sb_gui_append_log(const uint8_t *ptr, uint64_t len);
+
+static void svg_log_live(const char *msg) {
+    if (msg && msg[0]) sb_gui_append_log((const uint8_t *)msg, (uint64_t)strlen(msg));
+}
 extern int32_t sb_gui_check_pause(void);
 extern int32_t sb_win_click(int32_t x, int32_t y, int32_t button, int32_t count);
 extern int32_t sb_win_drag(int32_t x1, int32_t y1, int32_t x2, int32_t y2, int32_t steps);
@@ -370,8 +375,13 @@ static void select_paint_color(SvgPaintState *paint, SvgColor color) {
     if (paint->color.valid && paint->color.r == color.r &&
         paint->color.g == color.g && paint->color.b == color.b) return;
 
-    color.valid = sb_win_click_nearest_swatch(color.r, color.g, color.b) == 0;
+    int rc = sb_win_click_nearest_swatch(color.r, color.g, color.b);
+    color.valid = (rc == 0);
     paint->color = color;
+    char clog[96];
+    snprintf(clog, sizeof(clog), "    [SVG-COLOR] #%02x%02x%02x (%s)\n",
+             (unsigned)color.r, (unsigned)color.g, (unsigned)color.b, (rc == 0) ? "ok" : "miss");
+    svg_log_live(clog);
 }
 
 static HWND g_svg_target_hwnd = NULL;
@@ -958,6 +968,21 @@ int32_t sb_win_draw_svg_ex(const uint8_t *svg_ptr, uint64_t svg_len, int32_t cl,
         const char *gt = strchr(lt, '>');
         if (!gt) break;
         size_t tlen = (size_t)(gt - lt + 1);
+        if (tlen > 1 && (_strnicmp(lt, "<rect", 5) == 0 || _strnicmp(lt, "<circle", 7) == 0 ||
+            _strnicmp(lt, "<ellipse", 8) == 0 || _strnicmp(lt, "<line", 5) == 0 ||
+            _strnicmp(lt, "<polygon", 8) == 0 || _strnicmp(lt, "<polyline", 9) == 0 ||
+            _strnicmp(lt, "<path", 5) == 0 || _strnicmp(lt, "<text", 5) == 0)) {
+            char tag_snip[80];
+            size_t copy_n = (tlen < 72) ? tlen : 72;
+            memcpy(tag_snip, lt, copy_n);
+            tag_snip[copy_n] = '\0';
+            for (size_t k = 0; k < copy_n; k++) {
+                if (tag_snip[k] == '\r' || tag_snip[k] == '\n') tag_snip[k] = ' ';
+            }
+            char slog[128];
+            snprintf(slog, sizeof(slog), "    [SVG #%d] %s%s\n", drawn + 1, tag_snip, (tlen > 72) ? "..." : "");
+            svg_log_live(slog);
+        }
         p = gt + 1;
 
         if (_strnicmp(lt, "<defs", 5) == 0) { in_defs = 1; continue; }

@@ -223,6 +223,8 @@ pub fn codex_stream_start(mut w: CodexWorker, sys: str, prompt: str, model: str,
     let input_json = codex_build_turn_input(prompt, vis_path)
     let turn_params = "{\"threadId\":$tid_json,\"input\":$input_json,\"sandboxPolicy\":{\"type\":\"readOnly\",\"networkAccess\":false},\"approvalPolicy\":\"never\",\"effort\":$effort_json,\"serviceTierForTurn\":$tier_json}"
     let turn_req = "{\"jsonrpc\":\"2.0\",\"id\":$turn_req_id,\"method\":\"turn/start\",\"params\":$turn_params}\n"
+    let vis_tag = if vis_path.is_empty() { "no" } else { "yes" }
+    gui_append_log("  \u{00B7} [CODEX-REQ] turn/start id=$turn_req_id model=${parsed_spec.0} effort=${if parsed_spec.1.is_empty() { "default" } else { parsed_spec.1 }} tier=${if parsed_spec.2.is_empty() { "default" } else { parsed_spec.2 }} vision=$vis_tag (${prompt.len()}B)\n")
     // Once this write succeeds, fallback would risk sending a duplicate turn.
     if !codex_write(mut w, turn_req) { stop_codex_worker(mut w); return false }
     w.active = true
