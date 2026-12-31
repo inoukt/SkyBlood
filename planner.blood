@@ -16,9 +16,19 @@ pub struct ProviderStats {
     pub recoveries: u64 = 0u64,
 }
 
+fn backend_kind_from_used(used: str, fallback: BackendKind) -> BackendKind {
+    let low = std.text.ascii_lower_str(used.trim())
+    if low.starts_with("agy") { return BackendKind.Agy }
+    if low.starts_with("codex") { return BackendKind.Codex }
+    if low.starts_with("claude") { return BackendKind.Claude }
+    if low.starts_with("demo") { return BackendKind.Demo }
+    fallback
+}
+
 fn finish_metrics(mut s: Session, kind: BackendKind, record: TurnRecord, wall_ms: u64) {
     if record.instant { s.local_runs = s.local_runs + 1u64; return }
-    let i = provider_slot(mut s, kind)
+    let actual_kind = backend_kind_from_used(record.backend_used, kind)
+    let i = provider_slot(mut s, actual_kind)
     let row = s.performance[i].clone()
     row.turns = row.turns + 1u64
     row.wall = row.wall + wall_ms

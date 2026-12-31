@@ -1139,10 +1139,11 @@ pub fn agy_stream_next(mut w: AgyWorker, wait_ns: u64) -> StreamPoll needs { std
     // 2. If final result already arrived, flush any trailing partial line, then finish cleanly.
     if w.stream_has_result {
         let rem_line = w.stream_line_buf.trim()
-        if !rem_line.is_empty() {
+        if w.stream_res_ok && !rem_line.is_empty() {
             w.stream_line_buf = ""
             return StreamPoll.Line { text: rem_line }
         }
+        w.stream_line_buf = ""
         let elapsed_ms = (std.perf.now_ns() - w.stream_t0) / 1_000_000u64
         w.stream_active = false
         w.stream_has_result = false

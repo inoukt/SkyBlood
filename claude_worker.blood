@@ -229,11 +229,12 @@ pub fn claude_stream_next(mut w: ClaudeWorker, wait_ns: u64) -> StreamPoll needs
         .None => {},
     }
     if w.stream_has_result {
-        if !w.stream_line_buf.trim().is_empty() {
+        if w.stream_res_ok && !w.stream_line_buf.trim().is_empty() {
             let last = w.stream_line_buf.trim()
             w.stream_line_buf = ""
             return StreamPoll.Line { text: last }
         }
+        w.stream_line_buf = ""
         w.stream_active = false
         w.turns = w.turns + 1u64
         let elapsed = (std.perf.now_ns() - w.stream_t0) / 1_000_000u64

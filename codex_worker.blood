@@ -291,11 +291,12 @@ pub fn codex_stream_next(mut w: CodexWorker, wait_ns: u64) -> StreamPoll needs {
     if !w.active { return StreamPoll.Done { reply: BackendReply { kind: BackendKind.Codex, ok: false, raw_text: "", error: "stream not active", elapsed_ms: 0u64 } } }
     match pop_str_line(mut w.line_buf) { .Some(s) => return StreamPoll.Line { text: s }, .None => {} }
     if w.turn_done {
-        if !w.line_buf.trim().is_empty() {
+        if w.turn_ok && !w.line_buf.trim().is_empty() {
             let tail = w.line_buf.trim()
             w.line_buf = ""
             return StreamPoll.Line { text: tail }
         }
+        w.line_buf = ""
         w.active = false
         w.turns = w.turns + 1u64
         let elapsed = (std.perf.now_ns() - w.t0) / 1_000_000u64
