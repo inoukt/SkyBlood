@@ -11,6 +11,7 @@ pub struct ClaudeWorker {
     pub turns: u64,
     pub stream_active: bool,
     pub stream_t0: u64,
+    pub stream_timeout_ns: u64,
     pub stream_deadline: u64,
     pub stream_line_buf: str,
     pub stream_text: str,
@@ -32,6 +33,7 @@ pub fn new_claude_worker() -> ClaudeWorker {
         turns: 0u64,
         stream_active: false,
         stream_t0: 0u64,
+        stream_timeout_ns: 60_000_000_000u64,
         stream_deadline: 0u64,
         stream_line_buf: "",
         stream_text: "",
@@ -207,7 +209,8 @@ pub fn claude_stream_start(mut w: ClaudeWorker, system_prompt: str, user_prompt:
     match move prev { .Some(old_c) => old_c.abort(), .None => {} }
     w.stream_active = true
     w.stream_t0 = std.perf.now_ns()
-    w.stream_deadline = w.stream_t0 + timeout_ns
+    w.stream_timeout_ns = if timeout_ns == 0u64 { 60_000_000_000u64 } else { timeout_ns }
+    w.stream_deadline = w.stream_t0 + w.stream_timeout_ns
     w.stream_line_buf = ""
     w.stream_text = ""
     w.stream_has_result = false
@@ -224,7 +227,10 @@ pub fn claude_stream_next(mut w: ClaudeWorker, wait_ns: u64) -> StreamPoll needs
         return StreamPoll.Done { reply: BackendReply { kind: BackendKind.Claude, ok: false, raw_text: "", error: "claude stream not active", elapsed_ms: 0u64 } }
     }
     match pop_claude_text_line(mut w.stream_line_buf) {
-        .Some(line) => return StreamPoll.Line { text: line },
+        .Some(line) => {
+            w.stream_deadline = std.perf.now_ns() + w.stream_timeout_ns
+            return StreamPoll.Line { text: line }
+        },
         .None => {},
     }
     if w.stream_has_result {
@@ -317,7 +323,10 @@ pub fn claude_stream_next(mut w: ClaudeWorker, wait_ns: u64) -> StreamPoll needs
         let elapsed = (std.perf.now_ns() - w.stream_t0) / 1_000_000u64
         return StreamPoll.Done { reply: BackendReply { kind: BackendKind.Claude, ok: false, raw_text: "", error: if read_error.is_empty() { "claude connection closed unexpectedly" } else { read_error }, elapsed_ms: elapsed } }
     }
-    if got > 0u64 { w.pending.push_bytes(chunk.view_of()) }
+    if got > 0u64 {
+        w.pending.push_bytes(chunk.view_of())
+        w.stream_deadline = std.perf.now_ns() + w.stream_timeout_ns
+    }
     let prev = std.mem.replace(mut w.child, .Some(move child))
     match move prev { .Some(old_c) => old_c.abort(), .None => {} }
     StreamPoll.Wait

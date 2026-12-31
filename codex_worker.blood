@@ -10,6 +10,7 @@ pub struct CodexWorker {
     pub turns: u64,
     pub active: bool,
     pub t0: u64,
+    pub timeout_ns: u64,
     pub deadline: u64,
     pub output: str,
     pub line_buf: str,
@@ -33,6 +34,7 @@ pub fn new_codex_worker() -> CodexWorker {
         turns: 0u64,
         active: false,
         t0: 0u64,
+        timeout_ns: 60_000_000_000u64,
         deadline: 0u64,
         output: "",
         line_buf: "",
@@ -122,7 +124,10 @@ fn codex_wait_response(mut w: CodexWorker, wanted: u64, timeout_ns: u64) -> Opti
             e => match e.kind { std.sys.IoKind.TimedOut => { timed = true; 0u64 }, _ => { child.abort(); return .None } },
         }
         if n == 0u64 && !timed { child.abort(); return .None }
-        if n > 0u64 { w.pending.push_bytes(chunk.view_of()) }
+        if n > 0u64 {
+        w.pending.push_bytes(chunk.view_of())
+        w.deadline = std.perf.now_ns() + w.timeout_ns
+    }
         let previous = std.mem.replace(mut w.child, .Some(move child))
         match move previous { .Some(old) => old.abort(), .None => {} }
     }
@@ -170,6 +175,15 @@ pub fn warm_codex_worker(mut w: CodexWorker, model: str) -> bool needs { std.sys
     true
 }
 
+fn codex_build_turn_input(prompt: str, img_path: str) -> str {
+    let prompt_json = std.json.encode(prompt)
+    if img_path.trim().is_empty() {
+        return "[{\"type\":\"text\",\"text\":$prompt_json}]"
+    }
+    let img_json = std.json.encode(img_path.trim())
+    "[{\"type\":\"text\",\"text\":$prompt_json},{\"type\":\"localImage\",\"path\":$img_json}]"
+}
+
 pub fn codex_stream_start(mut w: CodexWorker, sys: str, prompt: str, model: str, timeout_ns: u64) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
     if w.active || !warm_codex_worker(mut w, model) { return false }
     // Start an isolated, read-only thread in an empty temp cwd so Codex never scans repo files.
@@ -193,17 +207,22 @@ pub fn codex_stream_start(mut w: CodexWorker, sys: str, prompt: str, model: str,
     if w.thread_id.is_empty() { stop_codex_worker(mut w); return false }
     w.request_id = w.request_id + 1u64
     let turn_req_id = w.request_id
-    let prompt_json = std.json.encode(prompt)
     let tid_json = std.json.encode(w.thread_id)
     let effort_json = if !parsed_spec.1.is_empty() { std.json.encode(parsed_spec.1) } else { "null" }
     let tier_json = if !parsed_spec.2.is_empty() { std.json.encode(parsed_spec.2) } else { "null" }
-    let turn_params = "{\"threadId\":$tid_json,\"input\":[{\"type\":\"text\",\"text\":$prompt_json}],\"sandboxPolicy\":{\"type\":\"readOnly\",\"networkAccess\":false},\"approvalPolicy\":\"never\",\"effort\":$effort_json,\"serviceTierForTurn\":$tier_json}"
+    let vis_path = if prompt.contains("skyblood-vision.jpg") {
+        let vp = std.path.join(win_exe_dir(), "skyblood-vision.jpg")
+        if fs_exists(vp) { vp } else { "" }
+    } else { "" }
+    let input_json = codex_build_turn_input(prompt, vis_path)
+    let turn_params = "{\"threadId\":$tid_json,\"input\":$input_json,\"sandboxPolicy\":{\"type\":\"readOnly\",\"networkAccess\":false},\"approvalPolicy\":\"never\",\"effort\":$effort_json,\"serviceTierForTurn\":$tier_json}"
     let turn_req = "{\"jsonrpc\":\"2.0\",\"id\":$turn_req_id,\"method\":\"turn/start\",\"params\":$turn_params}\n"
     // Once this write succeeds, fallback would risk sending a duplicate turn.
     if !codex_write(mut w, turn_req) { stop_codex_worker(mut w); return false }
     w.active = true
     w.t0 = std.perf.now_ns()
-    w.deadline = w.t0 + timeout_ns
+    w.timeout_ns = if timeout_ns == 0u64 { 60_000_000_000u64 } else { timeout_ns }
+    w.deadline = w.t0 + w.timeout_ns
     w.output = ""
     w.line_buf = ""
     w.in_tok = 0u64
@@ -303,7 +322,13 @@ fn parse_codex_fatal_error(line: str, req_id: u64) -> Option<str> {
 
 pub fn codex_stream_next(mut w: CodexWorker, wait_ns: u64) -> StreamPoll needs { std.sys.Process } {
     if !w.active { return StreamPoll.Done { reply: BackendReply { kind: BackendKind.Codex, ok: false, raw_text: "", error: "stream not active", elapsed_ms: 0u64 } } }
-    match pop_str_line(mut w.line_buf) { .Some(s) => return StreamPoll.Line { text: s }, .None => {} }
+    match pop_str_line(mut w.line_buf) {
+        .Some(s) => {
+            w.deadline = std.perf.now_ns() + w.timeout_ns
+            return StreamPoll.Line { text: s }
+        },
+        .None => {},
+    }
     if w.turn_done {
         if w.turn_ok && !w.line_buf.trim().is_empty() {
             let tail = w.line_buf.trim()
@@ -422,7 +447,10 @@ pub fn codex_stream_next(mut w: CodexWorker, wait_ns: u64) -> StreamPoll needs {
         w.active = false
         return StreamPoll.Done { reply: BackendReply { kind: BackendKind.Codex, ok: false, raw_text: "", error: "Codex app-server closed unexpectedly", elapsed_ms: (std.perf.now_ns() - w.t0) / 1_000_000u64 } }
     }
-    if n > 0u64 { w.pending.push_bytes(chunk.view_of()) }
+    if n > 0u64 {
+        w.pending.push_bytes(chunk.view_of())
+        w.deadline = std.perf.now_ns() + w.timeout_ns
+    }
     let previous = std.mem.replace(mut w.child, .Some(move child))
     match move previous { .Some(old) => old.abort(), .None => {} }
     StreamPoll.Wait
@@ -492,4 +520,10 @@ test "codex app-server delta, token usage, completion, and error fixtures" {
         .None => assert false,
     }
     assert parse_codex_model_spec(":low").is_none()
+
+    let inp_txt = codex_build_turn_input("draw a car", "")
+    assert !inp_txt.contains("localImage")
+    let inp_img = codex_build_turn_input("inspect skyblood-vision.jpg", "C:\\tmp\\skyblood-vision.jpg")
+    assert inp_img.contains("\"type\":\"localImage\"")
+    assert inp_img.contains("skyblood-vision.jpg")
 }
