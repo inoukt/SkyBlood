@@ -64,6 +64,7 @@ typedef enum {
     GREQ_WINDOW_ACTION,
     GREQ_VISUAL_HASH,
     GREQ_CAPTURE_IMG,
+    GREQ_CLICK_SWATCH,
     GREQ_ENTER_PREP,
     GREQ_QUIT
 } GhostReqKind;
@@ -126,6 +127,92 @@ typedef struct {
 } GhostElem;
 static GhostElem g_ghost_elems[96];
 static int       g_ghost_elem_cnt = 0;
+
+/* Cached Ghost Paint ribbon color swatches (pixel-scanned via PrintWindow) */
+typedef struct {
+    uint8_t r, g, b;
+    int32_t rx, ry;
+} GhostSwatch;
+static GhostSwatch g_ghost_swatches[48];
+static int         g_ghost_swatch_cnt = 0;
+static HWND        g_ghost_swatch_hwnd = NULL;
+static int         g_ghost_swatch_w = 0;
+static int         g_ghost_swatch_h = 0;
+
+static void ghost_scan_ribbon_swatches(HWND hw, int sw, int sh) {
+    if (g_ghost_swatch_hwnd == hw && g_ghost_swatch_w == sw && g_ghost_swatch_h == sh && g_ghost_swatch_cnt >= 8) {
+        return;
+    }
+    g_ghost_swatch_cnt = 0;
+    g_ghost_swatch_hwnd = hw;
+    g_ghost_swatch_w = sw;
+    g_ghost_swatch_h = sh;
+    if (sw < 300 || sh < 180) return;
+
+    HDC screen = GetDC(NULL);
+    if (!screen) return;
+    HDC dc = CreateCompatibleDC(screen);
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = sw;
+    bi.bmiHeader.biHeight = -sh;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    uint32_t *bits = NULL;
+    HBITMAP bmp = dc ? CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&bits, NULL, 0) : NULL;
+    if (dc && bmp && bits) {
+        HGDIOBJ old = SelectObject(dc, bmp);
+        BOOL ok = PrintWindow(hw, dc, PW_RENDERFULLCONTENT);
+        if (!ok) ok = PrintWindow(hw, dc, 0);
+        if (ok) {
+            int y_min = 48;
+            int y_max = (sh < 165) ? (sh - 8) : 155;
+            int x_min = (sw * 52) / 100;
+            int x_max = sw - 12;
+            for (int y = y_min; y <= y_max && g_ghost_swatch_cnt < 48; y += 4) {
+                for (int x = x_min; x <= x_max && g_ghost_swatch_cnt < 48; x += 4) {
+                    uint32_t c0 = bits[y * sw + x];
+                    int r0 = (int)((c0 >> 16) & 0xFF);
+                    int g0 = (int)((c0 >> 8)  & 0xFF);
+                    int b0 = (int)(c0 & 0xFF);
+                    /* Skip off-white / light-gray Paint ribbon chrome (keep pure white >=252 and true colors/grays) */
+                    if (r0 >= 235 && r0 <= 250 && g0 >= 235 && g0 <= 250 && b0 >= 235 && b0 <= 250) continue;
+                    /* Require a uniform 9x9 solid swatch patch */
+                    int uniform = 1;
+                    static const int offs[4][2] = { {-3,-3}, {3,-3}, {-3,3}, {3,3} };
+                    for (int k = 0; k < 4; k++) {
+                        uint32_t ck = bits[(y + offs[k][1]) * sw + (x + offs[k][0])];
+                        int rk = (int)((ck >> 16) & 0xFF);
+                        int gk = (int)((ck >> 8)  & 0xFF);
+                        int bk = (int)(ck & 0xFF);
+                        if (abs(rk - r0) > 4 || abs(gk - g0) > 4 || abs(bk - b0) > 4) { uniform = 0; break; }
+                    }
+                    if (!uniform) continue;
+                    /* Deduplicate nearby pixels belonging to the same swatch tile */
+                    int dup = 0;
+                    for (int i = 0; i < g_ghost_swatch_cnt; i++) {
+                        if (abs(g_ghost_swatches[i].rx - x) < 14 && abs(g_ghost_swatches[i].ry - y) < 14) {
+                            dup = 1; break;
+                        }
+                    }
+                    if (dup) continue;
+                    g_ghost_swatches[g_ghost_swatch_cnt].r = (uint8_t)r0;
+                    g_ghost_swatches[g_ghost_swatch_cnt].g = (uint8_t)g0;
+                    g_ghost_swatches[g_ghost_swatch_cnt].b = (uint8_t)b0;
+                    g_ghost_swatches[g_ghost_swatch_cnt].rx = x;
+                    g_ghost_swatches[g_ghost_swatch_cnt].ry = y;
+                    g_ghost_swatch_cnt++;
+                }
+            }
+        }
+        SelectObject(dc, old);
+    }
+    if (bmp) DeleteObject(bmp);
+    if (dc) DeleteDC(dc);
+    ReleaseDC(NULL, screen);
+}
 
 void sb_ghost_shutdown(void);
 
@@ -1130,6 +1217,30 @@ static void handle_ghost_rpc(void) {
             g_rpc.u64_out = h;
             break;
         }
+        case GREQ_CLICK_SWATCH: {
+            HWND hw = ghost_pick_target();
+            if (!hw) { g_rpc.rc = -2; break; }
+            RECT wr;
+            if (!GetWindowRect(hw, &wr)) { g_rpc.rc = -2; break; }
+            int sw = wr.right - wr.left;
+            int sh = wr.bottom - wr.top;
+            ghost_scan_ribbon_swatches(hw, sw, sh);
+            if (g_ghost_swatch_cnt <= 0) { g_rpc.rc = -3; break; }
+            int tr = g_rpc.a, tg = g_rpc.b, tb = g_rpc.c;
+            int best = 0;
+            int best_d = 0x7FFFFFFF;
+            for (int i = 0; i < g_ghost_swatch_cnt; i++) {
+                int dr = (int)g_ghost_swatches[i].r - tr;
+                int dg = (int)g_ghost_swatches[i].g - tg;
+                int db = (int)g_ghost_swatches[i].b - tb;
+                int d = dr * dr + dg * dg + db * db;
+                if (d < best_d) { best_d = d; best = i; }
+            }
+            ghost_do_click(wr.left + g_ghost_swatches[best].rx, wr.top + g_ghost_swatches[best].ry, 0, 1);
+            Sleep(20);
+            g_rpc.rc = 0;
+            break;
+        }
         case GREQ_ENTER_PREP:
             ensure_return_bar_on_ghost();
             break;
@@ -1919,4 +2030,12 @@ uint64_t sb_ghost_visual_hash(void) {
     uint64_t h = g_rpc.u64_out;
     LeaveCriticalSection(&g_rpc_cs);
     return h;
+}
+
+int32_t sb_ghost_click_swatch(uint8_t r, uint8_t g, uint8_t b) {
+    EnterCriticalSection(&g_rpc_cs);
+    g_rpc.a = (int32_t)r; g_rpc.b = (int32_t)g; g_rpc.c = (int32_t)b;
+    int rc = ghost_call_rpc(GREQ_CLICK_SWATCH);
+    LeaveCriticalSection(&g_rpc_cs);
+    return rc;
 }

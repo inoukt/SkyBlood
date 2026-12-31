@@ -2492,7 +2492,12 @@ static const char *classify_swatch_rgb(uint8_t r, uint8_t g, uint8_t b) {
     return pal[best_i].name;
 }
 
+extern int32_t sb_ghost_click_swatch(uint8_t r, uint8_t g, uint8_t b);
+
 int32_t sb_win_click_nearest_swatch(uint8_t r, uint8_t g, uint8_t b) {
+    if (sb_win_ghost_active()) {
+        return sb_ghost_click_swatch(r, g, b);
+    }
     const char *cname = classify_swatch_rgb(r, g, b);
     return sb_win_click_label((const uint8_t *)cname, (uint64_t)strlen(cname));
 }
