@@ -128,7 +128,9 @@ typedef struct {
 static GhostElem g_ghost_elems[96];
 static int       g_ghost_elem_cnt = 0;
 
-/* Cached Ghost Paint ribbon color swatches (pixel-scanned via PrintWindow) */
+/* Dynamic Ghost color swatch scanner (zero hardcoded palette coordinates):
+   Scans toolbar bands via PrintWindow for bordered solid color tiles (works across
+   Classic Paint, Win11 Paint, web art apps, GIMP, etc. at any size or DPI). */
 typedef struct {
     uint8_t r, g, b;
     int32_t rx, ry;
@@ -139,15 +141,82 @@ static HWND        g_ghost_swatch_hwnd = NULL;
 static int         g_ghost_swatch_w = 0;
 static int         g_ghost_swatch_h = 0;
 
+static void ghost_scan_band_swatches(const uint32_t *bits, int sw, int sh, int x0, int y0, int x1, int y1) {
+    if (x0 < 10) x0 = 10;
+    if (y0 < 10) y0 = 10;
+    if (x1 > sw - 11) x1 = sw - 11;
+    if (y1 > sh - 11) y1 = sh - 11;
+    for (int y = y0; y <= y1 && g_ghost_swatch_cnt < 128; y += 3) {
+        for (int x = x0; x <= x1 && g_ghost_swatch_cnt < 128; x += 3) {
+            uint32_t c0 = bits[y * sw + x];
+            int r0 = (int)((c0 >> 16) & 0xFF);
+            int g0 = (int)((c0 >> 8)  & 0xFF);
+            int b0 = (int)(c0 & 0xFF);
+            int mx = r0; if (g0 > mx) mx = g0; if (b0 > mx) mx = b0;
+            int mn = r0; if (g0 < mn) mn = g0; if (b0 < mn) mn = b0;
+            int sat = mx - mn;
+            /* Skip flat light-gray UI chrome (keep saturated colors, dark/black, mid-grays, and pure white) */
+            if (sat < 10 && mx > 205 && mx < 252) continue;
+
+            /* 1. Require a uniform 9x9 interior */
+            int uniform = 1;
+            static const int inner[4][2] = { {-4,-4}, {4,-4}, {-4,4}, {4,4} };
+            for (int k = 0; k < 4; k++) {
+                uint32_t ck = bits[(y + inner[k][1]) * sw + (x + inner[k][0])];
+                int rk = (int)((ck >> 16) & 0xFF);
+                int gk = (int)((ck >> 8)  & 0xFF);
+                int bk = (int)(ck & 0xFF);
+                if (abs(rk - r0) > 3 || abs(gk - g0) > 3 || abs(bk - b0) > 3) { uniform = 0; break; }
+            }
+            if (!uniform) continue;
+
+            /* 2. Require a contrasting tile edge within 6..12px on at least 3 sides (filters out flat backgrounds) */
+            int edges = 0;
+            static const int dirs[4][2] = { {-1,0}, {1,0}, {0,-1}, {0,1} };
+            for (int d = 0; d < 4; d++) {
+                int hit_edge = 0;
+                for (int r = 6; r <= 12; r += 2) {
+                    int ex = x + dirs[d][0] * r;
+                    int ey = y + dirs[d][1] * r;
+                    if (ex < 0 || ex >= sw || ey < 0 || ey >= sh) break;
+                    uint32_t ce = bits[ey * sw + ex];
+                    int re = (int)((ce >> 16) & 0xFF);
+                    int ge = (int)((ce >> 8)  & 0xFF);
+                    int be = (int)(ce & 0xFF);
+                    if (abs(re - r0) + abs(ge - g0) + abs(be - b0) >= 30) { hit_edge = 1; break; }
+                }
+                if (hit_edge) edges++;
+            }
+            if (edges < 3) continue;
+
+            /* 3. Deduplicate same-tile pixels and duplicate identical colors */
+            int dup = 0;
+            for (int i = 0; i < g_ghost_swatch_cnt; i++) {
+                int near_pos = (abs(g_ghost_swatches[i].rx - x) < 14 && abs(g_ghost_swatches[i].ry - y) < 14);
+                int same_col = (abs((int)g_ghost_swatches[i].r - r0) + abs((int)g_ghost_swatches[i].g - g0) + abs((int)g_ghost_swatches[i].b - b0)) < 12;
+                if (near_pos || same_col) { dup = 1; break; }
+            }
+            if (dup) continue;
+
+            g_ghost_swatches[g_ghost_swatch_cnt].r = (uint8_t)r0;
+            g_ghost_swatches[g_ghost_swatch_cnt].g = (uint8_t)g0;
+            g_ghost_swatches[g_ghost_swatch_cnt].b = (uint8_t)b0;
+            g_ghost_swatches[g_ghost_swatch_cnt].rx = x;
+            g_ghost_swatches[g_ghost_swatch_cnt].ry = y;
+            g_ghost_swatch_cnt++;
+        }
+    }
+}
+
 static void ghost_scan_ribbon_swatches(HWND hw, int sw, int sh) {
-    if (g_ghost_swatch_hwnd == hw && g_ghost_swatch_w == sw && g_ghost_swatch_h == sh && g_ghost_swatch_cnt >= 12) {
+    if (g_ghost_swatch_hwnd == hw && g_ghost_swatch_w == sw && g_ghost_swatch_h == sh && g_ghost_swatch_cnt >= 8) {
         return;
     }
     g_ghost_swatch_cnt = 0;
     g_ghost_swatch_hwnd = hw;
     g_ghost_swatch_w = sw;
     g_ghost_swatch_h = sh;
-    if (sw < 300 || sh < 180) return;
+    if (sw < 240 || sh < 160) return;
 
     HDC screen = GetDC(NULL);
     if (!screen) return;
@@ -167,48 +236,17 @@ static void ghost_scan_ribbon_swatches(HWND hw, int sw, int sh) {
         BOOL ok = PrintWindow(hw, dc, PW_RENDERFULLCONTENT);
         if (!ok) ok = PrintWindow(hw, dc, 0);
         if (ok) {
-            /* Scan the Paint Colors palette area (to the right of Color 1 / Color 2 boxes) */
-            int y_min = 56;
-            int y_max = (sh < 140) ? (sh - 8) : 132;
-            int x_min = (sw * 64) / 100;
-            int x_max = (sw * 90) / 100;
-            if (x_max > sw - 10) x_max = sw - 10;
-            for (int y = y_min; y <= y_max && g_ghost_swatch_cnt < 128; y += 3) {
-                for (int x = x_min; x <= x_max && g_ghost_swatch_cnt < 128; x += 3) {
-                    uint32_t c0 = bits[y * sw + x];
-                    int r0 = (int)((c0 >> 16) & 0xFF);
-                    int g0 = (int)((c0 >> 8)  & 0xFF);
-                    int b0 = (int)(c0 & 0xFF);
-                    int mx = r0; if (g0 > mx) mx = g0; if (b0 > mx) mx = b0;
-                    int mn = r0; if (g0 < mn) mn = g0; if (b0 < mn) mn = b0;
-                    /* Skip light ribbon chrome / borders / empty slots (keep pure white >=252 and true grays <=205) */
-                    if ((mx - mn) < 10 && mx > 205 && mx < 252) continue;
-                    /* Require a uniform 9x9 solid swatch patch */
-                    int uniform = 1;
-                    static const int offs[4][2] = { {-4,-4}, {4,-4}, {-4,4}, {4,4} };
-                    for (int k = 0; k < 4; k++) {
-                        uint32_t ck = bits[(y + offs[k][1]) * sw + (x + offs[k][0])];
-                        int rk = (int)((ck >> 16) & 0xFF);
-                        int gk = (int)((ck >> 8)  & 0xFF);
-                        int bk = (int)(ck & 0xFF);
-                        if (abs(rk - r0) > 3 || abs(gk - g0) > 3 || abs(bk - b0) > 3) { uniform = 0; break; }
-                    }
-                    if (!uniform) continue;
-                    /* Deduplicate nearby pixels belonging to the same swatch tile */
-                    int dup = 0;
-                    for (int i = 0; i < g_ghost_swatch_cnt; i++) {
-                        if (abs(g_ghost_swatches[i].rx - x) < 14 && abs(g_ghost_swatches[i].ry - y) < 14) {
-                            dup = 1; break;
-                        }
-                    }
-                    if (dup) continue;
-                    g_ghost_swatches[g_ghost_swatch_cnt].r = (uint8_t)r0;
-                    g_ghost_swatches[g_ghost_swatch_cnt].g = (uint8_t)g0;
-                    g_ghost_swatches[g_ghost_swatch_cnt].b = (uint8_t)b0;
-                    g_ghost_swatches[g_ghost_swatch_cnt].rx = x;
-                    g_ghost_swatches[g_ghost_swatch_cnt].ry = y;
-                    g_ghost_swatch_cnt++;
-                }
+            /* Scan full top toolbar band first (no hardcoded horizontal region) */
+            int top_h = sh / 4;
+            if (top_h > 220) top_h = 220;
+            if (top_h < 120) top_h = (sh < 120) ? sh : 120;
+            ghost_scan_band_swatches(bits, sw, sh, 10, 32, sw - 10, top_h);
+            /* If app keeps its palette on left or right dock instead of top ribbon, scan sidebars too */
+            if (g_ghost_swatch_cnt < 6) {
+                int side_w = sw / 4;
+                if (side_w > 260) side_w = 260;
+                ghost_scan_band_swatches(bits, sw, sh, 10, top_h, side_w, sh - 24);
+                ghost_scan_band_swatches(bits, sw, sh, sw - side_w, top_h, sw - 10, sh - 24);
             }
         }
         SelectObject(dc, old);
