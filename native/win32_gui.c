@@ -101,6 +101,7 @@ extern uint64_t sb_win_record_stop(uint8_t *buf, uint64_t cap);
 extern void sb_ocr_shutdown(void);
 extern int32_t sb_win_ghost_set(int32_t enable);
 extern int32_t sb_win_ghost_active(void);
+extern void    sb_ghost_set_status(const wchar_t *text, int state);
 extern void sb_ghost_shutdown(void);
 extern void sb_hud_set_owner(HWND owner, HWND input_edit);
 extern void sb_hud_set_active(int active);
@@ -3674,6 +3675,10 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 EnterCriticalSection(&g_cs);
                 wcsncpy_s(g_status_text, 512, wtext, _TRUNCATE);
                 LeaveCriticalSection(&g_cs);
+                if (sb_win_ghost_active()) {
+                    int gst = (InterlockedCompareExchange(&g_busy, 0, 0) != 0) ? 1 : 0;
+                    sb_ghost_set_status(gst ? wtext : L"", gst);
+                }
                 free(wtext);
                 if (g_mini_mode) InvalidateRect(hwnd, NULL, FALSE);
                 else InvalidateRect(hwnd, &g_rc_footer, FALSE);
@@ -3703,6 +3708,7 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             if (active && wtext && wtext[0]) {
                 wcsncpy_s(g_reasoning_msg, 256, wtext, _TRUNCATE);
                 wcsncpy_s(g_status_text, 512, wtext, _TRUNCATE);
+                if (sb_win_ghost_active()) sb_ghost_set_status(wtext, 4);
             } else if (!active) {
                 g_reasoning_msg[0] = L'\0';
             }
@@ -3741,6 +3747,7 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 sb_cursor_set_active(0, 0);
                 if (!sb_cursor_tick(0, 0)) KillTimer(hwnd, TIMER_CURSOR);
                 sb_hud_set_active(0);
+                if (sb_win_ghost_active()) sb_ghost_set_status(L"", 0);
             }
             if (g_mini_mode) {
                 resize_mini_capsule((now_busy || g_voice_on || g_done_state != 0) ? 1 : 0);
@@ -4296,6 +4303,28 @@ void sb_gui_append_log(const uint8_t *ptr, uint64_t len) {
                 if (ti > 0) {
                     wcsncpy_s(g_live_model_tag, 96, tmp_m, _TRUNCATE);
                     if (g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
+                }
+            }
+        }
+        /* Update Ghost Portal title bar live status whenever Ghost Desktop is active */
+        if (sb_win_ghost_active()) {
+            const wchar_t *p = wtext;
+            while (*p == L' ' || *p == L'\t' || *p == L'\r' || *p == L'\n') p++;
+            wchar_t gline[180]; size_t gi = 0;
+            while (*p && *p != L'\r' && *p != L'\n' && gi + 1 < 180) gline[gi++] = *p++;
+            gline[gi] = L'\0';
+            if (gi > 0) {
+                int gst = 1;
+                if (wcsstr(gline, L"[OK]") != NULL) gst = 2;
+                else if (wcsstr(gline, L"[FAIL]") != NULL || wcsstr(gline, L"ERROR:") != NULL || wcsstr(gline, L"Failed") != NULL) gst = 3;
+                else if (wcsstr(gline, L"[HIGH-REASONING]") != NULL || wcsstr(gline, L"[TRIAGE:") != NULL || wcsstr(gline, L"[SVG-") != NULL) gst = 4;
+                else if (wcsstr(gline, L"\x2713 Done") != NULL) gst = 0;
+                if (g_live_model_tag[0] && wcsstr(gline, L"[MODEL]") == NULL && gst != 0) {
+                    wchar_t combined[240];
+                    swprintf_s(combined, 240, L"[%.48s] %.160s", g_live_model_tag, gline);
+                    sb_ghost_set_status(combined, gst);
+                } else {
+                    sb_ghost_set_status(gline, gst);
                 }
             }
         }

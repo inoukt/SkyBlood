@@ -99,6 +99,8 @@ static uint32_t *g_fb_bits        = NULL;
 static int     g_fb_w             = 0;
 static int     g_fb_h             = 0;
 static wchar_t g_fb_title[128]    = L"Empty — ask SkyBlood to open an app";
+static wchar_t g_ghost_status[256] = L"";
+static int     g_ghost_status_state = 0; /* 0=idle, 1=waiting, 2=acting, 3=error, 4=thinking */
 static int     g_vcur_x           = -1;
 static int     g_vcur_y           = -1;
 static DWORD   g_vcur_pulse_ms    = 0;
@@ -1281,6 +1283,37 @@ static void draw_mini_pill(HDC hdc, RECT r, const wchar_t *txt, COLORREF bg, COL
     DrawTextW(hdc, txt, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
+void sb_ghost_set_status(const wchar_t *text, int state) {
+    ghost_cs_ensure();
+    EnterCriticalSection(&g_fb_cs);
+    if (text && text[0]) {
+        wcsncpy_s(g_ghost_status, 256, text, _TRUNCATE);
+    } else {
+        g_ghost_status[0] = L'\0';
+    }
+    g_ghost_status_state = state;
+    LeaveCriticalSection(&g_fb_cs);
+    if (g_pip_hwnd && IsWindow(g_pip_hwnd)) {
+        InvalidateRect(g_pip_hwnd, NULL, FALSE);
+    }
+}
+
+static COLORREF ghost_state_dot_color(int state) {
+    if (state == 2) return RGB(52, 211, 153);  /* emerald: acting */
+    if (state == 3) return RGB(248, 113, 113); /* crimson: error */
+    if (state == 4) return RGB(251, 191, 36);  /* gold: thinking/reasoning */
+    if (state == 1) return RGB(56, 189, 248);  /* sky-blue: waiting/planning */
+    return RGB(34, 211, 238);                  /* cyan: idle */
+}
+
+static COLORREF ghost_state_text_color(int state) {
+    if (state == 2) return RGB(167, 243, 208); /* soft emerald */
+    if (state == 3) return RGB(254, 202, 202); /* soft crimson */
+    if (state == 4) return RGB(254, 240, 138); /* soft gold */
+    if (state == 1) return RGB(224, 242, 254); /* crisp sky-white */
+    return RGB(186, 230, 253);                 /* calm cyan-white */
+}
+
 static LRESULT CALLBACK pip_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_GETMINMAXINFO) {
         MINMAXINFO *mmi = (MINMAXINFO *)lp;
@@ -1379,7 +1412,10 @@ static LRESULT CALLBACK pip_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             FillRect(mem, &rc, br_t);
             DeleteObject(br_t);
 
-            HBRUSH br_d = CreateSolidBrush(RGB(34, 211, 238));
+            EnterCriticalSection(&g_fb_cs);
+            int st_col = g_ghost_status_state;
+            LeaveCriticalSection(&g_fb_cs);
+            HBRUSH br_d = CreateSolidBrush(ghost_state_dot_color(st_col));
             HGDIOBJ ob = SelectObject(mem, br_d);
             HGDIOBJ op = SelectObject(mem, GetStockObject(NULL_PEN));
             Ellipse(mem, 10, (ch - 9) / 2, 19, (ch + 9) / 2);
@@ -1407,18 +1443,25 @@ static LRESULT CALLBACK pip_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             FillRect(mem, &hdr, br_h);
             DeleteObject(br_h);
 
-            /* Live glowing dot */
-            HBRUSH br_dot = CreateSolidBrush(RGB(34, 211, 238));
+            /* Live glowing dot + title bar status */
+            wchar_t title_line[288];
+            int st_now = 0;
+            EnterCriticalSection(&g_fb_cs);
+            st_now = g_ghost_status_state;
+            if (g_ghost_status[0]) {
+                swprintf_s(title_line, 288, L"GHOST  \x00B7  %.180s", g_ghost_status);
+            } else {
+                swprintf_s(title_line, 288, L"GHOST  \x00B7  %.70s", g_fb_title);
+            }
+
+            HBRUSH br_dot = CreateSolidBrush(ghost_state_dot_color(st_now));
             HGDIOBJ ob = SelectObject(mem, br_dot);
             HGDIOBJ op = SelectObject(mem, GetStockObject(NULL_PEN));
             Ellipse(mem, 10, 11, 19, 20);
             SelectObject(mem, ob); SelectObject(mem, op);
             DeleteObject(br_dot);
 
-            SetTextColor(mem, RGB(186, 230, 253));
-            wchar_t title_line[160];
-            EnterCriticalSection(&g_fb_cs);
-            swprintf_s(title_line, 160, L"GHOST  \x00B7  %.70s", g_fb_title);
+            SetTextColor(mem, ghost_state_text_color(st_now));
             RECT rt = { 24, 0, cw - 146, GHOST_HDR_H };
             DrawTextW(mem, title_line, -1, &rt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 

@@ -688,8 +688,12 @@ priv fn execute_cmds_batch(
         if s.first_command_ms == 0u64 && s.turn_started_ns != 0u64 {
             s.first_command_ms = (std.perf.now_ns() - s.turn_started_ns) / 1_000_000u64 + 1u64
         }
+        let step_t0 = std.perf.now_ns()
         let status = apply_cmd_target(mut s.desktop, cmd, s.mode, s.target, verdict, approved)
-        emit_gui(opts, "  [${status_tag(status)}] [${risk_tag(verdict.risk)}] $formatted\n")
+        let step_ms = (std.perf.now_ns() - step_t0) / 1_000_000u64
+        let lbl_hint = if !elem_label.is_empty() && !formatted.contains("\"") { " (\"$elem_label\")" } else { "" }
+        let ms_hint = if step_ms > 0u64 && s.target == ExecTarget.Native { " · ${step_ms}ms" } else { "" }
+        emit_gui(opts, "  [${status_tag(status)}] [${risk_tag(verdict.risk)}] $formatted$lbl_hint$ms_hint\n")
         if opts.gui_mode && status == ExecStatus.Executed {
             match say_msg {
                 .Some(m) => {
@@ -2516,7 +2520,23 @@ priv fn run_turn_inner(
             BackendKind.Auto => "auto",
         }
         let live_mdl = if use_hr { "high-reasoning" } else if s.model.is_empty() { "CLI default" } else { s.model.clone() }
-        emit_gui(opts, "  \u{00B7} [MODEL] $live_bk / $live_mdl (hop ${hop + 1u64})\n")
+        let snap_parsed = parse_snapshot(p.1)
+        let tgt_tag = if s.target == ExecTarget.Native {
+            if win_ghost_active() { "Ghost" } else { "Native" }
+        } else { "Sim" }
+        let obs_win = if snap_win.is_empty() { "(none)" } else { snap_win.clone() }
+        emit_gui(opts, "  \u{00B7} [OBS] hop ${hop + 1u64} · $tgt_tag · \"$obs_win\" (${snap_parsed.control_names_lower.len()} controls · ${prompt_text.len()}B prompt)\n")
+        let transport_tag = if use_hr {
+            "high-reasoning"
+        } else {
+            match resolve_backend(s.backend) {
+                BackendKind.Codex => if s.interactive { "warm app-server" } else { "codex exec" },
+                BackendKind.Claude => if s.interactive { "warm stream-json" } else { "claude CLI" },
+                BackendKind.Agy => "warm stream-json",
+                _ => "local",
+            }
+        }
+        emit_gui(opts, "  \u{00B7} [MODEL] $live_bk / $live_mdl (hop ${hop + 1u64} · $transport_tag)\n")
 
         // Live text_delta Streaming Execution: when warm `agy` is active on a live target window,
         // parse, verify (0ms), safety-check, and execute each Safe command line AS IT STREAMS IN
@@ -2882,6 +2902,10 @@ priv fn run_turn_inner(
         if vis_changed { turn_visual_changed = true }
         if batch_aborted { turn_aborted = true }
         let receipt_line = "Receipt: $ok_cnt ok, $fail_cnt fail (${exec_elapsed_ms}ms) | visual_changed=$vis_changed"
+        if s.target == ExecTarget.Native && (ok_cnt > 0u64 || fail_cnt > 0u64) {
+            let v_tag = if vis_changed { "screen updated" } else { "no visual change" }
+            emit_gui(opts, "  \u{00B7} [STEP-CHECK] hop ${hop + 1u64}: $ok_cnt ok, $fail_cnt fail · $v_tag · ${exec_elapsed_ms}ms\n")
+        }
         log_debug("STEPS hop ${hop + 1u64} (hash $h_before -> $h_after | $receipt_line)", step_log)
         for st in move batch_steps { all_steps.push(move st) }
 
