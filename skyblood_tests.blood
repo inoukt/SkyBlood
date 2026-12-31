@@ -962,4 +962,10 @@ test "polite workflow normalization, memory map display, and single-count local_
         "Ctrl+G toggles gridlines in Paint.",
         "Ctrl+E opens Image Properties to resize canvas dimensions.",
     ) == false
+
+    // UTF-8 BOM stripped cleanly before JSON decode (Windows Notepad / PowerShell compat).
+    let bom_json = "\u{FEFF}{\"hints\":[{\"app_match\":\"Paint\",\"tip\":\"use shapes\"}]}"
+    let stripped = strip_utf8_bom(bom_json)
+    let dec_bom = try { std.json.decode<HintStore>(stripped)? } catch { _ => default_hint_store() }
+    assert dec_bom.hints.len() == 1u64
 }
