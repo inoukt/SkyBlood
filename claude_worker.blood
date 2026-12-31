@@ -81,7 +81,7 @@ fn effective_claude_worker_model(model: str) -> str needs { std.sys.Env } {
     if std.text.ascii_lower_str(env_model.trim()) == "default" { "" } else { env_model }
 }
 
-fn ensure_claude_worker(mut w: ClaudeWorker, model: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+fn ensure_claude_worker(mut w: ClaudeWorker, model: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
     let info = probe_claude()
     if !info.available { return false }
     let want_model = effective_claude_worker_model(model)
@@ -115,6 +115,12 @@ fn ensure_claude_worker(mut w: ClaudeWorker, model: str) -> bool needs { std.sys
         reset_sigpipe: false,
         detached: false,
     }
+    let cli_desc = if info.runner.is_empty() {
+        "${info.path} --print --verbose --input-format stream-json --output-format stream-json"
+    } else {
+        "${info.runner} ${info.path} --print --verbose --input-format stream-json --output-format stream-json"
+    }
+    gui_append_log("  \u{00B7} [CLI] $cli_desc${if want_model.is_empty() { "" } else { " --model $want_model" }}\n")
     try {
         let child = std.sys.spawn_io(cmd, opts)?
         let prev = std.mem.replace(mut w.child, .Some(move child))
@@ -128,7 +134,7 @@ fn ensure_claude_worker(mut w: ClaudeWorker, model: str) -> bool needs { std.sys
     } catch { _ => false }
 }
 
-pub fn warm_claude_worker(mut w: ClaudeWorker, model: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn warm_claude_worker(mut w: ClaudeWorker, model: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
     ensure_claude_worker(mut w, model)
 }
 
@@ -194,7 +200,7 @@ fn pop_claude_text_line(mut buf: str) -> Option<str> {
     .None
 }
 
-pub fn claude_stream_start(mut w: ClaudeWorker, system_prompt: str, user_prompt: str, model: str, timeout_ns: u64) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn claude_stream_start(mut w: ClaudeWorker, system_prompt: str, user_prompt: str, model: str, timeout_ns: u64) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
     // Only reuse the warm worker (which was booted with build_system_prompt() and keeps
     // desktop conversation history) for standard desktop planning turns; stateless custom
     // system prompts (e.g. SVG art) should fall back to one-shot call_claude().

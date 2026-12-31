@@ -8,45 +8,51 @@ fn print_banner() needs { std.sys.Stdio } {
     print_out("Safety-gated controller: UIA live states, scroll #N, clipboard-safe paste, auto-hide GUI.\n\n")
 }
 
+fn format_help_text() -> str {
+    let h = "Usage:\n"
+    h.push("  skyblood doctor [--setup]\n")
+    h.push("  skyblood setup\n")
+    h.push("  skyblood watch <until text|change|idle> [then <action>]\n")
+    h.push("  skyblood windows\n")
+    h.push("  skyblood inspect\n")
+    h.push("  skyblood ocr\n")
+    h.push("  skyblood ghost-demo\n")
+    h.push("  skyblood hints\n")
+    h.push("  skyblood workflows [clear [app]]\n")
+    h.push("  skyblood learn <App Name>\n")
+    h.push("  skyblood capture [output.bmp]\n")
+    h.push("  skyblood ask [--backend auto|agy|codex|claude|demo] [--model NAME] [--mode dry-run|confirm|live] [--native] <request...>\n")
+    h.push("  skyblood chat [--backend ...] [--model NAME] [--mode ...] [--native]\n")
+    h.push("  skyblood gui [--backend ...] [--model NAME] [--mode ...] [--native]\n")
+    h.push("  skyblood demo\n")
+    h.push("  skyblood help\n\n")
+    h.push("In-app / chat slash commands:\n")
+    h.push("  /doctor                   show detected backends & screen info\n")
+    h.push("  /backend <name>           switch backend (auto, agy, codex, claude, demo)\n")
+    h.push("  /model <name|default>     override model for agy/codex/claude\n")
+    h.push("  /mode <dry-run|confirm|live>\n")
+    h.push("  /native <on|off>          toggle real Win32 actions (hold Esc to stop)\n")
+    h.push("  /lock | /unlock           lock/unlock targeting to the current window\n")
+    h.push("  /ocr                      run 0-token offline Windows OCR on active window\n")
+    h.push("  /record                   toggle Teach-by-Demo workflow recorder (0 tokens)\n")
+    h.push("  /ghost <on|off>           toggle parallel background Ghost Desktop + live Portal\n")
+    h.push("  /capture [path.bmp]       save downscaled desktop screenshot\n")
+    h.push("  /windows                  list visible open windows (state + size)\n")
+    h.push("  /inspect                  dump live UI Automation text tree (no screenshot)\n")
+    h.push("  /hints                    show cached per-app automation hints\n")
+    h.push("  /workflows [clear [app]]  list or reset promoted 0-token local workflows\n")
+    h.push("  /stats                    show session performance & local turn savings\n")
+    h.push("  /learn [App Name]         research & cache automation rules for an app\n")
+    h.push("  /state                    show active window / desktop state\n")
+    h.push("  /clear                    clear log window\n")
+    h.push("  /help                     show CLI & slash commands\n")
+    h.push("  /exit                     quit\n")
+    h
+}
+
 fn print_help() needs { std.sys.Stdio } {
     print_banner()
-    print_out("Usage:\n")
-      print_out("  skyblood doctor [--setup]\n")
-    print_out("  skyblood setup\n")
-    print_out("  skyblood watch <until text|change|idle> [then <action>]\n")
-    print_out("  skyblood windows\n")
-    print_out("  skyblood inspect\n")
-    print_out("  skyblood ocr\n")
-    print_out("  skyblood ghost-demo\n")
-    print_out("  skyblood hints\n")
-    print_out("  skyblood learn <App Name>\n")
-    print_out("  skyblood capture [output.bmp]\n")
-    print_out("  skyblood ask [--backend auto|agy|codex|claude|demo] [--model NAME] [--mode dry-run|confirm|live] [--native] <request...>\n")
-    print_out("  skyblood chat [--backend ...] [--model NAME] [--mode ...] [--native]\n")
-    print_out("  skyblood gui [--backend ...] [--model NAME] [--mode ...] [--native]\n")
-    print_out("  skyblood demo\n")
-    print_out("  skyblood help\n\n")
-    print_out("In text chat mode:\n")
-    print_out("  /doctor                   show detected backends & screen info\n")
-    print_out("  /backend <name>           switch backend (auto, agy, codex, claude, demo)\n")
-    print_out("  /model <name|default>     override model for agy/codex/claude\n")
-    print_out("  /mode <dry-run|confirm|live>\n")
-    print_out("  /native <on|off>          toggle real Win32 actions (hold Esc to stop)\n")
-    print_out("  /lock | /unlock           lock/unlock targeting to the current window\n")
-    print_out("  /ocr                      run 0-token offline Windows OCR on active window\n")
-    print_out("  /record                   toggle Teach-by-Demo workflow recorder (0 tokens)\n")
-    print_out("  /ghost <on|off>           toggle parallel background Ghost Desktop + live Portal\n")
-    print_out("  /capture [path.bmp]       save downscaled desktop screenshot\n")
-    print_out("  /windows                  list visible open windows (state + size)\n")
-    print_out("  /inspect                  dump live UI Automation text tree (no screenshot)\n")
-    print_out("  /hints                    show cached per-app automation hints\n")
-    print_out("  /workflows [clear [app]]  list or reset promoted 0-token local workflows\n")
-    print_out("  /stats                    show session performance & local turn savings\n")
-    print_out("  /learn [App Name]         research & cache automation rules for an app\n")
-    print_out("  /state                    show active window / desktop state\n")
-    print_out("  /history                  show past turns\n")
-    print_out("  /help                     show slash commands\n")
-    print_out("  /exit                     quit\n")
+    print_out(format_help_text())
 }
 
 fn check_exe_dir_writable() -> bool needs { std.sys.Fs, Win32Bridge } {
@@ -578,7 +584,44 @@ fn run_gui(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, use
         } else if ev == 1i32 {
             sync_session_from_gui(mut s)
             let req = gui_take_input().trim()
-            if !req.is_empty() {
+            if !req.is_empty() && req.starts_with("/") {
+                gui_append_log("> $req\n")
+                if req == "/help" {
+                    gui_append_log("${format_help_text()}\n")
+                } else if req == "/stats" {
+                    gui_append_log("${planner_stats(s)}\n")
+                } else if req == "/doctor" {
+                    gui_append_log("${format_doctor()}\n${planner_stats(s)}\n")
+                } else if req == "/hints" {
+                    gui_append_log("${format_memory_map(load_hints())}\n")
+                } else if req == "/workflows" {
+                    gui_append_log("${format_local_workflows(load_hints())}\n")
+                } else if req == "/workflows clear" || req.starts_with("/workflows clear ") {
+                    let filt = if req.len() > 16u64 { req[16u64..req.len()].trim() } else { "" }
+                    let n = clear_local_workflows(filt)
+                    gui_append_log("Cleared $n local workflow(s).\n\n")
+                } else if req == "/windows" {
+                    gui_append_log("Open windows:\n${win_list_windows()}\n")
+                } else if req == "/inspect" {
+                    gui_append_log("${win_ui_snapshot()}\n")
+                } else if req == "/ocr" {
+                    gui_append_log("${win_ocr_active()}\n\n")
+                } else if req == "/clear" {
+                    Win32Bridge.gui_clear_log()
+                } else if req == "/ghost on" {
+                    let rc = win_ghost_set(true)
+                    gui_append_log("Ghost Desktop ON (rc=$rc).\n\n")
+                } else if req == "/ghost off" {
+                    let _ = win_ghost_set(false)
+                    gui_append_log("Ghost Desktop OFF.\n\n")
+                } else if req == "/state" {
+                    let aw = if s.target == ExecTarget.Native { win_active_window() } else { s.desktop.active_app.clone() }
+                    gui_append_log("State · backend=${backend_name(s.backend)} -> ${backend_name(resolve_backend(s.backend))} · model=${if s.model.is_empty() { "default" } else { s.model }} · mode=${mode_str(s.mode)} · target=${target_str(s.target)} · active=\"$aw\" · tokens=${format_tok_num(s.session_tokens)}\n\n")
+                } else {
+                    gui_append_log("Unknown slash command: $req (type /help to see all commands)\n\n")
+                }
+                gui_set_status(format_gui_status(s))
+            } else if !req.is_empty() {
                 Win32Bridge.gui_set_persist_pass(0i32)
                 Win32Bridge.gui_set_busy(1i32)
                 gui_append_log("> $req\n")

@@ -136,7 +136,7 @@ fn codex_wait_response(mut w: CodexWorker, wanted: u64, timeout_ns: u64) -> Opti
 
 // Only the normal locally installed CLI is eligible for app-server probing,
 // unless SKYBLOOD_CODEX_APP_SERVER_TEST=1 is set for offline virtual simulation.
-pub fn warm_codex_worker(mut w: CodexWorker, model: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn warm_codex_worker(mut w: CodexWorker, model: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
     let info = probe_codex()
     let allow_override = env_or_empty("SKYBLOOD_CODEX_APP_SERVER_TEST") == "1"
     if !info.available || (info.note.contains("override") && !allow_override) { return false }
@@ -161,6 +161,12 @@ pub fn warm_codex_worker(mut w: CodexWorker, model: str) -> bool needs { std.sys
         reset_sigpipe: false,
         detached: false,
     }
+    let cli_desc = if !info.runner.is_empty() {
+        "${info.runner} ${info.path} app-server --stdio -c approval_policy=\"never\" -c web_search=\"disabled\" -c mcp_servers={}"
+    } else {
+        "${info.path} app-server --stdio -c approval_policy=\"never\" -c web_search=\"disabled\" -c mcp_servers={}"
+    }
+    gui_append_log("  \u{00B7} [CLI] $cli_desc\n")
     let spawned = try { std.sys.spawn_io(cmd, opts)? } catch { _ => return false }
     let prev = std.mem.replace(mut w.child, .Some(move spawned))
     match move prev { .Some(old) => old.abort(), .None => {} }

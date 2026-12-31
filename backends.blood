@@ -609,6 +609,9 @@ fn call_codex(prompt: str, model: str, high_reasoning: bool, timeout_ns: u64) ->
         args.push("-")
         let requested_ms = timeout_ns / 1_000_000u64
         let timeout_ms = if timeout_ns == 0u64 { 60000i32 } else { std.num.clamp(requested_ms, 1u64, 2_147_483_647u64).to_i32() }
+        let cli_log = exe.clone()
+        for a in args { cli_log.push(" $a") }
+        gui_append_log("  \u{00B7} [CLI] $cli_log\n")
         let rc = win_run_cli(exe, args.view_of(), dir, timeout_ms)
         let elapsed_ms = (std.perf.now_ns() - start) / 1_000_000u64
         if rc == -99i32 { return codex_failure("stopped by user", elapsed_ms) }
@@ -1018,6 +1021,12 @@ fn ensure_agy_worker(mut w: AgyWorker, model: str) -> bool needs { std.sys.Env, 
     std.sys.arg(mut cmd, "stream-json")
     std.sys.arg(mut cmd, "--output-format")
     std.sys.arg(mut cmd, "stream-json")
+    let cli_desc = if info.runner.is_empty() {
+        "${info.path} --disable-slash-commands --sandbox --input-format stream-json --output-format stream-json"
+    } else {
+        "${info.runner} ${info.path} --disable-slash-commands --sandbox --input-format stream-json --output-format stream-json"
+    }
+    gui_append_log("  \u{00B7} [CLI] $cli_desc${if want_model.is_empty() { "" } else { " --model $want_model" }}\n")
     let opts = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Pipe,
         stdout: std.sys.Stream.Capture,
