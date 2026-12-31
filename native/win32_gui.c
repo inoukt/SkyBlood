@@ -102,6 +102,7 @@ extern void sb_ocr_shutdown(void);
 extern int32_t sb_win_ghost_set(int32_t enable);
 extern int32_t sb_win_ghost_active(void);
 extern void    sb_ghost_set_status(const wchar_t *text, int state);
+extern void    sb_ghost_set_context(const wchar_t *model, const wchar_t *prompt);
 extern void sb_ghost_shutdown(void);
 extern void sb_hud_set_owner(HWND owner, HWND input_edit);
 extern void sb_hud_set_active(int active);
@@ -312,6 +313,7 @@ static RECT g_rc_composer = {0};
 static RECT g_rc_footer = {0};
 static wchar_t g_status_text[512] = L"Ready";
 static wchar_t g_live_model_tag[96] = L"";
+static wchar_t g_live_prompt[140] = L"";
 
 static HANDLE g_ui_thread = NULL;
 static HANDLE g_ui_ready = NULL;
@@ -422,6 +424,58 @@ static void get_models_for_backend(int b, const ModelItem **out_list, int *out_c
 }
 
 static const wchar_t *kBackends[5]      = { L"auto", L"agy", L"codex", L"claude", L"demo" };
+
+static void get_friendly_model_name(wchar_t *out, size_t cap) {
+    if (!out || cap < 8) return;
+    int b = (int)InterlockedCompareExchange(&g_cur_backend, 0, 0);
+    const ModelItem *ml = NULL; int mc = 0;
+    get_models_for_backend(b, &ml, &mc);
+    int mi = (int)InterlockedCompareExchange(&g_cur_model, 0, 0);
+    if (b == 2 && g_custom_model[0]) {
+        wchar_t wcm[96] = {0};
+        MultiByteToWideChar(CP_UTF8, 0, g_custom_model, -1, wcm, 95);
+        wchar_t pretty[96] = {0}; size_t pi = 0;
+        int cap_next = 1;
+        for (size_t i = 0; wcm[i] && pi + 1 < 95; i++) {
+            wchar_t c = wcm[i];
+            if (c == L'-' || c == L':' || c == L'_') {
+                if (pi > 0 && pretty[pi - 1] != L' ') pretty[pi++] = L' ';
+                cap_next = 1;
+            } else {
+                if (cap_next && c >= L'a' && c <= L'z') c = (wchar_t)(c - 32);
+                pretty[pi++] = c;
+                cap_next = 0;
+            }
+        }
+        pretty[pi] = L'\0';
+        if (_wcsnicmp(pretty, L"Gpt ", 4) == 0) { pretty[0] = L'G'; pretty[1] = L'P'; pretty[2] = L'T'; pretty[3] = L'-'; }
+        wcsncpy_s(out, cap, pretty, _TRUNCATE);
+        return;
+    }
+    if (ml && mi >= 0 && mi < mc && ml[mi].short_label && ml[mi].short_label[0]) {
+        wcsncpy_s(out, cap, ml[mi].short_label, _TRUNCATE);
+        return;
+    }
+    wcsncpy_s(out, cap, kBackends[b % 5], _TRUNCATE);
+}
+
+static void update_ghost_title(const wchar_t *verb, int state) {
+    if (!sb_win_ghost_active()) return;
+    wchar_t mdl[80];
+    get_friendly_model_name(mdl, 80);
+    sb_ghost_set_context(mdl, g_live_prompt);
+    wchar_t buf[256];
+    if (state == 0) {
+        swprintf_s(buf, 256, L"%.64s -IDLE-", mdl);
+    } else if (verb && verb[0] && g_live_prompt[0]) {
+        swprintf_s(buf, 256, L"%.48s, %.48s: %.120s", mdl, verb, g_live_prompt);
+    } else if (verb && verb[0]) {
+        swprintf_s(buf, 256, L"%.48s, %.160s", mdl, verb);
+    } else {
+        swprintf_s(buf, 256, L"%.64s -IDLE-", mdl);
+    }
+    sb_ghost_set_status(buf, state);
+}
 static const wchar_t *kModes[3]         = { L"dry-run", L"confirm", L"live" };
 static const wchar_t *kTargets[2]       = { L"Simulated", L"Native Win32" };
 static const wchar_t *kVoiceTriggers[3] = { L"Push-to-Talk", L"Wake Word", L"Continuous" };
@@ -3676,8 +3730,7 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 wcsncpy_s(g_status_text, 512, wtext, _TRUNCATE);
                 LeaveCriticalSection(&g_cs);
                 if (sb_win_ghost_active()) {
-                    int gst = (InterlockedCompareExchange(&g_busy, 0, 0) != 0) ? 1 : 0;
-                    sb_ghost_set_status(gst ? wtext : L"", gst);
+                    if (InterlockedCompareExchange(&g_busy, 0, 0) == 0) update_ghost_title(NULL, 0);
                 }
                 free(wtext);
                 if (g_mini_mode) InvalidateRect(hwnd, NULL, FALSE);
@@ -3708,7 +3761,7 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             if (active && wtext && wtext[0]) {
                 wcsncpy_s(g_reasoning_msg, 256, wtext, _TRUNCATE);
                 wcsncpy_s(g_status_text, 512, wtext, _TRUNCATE);
-                if (sb_win_ghost_active()) sb_ghost_set_status(wtext, 4);
+                update_ghost_title(L"thinking", 4);
             } else if (!active) {
                 g_reasoning_msg[0] = L'\0';
             }
@@ -3748,8 +3801,8 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 if (!sb_cursor_tick(0, 0)) KillTimer(hwnd, TIMER_CURSOR);
                 sb_hud_set_active(0);
                 if (sb_win_ghost_active()) {
-                    if (g_done_msg[0]) sb_ghost_set_status(g_done_msg, (g_done_state == 2) ? 3 : 0);
-                    else sb_ghost_set_status(L"", 0);
+                    if (g_done_state == 2) update_ghost_title(L"stopped", 3);
+                    else update_ghost_title(NULL, 0);
                 }
             }
             if (g_mini_mode) {
@@ -4309,26 +4362,26 @@ void sb_gui_append_log(const uint8_t *ptr, uint64_t len) {
                 }
             }
         }
-        /* Update Ghost Portal title bar live status whenever Ghost Desktop is active */
-        if (sb_win_ghost_active()) {
-            const wchar_t *p = wtext;
-            while (*p == L' ' || *p == L'\t' || *p == L'\r' || *p == L'\n') p++;
-            wchar_t gline[180]; size_t gi = 0;
-            while (*p && *p != L'\r' && *p != L'\n' && gi + 1 < 180) gline[gi++] = *p++;
-            gline[gi] = L'\0';
-            if (gi > 0) {
-                int gst = 1;
-                if (wcsstr(gline, L"[OK]") != NULL) gst = 2;
-                else if (wcsstr(gline, L"[FAIL]") != NULL || wcsstr(gline, L"ERROR:") != NULL || wcsstr(gline, L"Failed") != NULL) gst = 3;
-                else if (wcsstr(gline, L"[HIGH-REASONING]") != NULL || wcsstr(gline, L"[TRIAGE:") != NULL || wcsstr(gline, L"[SVG-") != NULL) gst = 4;
-                else if (wcsstr(gline, L"\x2713 Done") != NULL) gst = 0;
-                if (g_live_model_tag[0] && wcsstr(gline, L"[MODEL]") == NULL && gst != 0) {
-                    wchar_t combined[240];
-                    swprintf_s(combined, 240, L"[%.48s] %.160s", g_live_model_tag, gline);
-                    sb_ghost_set_status(combined, gst);
-                } else {
-                    sb_ghost_set_status(gline, gst);
-                }
+        /* Capture active user prompt from "> <prompt>" log lines and update Ghost title bar cleanly */
+        if (wtext[0] == L'>' && wtext[1] == L' ') {
+            const wchar_t *pp = wtext + 2;
+            size_t pi = 0;
+            while (*pp && *pp != L'\r' && *pp != L'\n' && pi + 1 < 140) g_live_prompt[pi++] = *pp++;
+            g_live_prompt[pi] = L'\0';
+            update_ghost_title(L"planning", 1);
+        } else if (sb_win_ghost_active()) {
+            if (wcsstr(wtext, L"[TRIAGE: VISUAL-DRAW]") != NULL || wcsstr(wtext, L"draw-svg") != NULL) {
+                update_ghost_title(L"drawing in Paint", 2);
+            } else if (wcsstr(wtext, L"[HIGH-REASONING]") != NULL || wcsstr(wtext, L"[TRIAGE:") != NULL) {
+                update_ghost_title(L"thinking", 4);
+            } else if (wcsstr(wtext, L"[OK]") != NULL) {
+                update_ghost_title(L"working", 2);
+            } else if (wcsstr(wtext, L"[FAIL]") != NULL || wcsstr(wtext, L"ERROR:") != NULL || wcsstr(wtext, L"Failed") != NULL) {
+                update_ghost_title(L"error", 3);
+            } else if (wcsstr(wtext, L"\x2713 Done") != NULL) {
+                update_ghost_title(NULL, 0);
+            } else if (wcsstr(wtext, L"[MODEL]") != NULL || wcsstr(wtext, L"[OBS]") != NULL) {
+                update_ghost_title(L"planning", 1);
             }
         }
         if (!PostMessageW(g_hwnd, WM_SB_APPEND_LOG, 0, (LPARAM)wtext)) {

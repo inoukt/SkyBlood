@@ -100,6 +100,8 @@ static int     g_fb_w             = 0;
 static int     g_fb_h             = 0;
 static wchar_t g_fb_title[128]    = L"Empty — ask SkyBlood to open an app";
 static wchar_t g_ghost_status[256] = L"";
+static wchar_t g_ghost_model[80]   = L"SkyBlood";
+static wchar_t g_ghost_prompt[140] = L"";
 static int     g_ghost_status_state = 0; /* 0=idle, 1=waiting, 2=acting, 3=error, 4=thinking */
 static int     g_vcur_x           = -1;
 static int     g_vcur_y           = -1;
@@ -1283,6 +1285,28 @@ static void draw_mini_pill(HDC hdc, RECT r, const wchar_t *txt, COLORREF bg, COL
     DrawTextW(hdc, txt, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
+void sb_ghost_set_context(const wchar_t *model, const wchar_t *prompt) {
+    ghost_cs_ensure();
+    EnterCriticalSection(&g_fb_cs);
+    if (model && model[0]) wcsncpy_s(g_ghost_model, 80, model, _TRUNCATE);
+    if (prompt) wcsncpy_s(g_ghost_prompt, 140, prompt, _TRUNCATE);
+    LeaveCriticalSection(&g_fb_cs);
+    if (g_pip_hwnd && IsWindow(g_pip_hwnd)) InvalidateRect(g_pip_hwnd, NULL, FALSE);
+}
+
+void sb_ghost_set_svg_progress(int shape_num) {
+    ghost_cs_ensure();
+    EnterCriticalSection(&g_fb_cs);
+    if (g_ghost_prompt[0]) {
+        swprintf_s(g_ghost_status, 256, L"%.48s, drawing in Paint: %.110s (shape %d)", g_ghost_model, g_ghost_prompt, shape_num);
+    } else {
+        swprintf_s(g_ghost_status, 256, L"%.48s, drawing in Paint (shape %d)", g_ghost_model, shape_num);
+    }
+    g_ghost_status_state = 2;
+    LeaveCriticalSection(&g_fb_cs);
+    if (g_pip_hwnd && IsWindow(g_pip_hwnd)) InvalidateRect(g_pip_hwnd, NULL, FALSE);
+}
+
 void sb_ghost_set_status(const wchar_t *text, int state) {
     ghost_cs_ensure();
     EnterCriticalSection(&g_fb_cs);
@@ -1443,15 +1467,15 @@ static LRESULT CALLBACK pip_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             FillRect(mem, &hdr, br_h);
             DeleteObject(br_h);
 
-            /* Live glowing dot + title bar status */
+            /* Live glowing dot + human-readable title bar status */
             wchar_t title_line[288];
             int st_now = 0;
             EnterCriticalSection(&g_fb_cs);
             st_now = g_ghost_status_state;
             if (g_ghost_status[0]) {
-                swprintf_s(title_line, 288, L"GHOST  \x00B7  %.180s", g_ghost_status);
+                wcsncpy_s(title_line, 288, g_ghost_status, _TRUNCATE);
             } else {
-                swprintf_s(title_line, 288, L"GHOST  \x00B7  %.70s", g_fb_title);
+                swprintf_s(title_line, 288, L"%.64s -IDLE-  \x00B7  %.70s", g_ghost_model, g_fb_title);
             }
 
             HBRUSH br_dot = CreateSolidBrush(ghost_state_dot_color(st_now));

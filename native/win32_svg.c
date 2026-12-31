@@ -14,7 +14,7 @@
 extern int32_t sb_win_esc_down(void);
 extern int32_t sb_win_soft_stop(void);
 extern int32_t sb_win_ghost_active(void);
-extern void    sb_ghost_set_status(const wchar_t *text, int state);
+extern void    sb_ghost_set_svg_progress(int shape_num);
 extern int32_t sb_gui_check_pause(void);
 extern int32_t sb_win_click(int32_t x, int32_t y, int32_t button, int32_t count);
 extern int32_t sb_win_drag(int32_t x1, int32_t y1, int32_t x2, int32_t y2, int32_t steps);
@@ -828,6 +828,10 @@ int32_t sb_win_canvas_has_art(int32_t cl, int32_t ct, int32_t cr, int32_t cb) {
     int ch = cb - ct;
     if (cw < 40 || ch < 40) return 0;
 
+    /* In Ghost Desktop mode, GetDC(NULL) samples the user's main desktop (dark wallpaper/IDE),
+       which would falsely flag a blank white Ghost Paint canvas as existing artwork! */
+    if (sb_win_ghost_active()) return 0;
+
     HDC screen = GetDC(NULL);
     if (!screen) return 0;
     HDC mem = CreateCompatibleDC(screen);
@@ -881,7 +885,7 @@ int32_t sb_win_draw_svg_ex(const uint8_t *svg_ptr, uint64_t svg_len, int32_t cl,
     memcpy(svg, svg_ptr, (size_t)svg_len);
     svg[svg_len] = '\0';
 
-    double vw = 700.0, vh = 700.0;
+    double vx = 0.0, vy = 0.0, vw = 700.0, vh = 700.0;
     const char *svg_tag = strstr(svg, "<svg");
     if (svg_tag) {
         const char *gt = strchr(svg_tag, '>');
@@ -889,11 +893,20 @@ int32_t sb_win_draw_svg_ex(const uint8_t *svg_ptr, uint64_t svg_len, int32_t cl,
             char vb[128];
             if (extract_attr(svg_tag, (size_t)(gt - svg_tag), "viewBox", vb, sizeof(vb))) {
                 const char *vp = vb;
-                (void)parse_num_advance(&vp);
-                (void)parse_num_advance(&vp);
+                vx = parse_num_advance(&vp);
+                vy = parse_num_advance(&vp);
                 double w = parse_num_advance(&vp);
                 double h = parse_num_advance(&vp);
                 if (w > 10.0 && h > 10.0) { vw = w; vh = h; }
+            } else {
+                char wa[32], ha[32];
+                if (extract_attr(svg_tag, (size_t)(gt - svg_tag), "width", wa, sizeof(wa)) &&
+                    extract_attr(svg_tag, (size_t)(gt - svg_tag), "height", ha, sizeof(ha))) {
+                    const char *wp = wa, *hp = ha;
+                    double w = parse_num_advance(&wp);
+                    double h = parse_num_advance(&hp);
+                    if (w > 10.0 && h > 10.0) { vw = w; vh = h; }
+                }
             }
         }
     }
@@ -907,8 +920,8 @@ int32_t sb_win_draw_svg_ex(const uint8_t *svg_ptr, uint64_t svg_len, int32_t cl,
     double scale = (sc_x < sc_y) ? sc_x : sc_y;
     SvgMap map;
     map.scale = scale;
-    map.ox = (double)(cl + pad) + (avail_w - vw * scale) * 0.5;
-    map.oy = (double)(ct + pad) + (avail_h - vh * scale) * 0.5;
+    map.ox = (double)(cl + pad) + (avail_w - vw * scale) * 0.5 - vx * scale;
+    map.oy = (double)(ct + pad) + (avail_h - vh * scale) * 0.5 - vy * scale;
     map.cl = cl; map.ct = ct; map.cr = cr; map.cb = cb;
 
     sb_win_ensure_focused_pub();
@@ -929,9 +942,7 @@ int32_t sb_win_draw_svg_ex(const uint8_t *svg_ptr, uint64_t svg_len, int32_t cl,
     const char *p = svg;
     while (*p && drawn < 120) {
         if (sb_win_ghost_active()) {
-            wchar_t st[96];
-            swprintf_s(st, 96, L"Drawing SVG in Paint (shape %d)...", drawn + 1);
-            sb_ghost_set_status(st, 2);
+            sb_ghost_set_svg_progress(drawn + 1);
         }
         if (svg_aborted()) { free(svg); return -99; }
         if (sb_win_soft_stop()) { free(svg); return -99; }

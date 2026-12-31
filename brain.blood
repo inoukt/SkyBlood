@@ -526,7 +526,10 @@ priv fn verify_and_maybe_repair(
         issue_text.push("- $iss\n")
     }
     log_debug("VERIFY ISSUES", issue_text)
-    emit_gui(opts, "  * verifier caught ${report.issues.len()} issue(s), repairing...\n")
+    emit_gui(opts, "  \u{00B7} [VERIFY] caught ${report.issues.len()} issue(s) — repairing plan:\n")
+    for iss in report.issues {
+        emit_gui(opts, "      - $iss\n")
+    }
     let plan = ""
     for cmd in cmds { plan.push("${format_cmd(cmd)}\n") }
     let context = if resolve_backend(s.backend) == BackendKind.Agy && s.agy_worker.turns > 0u64 {
@@ -539,6 +542,7 @@ priv fn verify_and_maybe_repair(
     if rep.ok {
         let parsed = parse_plan(rep.raw_text)
         if !parsed.cmds.is_empty() && verify_plan(parsed.cmds.view_of(), live_snap).issues.is_empty() {
+            emit_gui(opts, "  \u{00B7} [VERIFY-OK] repaired plan (${parsed.cmds.len()} cmd(s) · ${rep.elapsed_ms}ms)\n")
             notes.push("verifier repaired ${report.issues.len()} issue(s) (${rep.elapsed_ms}ms)")
             return (move parsed.cmds, "")
         }
@@ -2146,6 +2150,7 @@ priv fn run_turn_inner(
         }
         last_backend = backend_name(svg_reply.kind)
         log_debug("SVG ART REPLY (paste=$is_paste ${svg_reply.elapsed_ms}ms ok=${svg_reply.ok})", if svg_reply.ok { svg_reply.raw_text } else { svg_reply.error })
+        emit_gui(opts, "  \u{00B7} [SVG-REPLY] ${svg_reply.elapsed_ms}ms · ${svg_reply.raw_text.len()}B · ok=${svg_reply.ok}\n")
         if Win32Bridge.esc_down() != 0i32 || Win32Bridge.soft_stop() != 0i32 {
             if opts.gui_mode { gui_set_reasoning(false, "") }
             let rec = TurnRecord {
@@ -2686,6 +2691,20 @@ priv fn run_turn_inner(
             s.last_snap_worker_turns = s.agy_worker.turns
         }
         log_debug("REPLY hop ${hop + 1u64} (${reply.elapsed_ms}ms ok=${reply.ok} stream=$streamed_mode)", if reply.ok { reply.raw_text } else { reply.error })
+        if reply.ok {
+            let dbg_parsed = parse_plan(reply.raw_text)
+            emit_gui(opts, "  \u{00B7} [REPLY] hop ${hop + 1u64} · ${reply.elapsed_ms}ms · ${reply.raw_text.len()}B · ${dbg_parsed.cmds.len()} cmd(s)\n")
+            let note_shown = 0u64
+            for nline in dbg_parsed.skipped {
+                let nt = nline.trim()
+                if !nt.is_empty() && note_shown < 4u64 && !contains_sensitive_data(nt) {
+                    emit_gui(opts, "  \u{00B7} [THOUGHT] ${clip_str(nt, 140u64)}\n")
+                    note_shown = note_shown + 1u64
+                }
+            }
+        } else {
+            emit_gui(opts, "  \u{00B7} [REPLY-ERR] hop ${hop + 1u64} · ${reply.elapsed_ms}ms · ${clip_str(reply.error, 140u64)}\n")
+        }
 
         if s.target == ExecTarget.Native && (Win32Bridge.esc_down() != 0i32 || Win32Bridge.soft_stop() != 0i32) {
             for st in move stream_steps { all_steps.push(move st) }
