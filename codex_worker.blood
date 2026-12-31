@@ -136,35 +136,17 @@ pub fn warm_codex_worker(mut w: CodexWorker, model: str) -> bool needs { std.sys
     if !info.available || info.note.contains("override") { return false }
     if match w.child { .Some(_) => w.path == info.path && w.model == model, .None => false } { return true }
     stop_codex_worker(mut w)
-    let cmd = std.sys.command(info.path)
-    if !info.runner.is_empty() {
+    let cmd = if !info.runner.is_empty() {
         // npm installs are launched through their Node.js runner.
         let node_cmd = std.sys.command(info.runner)
         std.sys.arg(mut node_cmd, info.path)
-        std.sys.arg(mut node_cmd, "app-server")
-        std.sys.arg(mut node_cmd, "--stdio")
-        let opts = std.sys.SpawnOptions {
-            stdin: std.sys.StdinMode.Pipe,
-            stdout: std.sys.Stream.Capture,
-            stderr: std.sys.Stream.Null,
-            own_group: false,
-            reset_sigpipe: false,
-            detached: false,
-        }
-        let spawned = try { std.sys.spawn_io(node_cmd, opts)? } catch { _ => return false }
-        let prev = std.mem.replace(mut w.child, .Some(move spawned))
-        match move prev { .Some(old) => old.abort(), .None => {} }
-        w.path = info.path
-        w.model = model.clone()
-        w.pending.clear()
-        let init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"skyblood\",\"version\":\"0.6.0\"}}}\n"
-        if !codex_write(mut w, init) { stop_codex_worker(mut w); return false }
-        if codex_wait_response(mut w, 1u64, 3_000_000_000u64).is_none() { stop_codex_worker(mut w); return false }
-        if !codex_write(mut w, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n") { stop_codex_worker(mut w); return false }
-        return true
+        node_cmd
+    } else {
+        std.sys.command(info.path)
     }
-    std.sys.arg(mut cmd, "app-server")
-    std.sys.arg(mut cmd, "--stdio")
+    for arg in ["app-server", "--stdio", "-c", "approval_policy=\"never\"", "-c", "web_search=\"disabled\""] {
+        std.sys.arg(mut cmd, arg)
+    }
     let opts = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Pipe,
         stdout: std.sys.Stream.Capture,
@@ -179,7 +161,8 @@ pub fn warm_codex_worker(mut w: CodexWorker, model: str) -> bool needs { std.sys
     w.path = info.path
     w.model = model.clone()
     w.pending.clear()
-    let init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"skyblood\",\"version\":\"0.6.0\"}}}\n"
+    w.request_id = 1u64
+    let init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"skyblood\",\"version\":\"0.6.1\"}}}\n"
     if !codex_write(mut w, init) { stop_codex_worker(mut w); return false }
     if codex_wait_response(mut w, 1u64, 3_000_000_000u64).is_none() { stop_codex_worker(mut w); return false }
     if !codex_write(mut w, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n") { stop_codex_worker(mut w); return false }

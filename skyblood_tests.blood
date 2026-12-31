@@ -916,3 +916,26 @@ test "local workflow promotion after 3 clean runs and pre-replay safety checks" 
     assert decoded.hints.len() == 1u64
     assert decoded.hints[0u64].workflows.is_empty()
 }
+
+test "polite workflow normalization, memory map display, and single-count local_runs" {
+    assert normalize_workflow_request("Please refresh view!") == "refresh view"
+    assert normalize_workflow_request("Can you refresh view?") == "refresh view"
+    assert normalize_workflow_request("S'il te plait refresh view.") == "refresh view"
+
+    let store = default_hint_store()
+    let seq: Vec<str> = Vec.new()
+    seq.push("click \"Refresh\"")
+    let _ = record_local_workflow_in_store(mut store, "Demo - Notepad", "Please refresh view!", seq.view_of())
+    let _ = record_local_workflow_in_store(mut store, "Demo - Notepad", "Can you refresh view?", seq.view_of())
+    let m2 = format_memory_map(store.clone())
+    assert m2.contains("workflow [2/3]")
+    assert record_local_workflow_in_store(mut store, "Demo - Notepad", "refresh view", seq.view_of()) == true
+    let m3 = format_memory_map(store.clone())
+    assert m3.contains("workflow [READY 0-tok]")
+    let wf_list = format_local_workflows(store)
+    assert wf_list.contains("[Notepad] [READY 0-tok] \"refresh view\"")
+
+    // Verify formatting when a workflow is cleared/empty.
+    let empty_wf = format_local_workflows(default_hint_store())
+    assert empty_wf.contains("none yet")
+}

@@ -40,6 +40,8 @@ fn print_help() needs { std.sys.Stdio } {
     print_out("  /windows                  list visible open windows (state + size)\n")
     print_out("  /inspect                  dump live UI Automation text tree (no screenshot)\n")
     print_out("  /hints                    show cached per-app automation hints\n")
+    print_out("  /workflows [clear [app]]  list or reset promoted 0-token local workflows\n")
+    print_out("  /stats                    show session performance & local turn savings\n")
     print_out("  /learn [App Name]         research & cache automation rules for an app\n")
     print_out("  /state                    show active window / desktop state\n")
     print_out("  /history                  show past turns\n")
@@ -674,6 +676,13 @@ fn run_chat(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, us
         } else if line == "/hints" {
             let st = load_hints()
             print_out(format_memory_map(st))
+        } else if line == "/workflows" {
+            let st = load_hints()
+            print_out(format_local_workflows(st))
+        } else if line == "/workflows clear" || line.starts_with("/workflows clear ") {
+            let filt = if line.len() > 16u64 { line[16u64..line.len()].trim() } else { "" }
+            let n = clear_local_workflows(filt)
+            print_out("Cleared $n local workflow(s).\n")
         } else if line == "/learn" || line.starts_with("/learn ") {
             let app = if line.len() > 7u64 { line[7u64..line.len()].trim() } else { "" }
             let res = research_app(mut s, app)

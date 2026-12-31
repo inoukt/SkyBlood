@@ -1562,7 +1562,9 @@ priv fn run_turn_inner(
                 let snap_wf = win_ui_snapshot()
                 match find_ready_local_workflow(wf_store, tw_wf, snap_wf, request) {
                     .Some(wf_cmds) => {
+                        emit_gui(opts, "  \u{00B7} [MODEL] local / workflow (0 tok)\n")
                         emit_gui(opts, "  * [LOCAL-WORKFLOW] Replaying promoted workflow (0 tok, pre-checks passed)\n")
+                        Win32Bridge.gui_set_cursor_state(2i32)
                         let batch = execute_cmds_batch(mut s, move wf_cmds, opts, snap_wf)
                         let all_ok = !batch.1 && !batch.0.is_empty()
                         let any_ran = false
@@ -1587,7 +1589,6 @@ priv fn run_turn_inner(
                                 notes: move wf_notes,
                                 error: "",
                             }
-                            finish_metrics(mut s, resolve_backend(s.backend), rec_wf.clone(), elapsed_wf)
                             push_history(mut s, rec_wf)
                             return rec_wf
                         }
@@ -1821,6 +1822,9 @@ priv fn run_turn_inner(
         // across ALL apps (editors, browsers, spreadsheets, settings, games, Paint — everything!).
         if resolve_backend(s.backend) == BackendKind.Agy && s.agy_worker.turns > 0u64 {
             stop_agy_worker(mut s.agy_worker)
+        }
+        if resolve_backend(s.backend) == BackendKind.Claude && s.claude_worker.turns > 0u64 {
+            stop_claude_worker(mut s.claude_worker)
         }
         s.last_snap_text = ""
         s.last_vision_hash = 0u64
@@ -2555,7 +2559,7 @@ priv fn run_turn_inner(
                 if Win32Bridge.esc_down() != 0i32 || Win32Bridge.soft_stop() != 0i32 {
                     stop_stream(mut s, stream_kind)
                     stream_aborted = true
-                    done_reply = BackendReply { kind: BackendKind.Agy, ok: true, raw_text: "", error: "", elapsed_ms: (std.perf.now_ns() - exec_t0) / 1_000_000u64 }
+                    done_reply = BackendReply { kind: stream_kind, ok: true, raw_text: "", error: "", elapsed_ms: (std.perf.now_ns() - exec_t0) / 1_000_000u64 }
                     break
                 }
                 match poll_stream(mut s, stream_kind) {

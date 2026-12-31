@@ -973,6 +973,17 @@ pub fn normalize_workflow_request(request: str) -> str {
         }
     }
     let trimmed = out.trim()
+    let stripped = true
+    while stripped {
+        stripped = false
+        for pfx in ["please ", "can you ", "could you ", "would you ", "svp ", "s'il te plait ", "s'il vous plait ", "peux-tu ", "peux tu ", "pourrais-tu "] {
+            if trimmed.starts_with(pfx) {
+                trimmed = trimmed[pfx.len()..trimmed.len()].trim()
+                stripped = true
+                break
+            }
+        }
+    }
     while trimmed.ends_with(".") || trimmed.ends_with("!") || trimmed.ends_with("?") || trimmed.ends_with(";") {
         if trimmed.len() <= 1u64 {
             return ""
@@ -1322,6 +1333,53 @@ pub fn demote_local_workflow(window_title: str, request: str) needs { std.sys.En
     }
 }
 
+pub fn format_local_workflows(store: HintStore) -> str {
+    let out = "Local Workflows (promoted after 3 clean runs):\n"
+    let count = 0u64
+    for h in store.hints {
+        for wf in h.workflows {
+            let badge = if wf.promoted { "READY 0-tok" } else { "${wf.clean_runs}/3" }
+            out.push("  [${h.app_match}] [$badge] \"${wf.request_key}\" -> ${wf.commands.len()} step(s)\n")
+            count = count + 1u64
+        }
+    }
+    if count == 0u64 {
+        out.push("  (none yet — clean repeated workflows promote automatically after 3 runs)\n")
+    }
+    out
+}
+
+pub fn clear_local_workflows(app_filter: str) -> u64 needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
+    let filt = std.text.ascii_lower_str(app_filter.trim())
+    let store = load_hints()
+    let updated: Vec<AppHint> = Vec.new()
+    let removed = 0u64
+    for h in store.hints {
+        let match_app = filt.is_empty() || std.text.ascii_lower_str(h.app_match).contains(filt)
+        if match_app && !h.workflows.is_empty() {
+            removed = removed + h.workflows.len()
+            updated.push(AppHint {
+                app_match: h.app_match.clone(),
+                tip: h.tip.clone(),
+                skills: h.skills.clone(),
+                pitfalls: h.pitfalls.clone(),
+                ok_runs: h.ok_runs,
+                fix_runs: h.fix_runs,
+                last_tokens: h.last_tokens,
+                total_tokens: h.total_tokens,
+                tok_runs: h.tok_runs,
+                workflows: Vec.new(),
+            })
+        } else {
+            updated.push(h.clone())
+        }
+    }
+    if removed > 0u64 {
+        save_hints(HintStore { hints: move updated })
+    }
+    removed
+}
+
 fn fmt_tok_k(tok: u64) -> str {
     if tok >= 1000u64 {
         let k = tok / 1000u64
@@ -1444,6 +1502,10 @@ pub fn format_memory_map(store: HintStore) -> str {
         }
         for pf in h.pitfalls {
             txt.push("      ! pitfall: $pf\n")
+        }
+        for wf in h.workflows {
+            let badge = if wf.promoted { "READY 0-tok" } else { "${wf.clean_runs}/3" }
+            txt.push("      * workflow [$badge]: \"${wf.request_key}\" (${wf.commands.len()} step(s))\n")
         }
     }
     txt

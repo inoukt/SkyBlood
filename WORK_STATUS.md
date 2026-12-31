@@ -1,6 +1,6 @@
 # SkyBlood development status
 
-All items from the warm-worker, local-workflow, and performance pass are complete and verified offline (37/37 tests passing, 0 provider inference tokens).
+All items from the warm-worker, local-workflow, and performance pass (plus 2 refinement cycles) are complete and verified offline (38/38 tests passing, 0 provider inference tokens).
 
 | Area | Latest result |
 | --- | --- |
@@ -11,7 +11,7 @@ All items from the warm-worker, local-workflow, and performance pass are complet
 | Shared runtime | Provider routing, streaming, cancellation, and selected-worker warmup hooks (`planner.blood`, `brain.blood`, `main.blood`) verified. |
 | Local workflows | 3-run clean promotion (`LocalWorkflow` in `verifier.blood`) with strict pre-replay checks (non-sensitive window, exact app key, required UI controls present & enabled, all commands `Risk.Safe`) and automatic demotion on failure. |
 | Performance | GUI input debounce (`TIMER_PREPARE` / `EVT_PREPARE` in `native/win32_gui.c`), cached hint preparation, and `/stats` + `/doctor` session performance reporting integrated. |
-| Verification | `clang -fsyntax-only -Wall -Wextra native/win32_gui.c` (0 warnings), `blood check --all-errors` (`ok: check`), `blood test --timeout 15` (`37/37 passed`), and offline staged release smoke checks (`doctor`, `ask --backend demo`). |
+| Verification | `clang -fsyntax-only -Wall -Wextra native/win32_gui.c` (0 warnings), `blood check --all-errors` (`ok: check`), `blood test --timeout 15` (`38/38 passed`), and offline staged release smoke checks (`doctor`, `ask --backend demo`). |
 
 ## Build and recovery
 
