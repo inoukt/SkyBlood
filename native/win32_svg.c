@@ -390,6 +390,7 @@ static int svg_aborted(void) {
 }
 
 static void send_ctrl_vk(WORD vk, int repeat) {
+    if (sb_win_ghost_active()) return;
     WORD sc_ctrl = (WORD)MapVirtualKeyW(VK_CONTROL, MAPVK_VK_TO_VSC);
     WORD sc_vk   = (WORD)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
     for (int i = 0; i < repeat; i++) {
@@ -428,6 +429,11 @@ static void select_stroke_tool(double stroke_w, SvgPaintState *paint) {
 /* Fast horizontal brush sweep (~5ms) inside an active timeBeginPeriod(1) block. */
 static int fast_hline_brush(int x1, int x2, int y) {
     if (svg_aborted()) return -99;
+    if (sb_win_ghost_active()) {
+        int dist = abs(x2 - x1);
+        int steps = (dist > 180) ? 4 : ((dist > 50) ? 2 : 1);
+        return sb_win_drag(x1, y, x2, y, steps);
+    }
     SetCursorPos(x1, y);
     Sleep(1);
     INPUT down;

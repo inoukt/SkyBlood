@@ -69,8 +69,13 @@ void sb_win_reset_stop(void) {
     GetAsyncKeyState(VK_ESCAPE);
 }
 
+extern int32_t sb_win_ghost_active(void);
+
 int32_t sb_win_esc_down(void) {
     if (InterlockedCompareExchange(&g_sb_stop_flag, 0, 0) != 0) return 1;
+    /* In Ghost Desktop mode, let the user press Esc freely on their main desktop;
+       use SkyBlood's Stop button or Ctrl+Shift+X to stop Ghost runs. */
+    if (sb_win_ghost_active()) return 0;
     /* Check both currently-down (0x8000) and tapped-since-last-check (0x0001). */
     SHORT st = GetAsyncKeyState(VK_ESCAPE);
     if ((st & 0x8000) || (st & 0x0001)) {
@@ -3286,62 +3291,133 @@ int32_t sb_win_run_cli_setup(int32_t kind) {
     return 0;
 }
 
-/* Run a .cmd wrapper hidden inside a Windows Job Object with 50ms Esc/Stop/K cancellation
-   and zero pipe-buffer deadlocks (caller redirects output to files inside the .cmd).
-   Returns: child exit code (>=0), -99 if stopped by user, -98 if timed out, <0 on spawn error. */
-int32_t sb_win_run_cmd_cancelable(const uint8_t *path_ptr, uint64_t path_len, int32_t timeout_ms) {
-    if (!path_ptr || path_len == 0) return -1;
-    wchar_t wpath[MAX_PATH] = {0};
-    if (utf8_to_wide_buf(path_ptr, (size_t)path_len, wpath, MAX_PATH) <= 0) return -2;
+/* Quote one argv entry for the Windows CRT and CommandLineToArgvW. */
+static BOOL append_cli_arg(wchar_t *line, size_t capacity, size_t *used, const wchar_t *arg) {
+    if (*used && *used + 1 < capacity) line[(*used)++] = L' ';
+    if (*used + 2 >= capacity) return FALSE;
+    line[(*used)++] = L'"';
+    while (*arg) {
+        size_t slashes = 0;
+        while (*arg == L'\\') { slashes++; arg++; }
+        size_t count = (*arg == L'"' || !*arg) ? slashes * 2 : slashes;
+        if (*arg == L'"') count++;
+        if (*used + count + 3 >= capacity) return FALSE;
+        while (count--) line[(*used)++] = L'\\';
+        if (*arg) line[(*used)++] = *arg++;
+    }
+    line[(*used)++] = L'"';
+    line[*used] = L'\0';
+    return TRUE;
+}
 
-    wchar_t cmdline[MAX_PATH + 32];
-    swprintf_s(cmdline, MAX_PATH + 32, L"cmd.exe /d /c \"%s\"", wpath);
+static HANDLE open_cli_stream(const wchar_t *dir, const wchar_t *name, BOOL input) {
+    wchar_t path[MAX_PATH];
+    if (swprintf_s(path, MAX_PATH, L"%ls\\%ls", dir, name) < 0) return INVALID_HANDLE_VALUE;
+    SECURITY_ATTRIBUTES attrs = { sizeof(attrs), NULL, TRUE };
+    return CreateFileW(path, input ? GENERIC_READ : GENERIC_WRITE, 0, &attrs,
+                       input ? OPEN_EXISTING : CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+}
 
-    HANDLE job = CreateJobObjectW(NULL, NULL);
-    if (job) {
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
-        memset(&jeli, 0, sizeof(jeli));
-        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+/* A per-call directory contains prompt.txt, events.jsonl, and stderr.txt.
+   Launch without a shell, inherit only those files, and contain the entire child tree. */
+int32_t sb_win_run_cli(const uint8_t *exe_ptr, uint64_t exe_len,
+                       const uint8_t *args_ptr, uint64_t args_len,
+                       const uint8_t *dir_ptr, uint64_t dir_len, int32_t timeout_ms) {
+    wchar_t exe[MAX_PATH], dir[MAX_PATH], work[MAX_PATH];
+    if (!args_ptr || !args_len || args_len >= 32767 ||
+        exe_len >= MAX_PATH * 4 || dir_len >= MAX_PATH * 4 ||
+        utf8_to_wide_buf(exe_ptr, (size_t)exe_len, exe, MAX_PATH) <= 0 ||
+        utf8_to_wide_buf(dir_ptr, (size_t)dir_len, dir, MAX_PATH) <= 0 ||
+        swprintf_s(work, MAX_PATH, L"%ls\\work", dir) < 0) return -1;
+
+    wchar_t line[32767], arg[32767];
+    size_t used = 0;
+    if (!append_cli_arg(line, _countof(line), &used, exe)) return -1;
+    size_t pos = 0;
+    while (pos < args_len) {
+        const uint8_t *end = memchr(args_ptr + pos, 0, (size_t)args_len - pos);
+        if (!end) return -1;
+        size_t len = (size_t)(end - (args_ptr + pos));
+        if (len && utf8_to_wide_buf(args_ptr + pos, len, arg, _countof(arg)) <= 0) return -1;
+        if (!len) arg[0] = L'\0';
+        if (!append_cli_arg(line, _countof(line), &used, arg)) return -1;
+        pos += len + 1;
     }
 
-    STARTUPINFOW si;
-    PROCESS_INFORMATION pi;
-    memset(&si, 0, sizeof(si));
-    memset(&pi, 0, sizeof(pi));
-    si.cb = sizeof(si);
-    if (!CreateProcessW(NULL, cmdline, NULL, NULL, FALSE,
-                        CREATE_NO_WINDOW | CREATE_SUSPENDED, NULL, NULL, &si, &pi)) {
-        if (job) CloseHandle(job);
-        return -3;
+    if (sb_win_esc_down() || sb_win_soft_stop()) return -99;
+    HANDLE streams[] = {
+        open_cli_stream(dir, L"prompt.txt", TRUE),
+        open_cli_stream(dir, L"events.jsonl", FALSE),
+        open_cli_stream(dir, L"stderr.txt", FALSE),
+    };
+    HANDLE job = NULL;
+    LPPROC_THREAD_ATTRIBUTE_LIST list = NULL;
+    BOOL list_ready = FALSE;
+    PROCESS_INFORMATION child = {0};
+    int32_t result = -2;
+    for (size_t i = 0; i < _countof(streams); i++) {
+        if (streams[i] == INVALID_HANDLE_VALUE) goto done;
     }
-    if (job) AssignProcessToJobObject(job, pi.hProcess);
-    ResumeThread(pi.hThread);
-    CloseHandle(pi.hThread);
 
-    DWORD t0 = GetTickCount();
-    DWORD limit = (timeout_ms > 0) ? (DWORD)timeout_ms : 60000u;
-    int32_t res = 0;
-    while (1) {
-        DWORD w = WaitForSingleObject(pi.hProcess, 50);
-        if (w == WAIT_OBJECT_0) {
-            DWORD ec = 0;
-            GetExitCodeProcess(pi.hProcess, &ec);
-            res = (int32_t)ec;
-            break;
-        }
-        if (sb_win_esc_down() || sb_win_soft_stop()) {
-            TerminateProcess(pi.hProcess, 1);
-            res = -99;
-            break;
-        }
-        if ((GetTickCount() - t0) >= limit) {
-            TerminateProcess(pi.hProcess, 1);
-            res = -98;
-            break;
-        }
+    result = -3;
+    job = CreateJobObjectW(NULL, NULL);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {0};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!job || !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) goto done;
+
+    SIZE_T list_size = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &list_size);
+    list = malloc(list_size);
+    if (!list || !InitializeProcThreadAttributeList(list, 1, 0, &list_size)) goto done;
+    list_ready = TRUE;
+    if (!UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                   streams, sizeof(streams), NULL, NULL)) goto done;
+
+    STARTUPINFOEXW startup = {0};
+    startup.StartupInfo.cb = sizeof(startup);
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = streams[0];
+    startup.StartupInfo.hStdOutput = streams[1];
+    startup.StartupInfo.hStdError = streams[2];
+    startup.lpAttributeList = list;
+    if (!CreateProcessW(exe, line, NULL, NULL, TRUE,
+                        EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_SUSPENDED,
+                        NULL, work, &startup.StartupInfo, &child)) {
+        result = -1000 - (int32_t)GetLastError();
+        goto done;
     }
-    CloseHandle(pi.hProcess);
-    if (job) CloseHandle(job); /* KILL_ON_JOB_CLOSE guarantees codex.exe child is also terminated! */
-    return res;
+    if (!AssignProcessToJobObject(job, child.hProcess) || ResumeThread(child.hThread) == (DWORD)-1) {
+        TerminateProcess(child.hProcess, 1);
+        WaitForSingleObject(child.hProcess, INFINITE);
+        goto done;
+    }
+
+    ULONGLONG started = GetTickCount64();
+    DWORD limit = timeout_ms > 0 ? (DWORD)timeout_ms : 60000;
+    result = -4;
+    for (;;) {
+        DWORD wait = WaitForSingleObject(child.hProcess, limit < 50 ? limit : 50);
+        if (wait == WAIT_OBJECT_0) {
+            DWORD code;
+            if (GetExitCodeProcess(child.hProcess, &code)) result = (int32_t)code;
+            break;
+        }
+        if (wait != WAIT_TIMEOUT) break;
+        if (sb_win_esc_down() || sb_win_soft_stop()) { result = -99; break; }
+        if (GetTickCount64() - started >= limit) { result = -98; break; }
+    }
+
+done:
+    if (list_ready) DeleteProcThreadAttributeList(list);
+    free(list);
+    if (job) CloseHandle(job);
+    if (child.hProcess) {
+        WaitForSingleObject(child.hProcess, INFINITE);
+        CloseHandle(child.hProcess);
+    }
+    if (child.hThread) CloseHandle(child.hThread);
+    for (size_t i = 0; i < _countof(streams); i++) {
+        if (streams[i] != INVALID_HANDLE_VALUE) CloseHandle(streams[i]);
+    }
+    return result;
 }

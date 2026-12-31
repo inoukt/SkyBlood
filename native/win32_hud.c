@@ -169,7 +169,7 @@ static LRESULT CALLBACK sb_ll_mouse_proc(int code, WPARAM wp, LPARAM lp) {
 }
 
 static LRESULT CALLBACK sb_ll_kb_proc(int code, WPARAM wp, LPARAM lp) {
-    if (code == HC_ACTION && InterlockedCompareExchange(&g_hooks_armed, 0, 0) != 0) {
+    if (code == HC_ACTION && InterlockedCompareExchange(&g_hooks_armed, 0, 0) != 0 && !sb_win_ghost_active()) {
         const KBDLLHOOKSTRUCT *kb = (const KBDLLHOOKSTRUCT *)lp;
         /* Ignore SkyBlood's own injected SendInput keystrokes completely! */
         if (kb && !(kb->flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED))) {
