@@ -968,4 +968,5 @@ test "polite workflow normalization, memory map display, and single-count local_
     let stripped = strip_utf8_bom(bom_json)
     let dec_bom = try { std.json.decode<HintStore>(stripped)? } catch { _ => default_hint_store() }
     assert dec_bom.hints.len() == 1u64
+    assert extract_app_key("Ghost Desktop (empty)") == ""
 }

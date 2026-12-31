@@ -3010,6 +3010,12 @@ priv fn run_turn_inner(
             notes.push("warning: no visible change detected on window; refining app hint")
         }
         let will_escalate_hr = (had_step_fail || had_visual_noop) && !batch_aborted && !escalated_reasoning && s.target == ExecTarget.Native && s.mode != Mode.DryRun && !resolve_is_demo(s.backend)
+        if had_step_fail && win_ghost_active() && failed_lines.contains("open \"") && win_active_window().starts_with("Ghost Desktop") {
+            notes.push("Ghost Desktop only supports Win32 apps (not UWP/Store apps like Calculator)")
+            emit_gui(opts, "  * [GHOST] Failed to open app in Ghost Desktop (note: Windows Store/UWP apps like Calculator require Ghost OFF).\n")
+            last_error = "Could not launch app in Ghost Desktop (Windows Store/UWP apps like Calculator only run on the main desktop; turn Ghost OFF or use a Win32 app)."
+            break
+        }
         if !failed_lines.is_empty() && !will_escalate_hr && !batch_aborted && !batch_redir
             && Win32Bridge.esc_down() == 0i32 && Win32Bridge.soft_stop() == 0i32 {
             maybe_refine_on_failure(mut s, mut usage, failed_lines, mut notes)

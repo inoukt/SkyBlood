@@ -387,6 +387,7 @@ pub fn extract_app_key(window_title: str) -> str {
         || low.contains("computer-agent brain")
     if is_skyblood_self
         || low.contains("antigravity")
+        || low.starts_with("ghost desktop")
         || t.ends_with("...")
         || is_transient_dialog_title(low)
         || is_sensitive_window_title(t)
