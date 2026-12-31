@@ -175,12 +175,16 @@ pub fn probe_codex() -> BackendInfo needs { std.sys.Env, std.sys.Fs } {
 pub fn probe_claude() -> BackendInfo needs { std.sys.Env, std.sys.Fs } {
     let override_bin = env_or_empty("SKYBLOOD_CLAUDE_BIN")
     if !override_bin.is_empty() && fs_exists(override_bin) {
-        return BackendInfo {
-            kind: BackendKind.Claude,
-            available: true,
-            path: override_bin,
-            runner: "",
-            note: "override via SKYBLOOD_CLAUDE_BIN",
+        let low = std.text.ascii_lower_str(override_bin)
+        let runner = if low.ends_with(".js") { find_node() } else { "" }
+        if !low.ends_with(".js") || !runner.is_empty() {
+            return BackendInfo {
+                kind: BackendKind.Claude,
+                available: true,
+                path: override_bin,
+                runner: runner,
+                note: "override via SKYBLOOD_CLAUDE_BIN",
+            }
         }
     }
     let profile = env_or_empty("USERPROFILE")

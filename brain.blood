@@ -2621,7 +2621,7 @@ priv fn run_turn_inner(
                             }
                         }
                         if stream_aborted {
-                            done_reply = BackendReply { kind: BackendKind.Agy, ok: true, raw_text: "", error: "", elapsed_ms: (std.perf.now_ns() - exec_t0) / 1_000_000u64 }
+                            done_reply = BackendReply { kind: stream_kind, ok: true, raw_text: "", error: "", elapsed_ms: (std.perf.now_ns() - exec_t0) / 1_000_000u64 }
                             break
                         }
                     },

@@ -129,11 +129,12 @@ fn codex_wait_response(mut w: CodexWorker, wanted: u64, timeout_ns: u64) -> Opti
     .None
 }
 
-// Only the normal locally installed CLI is eligible for app-server probing.
-// Custom executable overrides may be test doubles for `codex exec`.
+// Only the normal locally installed CLI is eligible for app-server probing,
+// unless SKYBLOOD_CODEX_APP_SERVER_TEST=1 is set for offline virtual simulation.
 pub fn warm_codex_worker(mut w: CodexWorker, model: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let info = probe_codex()
-    if !info.available || info.note.contains("override") { return false }
+    let allow_override = env_or_empty("SKYBLOOD_CODEX_APP_SERVER_TEST") == "1"
+    if !info.available || (info.note.contains("override") && !allow_override) { return false }
     if match w.child { .Some(_) => w.path == info.path && w.model == model, .None => false } { return true }
     stop_codex_worker(mut w)
     let cmd = if !info.runner.is_empty() {
@@ -144,7 +145,7 @@ pub fn warm_codex_worker(mut w: CodexWorker, model: str) -> bool needs { std.sys
     } else {
         std.sys.command(info.path)
     }
-    for arg in ["app-server", "--stdio", "-c", "approval_policy=\"never\"", "-c", "web_search=\"disabled\""] {
+    for arg in ["app-server", "--stdio", "-c", "approval_policy=\"never\"", "-c", "web_search=\"disabled\"", "-c", "mcp_servers={}"] {
         std.sys.arg(mut cmd, arg)
     }
     let opts = std.sys.SpawnOptions {

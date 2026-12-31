@@ -938,4 +938,18 @@ test "polite workflow normalization, memory map display, and single-count local_
     // Verify formatting when a workflow is cleared/empty.
     let empty_wf = format_local_workflows(default_hint_store())
     assert empty_wf.contains("none yet")
+
+    // Multi-step menu workflow: only pre-check initial visible label ("View"), not sub-menu ("Zoom In").
+    let menu_store = default_hint_store()
+    let menu_seq: Vec<str> = Vec.new()
+    menu_seq.push("click \"View\"")
+    menu_seq.push("click \"Zoom In\"")
+    let _ = record_local_workflow_in_store(mut menu_store, "Doc - Notepad", "zoom in", menu_seq.view_of())
+    let _ = record_local_workflow_in_store(mut menu_store, "Doc - Notepad", "zoom in", menu_seq.view_of())
+    assert record_local_workflow_in_store(mut menu_store, "Doc - Notepad", "zoom in", menu_seq.view_of()) == true
+    let initial_snap = "Window: \"Doc - Notepad\" rect=(0,0,800,600)\nControls:\n#1[MenuItem]\"View\"(80,30)\n"
+    match find_ready_local_workflow(menu_store, "Doc - Notepad", initial_snap, "zoom in") {
+        .Some(cmds) => assert cmds.len() == 2u64,
+        .None => assert false,
+    }
 }
