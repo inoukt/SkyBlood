@@ -189,12 +189,12 @@ static void ghost_scan_band_swatches(const uint32_t *bits, int sw, int sh, int x
             }
             if (edges < 3) continue;
 
-            /* 3. Deduplicate same-tile pixels and duplicate identical colors */
+            /* 3. Deduplicate same-tile pixels only (keep all distinct tiles for cluster filtering!) */
             int dup = 0;
             for (int i = 0; i < g_ghost_swatch_cnt; i++) {
-                int near_pos = (abs(g_ghost_swatches[i].rx - x) < 14 && abs(g_ghost_swatches[i].ry - y) < 14);
-                int same_col = (abs((int)g_ghost_swatches[i].r - r0) + abs((int)g_ghost_swatches[i].g - g0) + abs((int)g_ghost_swatches[i].b - b0)) < 12;
-                if (near_pos || same_col) { dup = 1; break; }
+                if (abs(g_ghost_swatches[i].rx - x) < 14 && abs(g_ghost_swatches[i].ry - y) < 14) {
+                    dup = 1; break;
+                }
             }
             if (dup) continue;
 
@@ -205,6 +205,30 @@ static void ghost_scan_band_swatches(const uint32_t *bits, int sw, int sh, int x
             g_ghost_swatches[g_ghost_swatch_cnt].ry = y;
             g_ghost_swatch_cnt++;
         }
+    }
+}
+
+/* Keep only tiles belonging to a real palette grid/strip (>=2 neighbor tiles within 44px),
+   so isolated colored buttons like Paint's blue "File" tab are NEVER clicked as colors! */
+static void ghost_filter_palette_cluster(void) {
+    if (g_ghost_swatch_cnt < 4) return;
+    GhostSwatch kept[128];
+    int kcnt = 0;
+    for (int i = 0; i < g_ghost_swatch_cnt; i++) {
+        int nbrs = 0;
+        for (int j = 0; j < g_ghost_swatch_cnt; j++) {
+            if (i == j) continue;
+            int dx = abs(g_ghost_swatches[i].rx - g_ghost_swatches[j].rx);
+            int dy = abs(g_ghost_swatches[i].ry - g_ghost_swatches[j].ry);
+            if (dx <= 44 && dy <= 44) nbrs++;
+        }
+        if (nbrs >= 2) {
+            kept[kcnt++] = g_ghost_swatches[i];
+        }
+    }
+    if (kcnt >= 4) {
+        memcpy(g_ghost_swatches, kept, (size_t)kcnt * sizeof(GhostSwatch));
+        g_ghost_swatch_cnt = kcnt;
     }
 }
 
@@ -241,12 +265,14 @@ static void ghost_scan_ribbon_swatches(HWND hw, int sw, int sh) {
             if (top_h > 220) top_h = 220;
             if (top_h < 120) top_h = (sh < 120) ? sh : 120;
             ghost_scan_band_swatches(bits, sw, sh, 10, 32, sw - 10, top_h);
+            ghost_filter_palette_cluster();
             /* If app keeps its palette on left or right dock instead of top ribbon, scan sidebars too */
             if (g_ghost_swatch_cnt < 6) {
                 int side_w = sw / 4;
                 if (side_w > 260) side_w = 260;
                 ghost_scan_band_swatches(bits, sw, sh, 10, top_h, side_w, sh - 24);
                 ghost_scan_band_swatches(bits, sw, sh, sw - side_w, top_h, sw - 10, sh - 24);
+                ghost_filter_palette_cluster();
             }
         }
         SelectObject(dc, old);
