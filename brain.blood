@@ -422,7 +422,20 @@ pub fn research_app(mut s: Session, app_name: str) -> (bool, str) needs { std.sy
     if target.is_empty() {
         return (false, "Skipped learning (sensitive, transient, or unrecognized window).")
     }
-    let prompt = "[META-QUERY — reply with structured plain-text lines only; resume command-only output on the next User request.] Teach me the most useful generic Windows UI automation knowledge for \"$target\". Output 1 `TIP: <summary <=220 chars>`, up to 3 `SKILL: <key shortcut or reliable UI workflow <=140 chars>`, and up to 2 `PITFALL: <common trap to avoid <=140 chars>`. STRICT PRIVACY: generic UI mechanics ONLY — NEVER include personal names, emails, usernames, file paths, URLs, account numbers, or user data. Remember: in Windows apps, Esc cancels/discards edits — never say Esc commits. No markdown."
+    let existing_ctx = ""
+    let st_cur = load_hints()
+    let low_tgt = std.text.ascii_lower_str(target)
+    for eh in st_cur.hints {
+        if std.text.ascii_lower_str(eh.app_match) == low_tgt {
+            if !eh.skills.is_empty() || !eh.pitfalls.is_empty() {
+                existing_ctx = "\nAlready known (DO NOT repeat these — teach NEW deeper app-specific shortcuts, panels, or edge cases):"
+                for sk in eh.skills { existing_ctx.push("\n- $sk") }
+                for pf in eh.pitfalls { existing_ctx.push("\n- $pf") }
+            }
+            break
+        }
+    }
+    let prompt = "[META-QUERY — reply with structured plain-text lines only; resume command-only output on the next User request.] Teach me the most useful APP-SPECIFIC Windows UI automation knowledge unique to \"$target\". Skip universal Windows basics (like Ctrl+Z, Ctrl+S, or Esc canceling) unless \"$target\" behaves differently. Output 1 `TIP: <summary <=220 chars>`, up to 3 `SKILL: <app-specific shortcut, tool, or reliable UI workflow <=140 chars>`, and up to 2 `PITFALL: <app-specific trap to avoid <=140 chars>`. STRICT PRIVACY: generic UI mechanics ONLY — NEVER include personal names, emails, usernames, file paths, URLs, account numbers, or user data. No markdown.$existing_ctx"
     let reply = session_reply(
         mut s,
         "You are a concise Windows UI automation researcher.",

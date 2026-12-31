@@ -952,4 +952,14 @@ test "polite workflow normalization, memory map display, and single-count local_
         .Some(cmds) => assert cmds.len() == 2u64,
         .None => assert false,
     }
+
+    // Near-duplicate skill deduplication catches paraphrased lessons.
+    assert lessons_near_duplicate(
+        "Hold Shift while drawing a line or shape to constrain its proportions or angle.",
+        "Hold Shift while drawing lines or shapes to constrain their angle or proportions.",
+    ) == true
+    assert lessons_near_duplicate(
+        "Ctrl+G toggles gridlines in Paint.",
+        "Ctrl+E opens Image Properties to resize canvas dimensions.",
+    ) == false
 }

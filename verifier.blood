@@ -546,14 +546,59 @@ pub fn add_or_update_hint(app_match: str, tip: str) needs { std.sys.Env, std.sys
     save_hints(HintStore { hints: move updated })
 }
 
+fn lesson_words(s: str) -> Vec<str> {
+    let low = std.text.ascii_lower_str(s)
+    let words: Vec<str> = Vec.new()
+    let cur = ""
+    for b in std.bytes.of_str(low) {
+        let is_alnum = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+        if is_alnum {
+            let ch = try { std.text.from_utf8_slice([b])? } catch { _ => "" }
+            cur.push(ch)
+        } else if !cur.is_empty() {
+            if cur.len() >= 3u64 && !is_hint_stopword(cur) {
+                words.push(cur.clone())
+            }
+            cur = ""
+        }
+    }
+    if cur.len() >= 3u64 && !is_hint_stopword(cur) {
+        words.push(cur)
+    }
+    words
+}
+
+fn lessons_near_duplicate(a: str, b: str) -> bool {
+    let la = std.text.ascii_lower_str(a.trim())
+    let lb = std.text.ascii_lower_str(b.trim())
+    if la == lb || la.contains(lb) || lb.contains(la) {
+        return true
+    }
+    let wa = lesson_words(la)
+    let wb = lesson_words(lb)
+    if wa.is_empty() || wb.is_empty() {
+        return false
+    }
+    let shared = 0u64
+    for w1 in wb {
+        for w2 in wa {
+            if w1 == w2 || (w1.len() >= 4u64 && w2.len() >= 4u64 && (w1.starts_with(w2) || w2.starts_with(w1))) {
+                shared = shared + 1u64
+                break
+            }
+        }
+    }
+    let denom = if wa.len() < wb.len() { wa.len() } else { wb.len() }
+    denom >= 2u64 && (shared * 100u64) >= (denom * 60u64)
+}
+
 fn push_unique_capped(mut list: Vec<str>, item: str, max_items: u64) -> bool {
     let low_new = std.text.ascii_lower_str(item.trim())
     if low_new.is_empty() {
         return false
     }
     for existing in list {
-        let low_ex = std.text.ascii_lower_str(existing.trim())
-        if low_ex == low_new || low_ex.contains(low_new) || low_new.contains(low_ex) {
+        if lessons_near_duplicate(existing, item) {
             return false
         }
     }
@@ -599,9 +644,9 @@ pub fn record_app_memory(window_title: str, raw_lesson: str, is_pitfall: bool) -
             let skills = h.skills.clone()
             let pitfalls = h.pitfalls.clone()
             if is_pitfall {
-                added = push_unique_capped(mut pitfalls, clipped.clone(), 3u64)
+                added = push_unique_capped(mut pitfalls, clipped.clone(), 5u64)
             } else {
-                added = push_unique_capped(mut skills, clipped.clone(), 4u64)
+                added = push_unique_capped(mut skills, clipped.clone(), 8u64)
             }
             updated.push(AppHint {
                 app_match: h.app_match.clone(),
