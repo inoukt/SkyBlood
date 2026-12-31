@@ -368,6 +368,7 @@ fn summarize_turn_done(rec: TurnRecord, session_tokens: u64) -> (i32, str) needs
     }
     let stopped = false
     let failed = 0u64
+    let blocked = 0u64
     let ok = 0u64
     let done_msg = ""
     for st in rec.steps {
@@ -375,6 +376,8 @@ fn summarize_turn_done(rec: TurnRecord, session_tokens: u64) -> (i32, str) needs
             stopped = true
         } else if st.status == ExecStatus.Failed {
             failed = failed + 1u64
+        } else if st.status == ExecStatus.Denied || st.status == ExecStatus.SkippedByUser {
+            blocked = blocked + 1u64
         } else if st.status == ExecStatus.Executed || st.status == ExecStatus.DryRun {
             ok = ok + 1u64
         }
@@ -392,6 +395,9 @@ fn summarize_turn_done(rec: TurnRecord, session_tokens: u64) -> (i32, str) needs
             return (2i32, "Killed immediately [K] ($meta, $ok step(s))")
         }
         return (2i32, "Stopped ($meta) — aborted after $ok step(s)")
+    }
+    if blocked > 0u64 {
+        return (2i32, "Stopped with $blocked blocked or skipped step(s) ($meta)")
     }
     if failed > 0u64 {
         return (3i32, "Finished with $failed failed step(s) ($meta)")
@@ -480,7 +486,7 @@ fn run_gui(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, use
     gui_set_status("Warming planner worker...")
     let warmed = warm_session(mut s)
     if warmed {
-        gui_append_log("Planner worker pre-warmed (agy stream-json ready).\n\n")
+        gui_append_log("Planner worker started (${backend_name(resolve_backend(s.backend))}).\n\n")
     } else {
         gui_append_log("\n")
     }
@@ -493,10 +499,16 @@ fn run_gui(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, use
             break
         } else if ev == 6i32 {
             sync_session_from_gui(mut s)
+            if s.model != s.prepared_model || resolve_backend(s.backend) != s.prepared_backend {
+                let _ = warm_session(mut s)
+            }
             save_prefs(s)
             gui_set_status(format_gui_status(s))
+        } else if ev == 11i32 {
+            s.prepared_hints = .Some(load_hints())
+            s.prepared_ns = std.perf.now_ns()
         } else if ev == 2i32 {
-            gui_append_log("${format_doctor()}\n")
+            gui_append_log("${format_doctor()}\n${planner_stats(s)}")
             gui_set_status(format_gui_status(s))
         } else if ev == 7i32 {
             gui_append_log("Open windows:\n${win_list_windows()}\n${win_ui_snapshot()}\n")
@@ -626,6 +638,7 @@ fn run_chat(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, us
     }
     let resolved = resolve_backend(s.backend)
     print_banner()
+    let _ = warm_session(mut s)
     print_out("Text chat ready (backend=${backend_name(s.backend)} -> ${backend_name(resolved)}, mode=${mode_str(s.mode)}, target=${target_str(s.target)}).\n")
     print_out("Type /help, /native on, /capture, or /exit.\n\n")
     let reader = std.io.StdinLineReader.new(std.io.Options.bounded(16384u64))
@@ -649,6 +662,9 @@ fn run_chat(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, us
             print_help()
         } else if line == "/doctor" {
             print_doctor()
+            print_out(planner_stats(s))
+        } else if line == "/stats" {
+            print_out(planner_stats(s))
         } else if line == "/state" {
             print_state(s)
         } else if line == "/windows" {
@@ -681,6 +697,7 @@ fn run_chat(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, us
             match parse_backend(arg) {
                 .Some(b) => {
                     s.backend = b
+                    let _ = warm_session(mut s)
                     save_prefs(s)
                     let r = resolve_backend(b)
                     print_out("Switched backend to ${backend_name(b)} (resolves to ${backend_name(r)})\n")
@@ -698,6 +715,7 @@ fn run_chat(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, us
                 save_prefs(s)
                 print_out("Set model override to '$arg'\n")
             }
+            let _ = warm_session(mut s)
         } else if line.starts_with("/mode ") {
             let arg = line[6u64..line.len()].trim()
             match parse_mode(arg) {

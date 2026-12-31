@@ -1,0 +1,336 @@
+namespace skyblood
+
+// A long-lived Claude Code CLI process. Warmup only launches the CLI and leaves
+// its stream-json input open; inference starts only after claude_stream_start.
+pub struct ClaudeWorker {
+    pub child: Option<std.sys.IoChild>,
+    pub model: str,
+    pub path: str,
+    pub runner: str,
+    pub pending: std.bytes.Bytes,
+    pub turns: u64,
+    pub stream_active: bool,
+    pub stream_t0: u64,
+    pub stream_deadline: u64,
+    pub stream_line_buf: str,
+    pub stream_text: str,
+    pub stream_has_result: bool,
+    pub stream_res_ok: bool,
+    pub stream_res_text: str,
+    pub stream_in_tok: u64,
+    pub stream_out_tok: u64,
+    pub stream_cache_tok: u64,
+}
+
+pub fn new_claude_worker() -> ClaudeWorker {
+    ClaudeWorker {
+        child: .None,
+        model: "",
+        path: "",
+        runner: "",
+        pending: std.bytes.Bytes.new(),
+        turns: 0u64,
+        stream_active: false,
+        stream_t0: 0u64,
+        stream_deadline: 0u64,
+        stream_line_buf: "",
+        stream_text: "",
+        stream_has_result: false,
+        stream_res_ok: false,
+        stream_res_text: "",
+        stream_in_tok: 0u64,
+        stream_out_tok: 0u64,
+        stream_cache_tok: 0u64,
+    }
+}
+
+pub fn claude_worker_has_snapshot(w: ClaudeWorker) -> bool {
+    w.turns > 0u64
+}
+
+pub fn stop_claude_worker(mut w: ClaudeWorker) needs { std.sys.Process } {
+    let old = std.mem.replace(mut w.child, .None)
+    match move old {
+        .Some(c) => c.abort(),
+        .None => {},
+    }
+    w.pending.clear()
+    w.turns = 0u64
+    w.stream_active = false
+    w.stream_line_buf = ""
+    w.stream_text = ""
+    w.stream_has_result = false
+}
+
+pub fn close_claude_worker(move w: ClaudeWorker) needs { std.sys.Process } {
+    match move w.child {
+        .Some(c) => c.abort(),
+        .None => {},
+    }
+}
+
+fn effective_claude_worker_model(model: str) -> str needs { std.sys.Env } {
+    let m = model.trim()
+    let low = std.text.ascii_lower_str(m)
+    if !m.is_empty() && low != "default" && !low.starts_with("gemini-") && !low.starts_with("gpt-") {
+        return m.clone()
+    }
+    let env_model = try { std.os.env("SKYBLOOD_CLAUDE_MODEL")? } catch { _ => "" }
+    if std.text.ascii_lower_str(env_model.trim()) == "default" { "" } else { env_model }
+}
+
+fn ensure_claude_worker(mut w: ClaudeWorker, model: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let info = probe_claude()
+    if !info.available { return false }
+    let want_model = effective_claude_worker_model(model)
+    let restart = match w.child {
+        .None => true,
+        .Some(_) => w.turns >= 24u64 || w.path != info.path || w.runner != info.runner || w.model != want_model,
+    }
+    if !restart { return true }
+    stop_claude_worker(mut w)
+    let cmd = if info.runner.is_empty() {
+        std.sys.command(info.path)
+    } else {
+        let c = std.sys.command(info.runner)
+        std.sys.arg(mut c, info.path)
+        c
+    }
+    for arg in ["--print", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json",
+                "--include-partial-messages", "--no-session-persistence", "--disable-slash-commands",
+                "--system-prompt", build_system_prompt()] {
+        std.sys.arg(mut cmd, arg)
+    }
+    if !want_model.is_empty() {
+        std.sys.arg(mut cmd, "--model")
+        std.sys.arg(mut cmd, want_model)
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    try {
+        let child = std.sys.spawn_io(cmd, opts)?
+        let prev = std.mem.replace(mut w.child, .Some(move child))
+        match move prev { .Some(old_c) => old_c.abort(), .None => {} }
+        w.model = want_model
+        w.path = info.path
+        w.runner = info.runner
+        w.pending.clear()
+        w.turns = 0u64
+        true
+    } catch { _ => false }
+}
+
+pub fn warm_claude_worker(mut w: ClaudeWorker, model: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    ensure_claude_worker(mut w, model)
+}
+
+pub fn parse_claude_stream_delta(line: str) -> Option<str> {
+    try {
+        let raw = std.bytes.of_str(line.trim())
+        let cur = std.json.Cursor.new(raw.view_of())
+        if cur.str_or("type", "")? != "stream_event" { return .None }
+        let ev = cur.field("event")?
+        if ev.str_or("type", "")? != "content_block_delta" { return .None }
+        let delta = ev.field("delta")?
+        if delta.str_or("type", "")? != "text_delta" { return .None }
+        let value = delta.str_or("text", "")?
+        if value.is_empty() { .None } else { .Some(value) }
+    } catch { _ => .None }
+}
+
+fn parse_claude_stream_result(line: str) -> Option<(bool, str, u64, u64, u64)> {
+    try {
+        let raw = std.bytes.of_str(line.trim())
+        let cur = std.json.Cursor.new(raw.view_of())
+        if cur.str_or("type", "")? != "result" { return .None }
+        let is_err = cur.bool_or("is_error", false)?
+        let result = cur.str_or("result", "")?
+        let (ins, outs, cache) = try {
+            let u = cur.field("usage")?
+            (u.u64_or("input_tokens", 0u64)?, u.u64_or("output_tokens", 0u64)?, u.u64_or("cache_read_input_tokens", 0u64)?)
+        } catch { _ => (0u64, 0u64, 0u64) }
+        .Some((is_err, result, ins, outs, cache))
+    } catch { _ => .None }
+}
+
+fn pop_claude_pending_line(mut pending: std.bytes.Bytes) -> Option<str> {
+    let view = pending.view_of()
+    let n = view.len()
+    let i = 0u64
+    while i < n {
+        if view[i] == 10u8 {
+            let end = if i > 0u64 && view[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            let line = try { std.text.from_utf8_slice(view[0u64..end])? } catch { _ => "" }
+            let rest = std.bytes.Bytes.new()
+            if i + 1u64 < n { rest.push_bytes(view[i + 1u64..n]) }
+            pending = move rest
+            return .Some(line)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn pop_claude_text_line(mut buf: str) -> Option<str> {
+    let bytes = std.bytes.of_str(buf)
+    let i = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 10u8 {
+            let end = if i > 0u64 && bytes[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            let line = buf[0u64..end].clone()
+            buf = if i + 1u64 < bytes.len() { buf[i + 1u64..bytes.len()].clone() } else { "" }
+            return .Some(line)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn claude_stream_start(mut w: ClaudeWorker, system_prompt: str, user_prompt: str, model: str, timeout_ns: u64) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if w.stream_active || !ensure_claude_worker(mut w, model) { return false }
+    // system_prompt is passed through the supported CLI flag at warmup. Keep this
+    // argument for API parity with the other backends; caller text is deliberately
+    // not sent as a second system message.
+    let content = if system_prompt == build_system_prompt() { user_prompt.clone() } else { "$system_prompt\n\n$user_prompt" }
+    let payload = std.json.encode(content)
+    let msg = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":$payload}}\n"
+    let old = std.mem.replace(mut w.child, .None)
+    let child = match move old { .Some(c) => move c, .None => return false }
+    let wrote = try { child.write_all(std.bytes.of_str(msg))?; true } catch { _ => false }
+    if !wrote { child.abort(); w.pending.clear(); w.turns = 0u64; return false }
+    let prev = std.mem.replace(mut w.child, .Some(move child))
+    match move prev { .Some(old_c) => old_c.abort(), .None => {} }
+    w.stream_active = true
+    w.stream_t0 = std.perf.now_ns()
+    w.stream_deadline = w.stream_t0 + timeout_ns
+    w.stream_line_buf = ""
+    w.stream_text = ""
+    w.stream_has_result = false
+    w.stream_res_ok = false
+    w.stream_res_text = ""
+    w.stream_in_tok = 0u64
+    w.stream_out_tok = 0u64
+    w.stream_cache_tok = 0u64
+    true
+}
+
+pub fn claude_stream_next(mut w: ClaudeWorker, wait_ns: u64) -> StreamPoll needs { std.sys.Process } {
+    if !w.stream_active {
+        return StreamPoll.Done { reply: BackendReply { kind: BackendKind.Claude, ok: false, raw_text: "", error: "claude stream not active", elapsed_ms: 0u64 } }
+    }
+    match pop_claude_text_line(mut w.stream_line_buf) {
+        .Some(line) => return StreamPoll.Line { text: line },
+        .None => {},
+    }
+    if w.stream_has_result {
+        if !w.stream_line_buf.trim().is_empty() {
+            let last = w.stream_line_buf.trim()
+            w.stream_line_buf = ""
+            return StreamPoll.Line { text: last }
+        }
+        w.stream_active = false
+        w.turns = w.turns + 1u64
+        let elapsed = (std.perf.now_ns() - w.stream_t0) / 1_000_000u64
+        let txt = if w.stream_text.is_empty() { w.stream_res_text.trim() } else { w.stream_text.trim() }
+        return StreamPoll.Done { reply: BackendReply {
+            kind: BackendKind.Claude,
+            ok: w.stream_res_ok,
+            raw_text: if w.stream_res_ok { txt } else { "" },
+            error: if w.stream_res_ok { "" } else { "claude error: ${w.stream_res_text}" },
+            elapsed_ms: elapsed,
+            input_tokens: w.stream_in_tok,
+            output_tokens: w.stream_out_tok,
+            cached_tokens: w.stream_cache_tok,
+            total_tokens: w.stream_in_tok + w.stream_out_tok + w.stream_cache_tok,
+        } }
+    }
+    while true {
+        match pop_claude_pending_line(mut w.pending) {
+            .Some(line) => {
+                match parse_claude_stream_delta(line) {
+                    .Some(delta) => {
+                        w.stream_text.push(delta)
+                        w.stream_line_buf.push(delta)
+                        match pop_claude_text_line(mut w.stream_line_buf) {
+                            .Some(text) => return StreamPoll.Line { text },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+                match parse_claude_stream_result(line) {
+                    .Some(res) => {
+                        w.stream_has_result = true
+                        w.stream_res_ok = !res.0 && (!res.1.trim().is_empty() || !w.stream_text.trim().is_empty())
+                        w.stream_res_text = res.1
+                        w.stream_in_tok = res.2
+                        w.stream_out_tok = res.3
+                        w.stream_cache_tok = res.4
+                        return claude_stream_next(mut w, 0u64)
+                    },
+                    .None => {},
+                }
+            },
+            .None => break,
+        }
+    }
+    let now = std.perf.now_ns()
+    if now >= w.stream_deadline {
+        let elapsed = (now - w.stream_t0) / 1_000_000u64
+        stop_claude_worker(mut w)
+        return StreamPoll.Done { reply: BackendReply { kind: BackendKind.Claude, ok: false, raw_text: "", error: "claude stream timed out", elapsed_ms: elapsed } }
+    }
+    let old = std.mem.replace(mut w.child, .None)
+    let child = match move old {
+        .Some(c) => move c,
+        .None => {
+            w.stream_active = false
+            return StreamPoll.Done { reply: BackendReply { kind: BackendKind.Claude, ok: false, raw_text: "", error: "claude worker missing", elapsed_ms: 0u64 } }
+        },
+    }
+    let rem = w.stream_deadline - now
+    let slice_ns = if wait_ns < rem { wait_ns } else { rem }
+    let chunk = std.bytes.Bytes.new()
+    let timeout_slice = false
+    let read_error = ""
+    let got = try { child.read_stdout_within(mut chunk, slice_ns)? } catch {
+        e => match e.kind {
+            std.sys.IoKind.TimedOut => { timeout_slice = true; 0u64 },
+            _ => { read_error = "claude stream read failed: ${fmt_io_err(e)}"; 0u64 },
+        },
+    }
+    if !read_error.is_empty() || (!timeout_slice && got == 0u64) {
+        if read_error.is_empty() && got == 0u64 && w.pending.len() > 0u64 {
+            w.pending.push_byte(10u8)
+            let prev_eof = std.mem.replace(mut w.child, .Some(move child))
+            match move prev_eof { .Some(old_c) => old_c.abort(), .None => {} }
+            return claude_stream_next(mut w, 0u64)
+        }
+        child.abort()
+        w.pending.clear()
+        w.stream_active = false
+        let elapsed = (std.perf.now_ns() - w.stream_t0) / 1_000_000u64
+        return StreamPoll.Done { reply: BackendReply { kind: BackendKind.Claude, ok: false, raw_text: "", error: if read_error.is_empty() { "claude connection closed unexpectedly" } else { read_error }, elapsed_ms: elapsed } }
+    }
+    if got > 0u64 { w.pending.push_bytes(chunk.view_of()) }
+    let prev = std.mem.replace(mut w.child, .Some(move child))
+    match move prev { .Some(old_c) => old_c.abort(), .None => {} }
+    StreamPoll.Wait
+}
+
+test "claude stream parser handles text deltas and result fixtures" {
+    let delta = "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"click #4\\n\"}}}"
+    assert parse_claude_stream_delta(delta) is .Some("click #4\n")
+    assert parse_claude_stream_delta("{\"type\":\"stream_event\",\"event\":{\"type\":\"message_start\"}}") is .None
+    let done = "{\"type\":\"result\",\"is_error\":false,\"result\":\"done \\\"Finished\\\"\",\"usage\":{\"input_tokens\":8,\"output_tokens\":3,\"cache_read_input_tokens\":2}}"
+    match parse_claude_stream_result(done) {
+        .Some(r) => { assert !r.0; assert r.1 == "done \"Finished\""; assert r.2 == 8u64; assert r.3 == 3u64; assert r.4 == 2u64 },
+        .None => assert false,
+    }
+}

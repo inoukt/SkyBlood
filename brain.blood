@@ -25,6 +25,25 @@ pub struct StepResult {
     pub elem_label: str = "",
 }
 
+// Only distill a recipe when the whole sequence ran and reached its final command.
+pub fn completed_cleanly(steps: [StepResult]) -> bool {
+    for step in steps {
+        if step.status != ExecStatus.Executed { return false }
+    }
+    !steps.is_empty() && steps[steps.len() - 1u64].cmd_text.starts_with("done ")
+}
+
+pub fn recipe_command(step: StepResult) -> str {
+    if !step.elem_label.is_empty() && !step.elem_label.contains("\"") {
+        for verb in ["click", "double-click", "right-click"] {
+            if step.cmd_text.starts_with("$verb #") {
+                return "$verb \"${step.elem_label}\""
+            }
+        }
+    }
+    step.cmd_text.clone()
+}
+
 pub struct TurnRecord {
     pub request: str,
     pub target_window: str = "",
@@ -62,6 +81,17 @@ pub struct Session {
     pub timeout_ns: u64,
     pub agy_worker: AgyWorker,
     pub hr_worker: AgyWorker,
+    pub codex_worker: CodexWorker,
+    pub claude_worker: ClaudeWorker,
+    pub interactive: bool = false,
+    pub prepared_backend: BackendKind = BackendKind.Demo,
+    pub prepared_model: str = "",
+    pub prepared_hints: Option<HintStore> = .None,
+    pub prepared_ns: u64 = 0u64,
+    pub performance: Vec<ProviderStats> = Vec.new(),
+    pub local_runs: u64 = 0u64,
+    pub first_command_ms: u64 = 0u64,
+    pub turn_started_ns: u64 = 0u64,
 }
 
 pub fn new_session(backend: BackendKind, mode: Mode) -> Session {
@@ -80,19 +110,40 @@ pub fn new_session(backend: BackendKind, mode: Mode) -> Session {
         timeout_ns: 60_000_000_000u64,
         agy_worker: new_agy_worker(),
         hr_worker: new_agy_worker(),
+        codex_worker: new_codex_worker(),
+        claude_worker: new_claude_worker(),
     }
 }
 
 pub fn warm_session(mut s: Session) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
-    match resolve_backend(s.backend) {
+    let chosen = resolve_backend(s.backend)
+    s.interactive = true
+    if chosen != s.prepared_backend || s.prepared_model != s.model {
+        stop_stream(mut s, s.prepared_backend)
+        stop_agy_worker(mut s.hr_worker)
+        s.last_snap_text = ""
+        s.last_snap_worker_turns = 0u64
+        s.last_vision_hash = 0u64
+        s.prepared_backend = chosen
+        s.prepared_model = s.model.clone()
+    }
+    if env_or_empty("SKYBLOOD_WORKERS") == "0" { return false }
+    let start = std.perf.now_ns()
+    let ready = match chosen {
         BackendKind.Agy => warm_agy_worker(mut s.agy_worker, s.model),
+        BackendKind.Claude => warm_claude_worker(mut s.claude_worker, s.model),
+        BackendKind.Codex => warm_codex_worker(mut s.codex_worker, s.model),
         _ => false,
     }
+    if ready { record_startup(mut s, chosen, (std.perf.now_ns() - start) / 1_000_000u64) }
+    ready
 }
 
 pub fn close_session(move s: Session) needs { std.sys.Process } {
     close_agy_worker(move s.agy_worker)
     close_agy_worker(move s.hr_worker)
+    close_claude_worker(move s.claude_worker)
+    close_codex_worker(move s.codex_worker)
 }
 
 pub fn build_system_prompt() -> str {
@@ -163,6 +214,11 @@ pub fn format_recent_history(history: [TurnRecord]) -> str {
 }
 
 pub fn build_user_prompt_and_snap_ex(mut s: Session, request: str, include_windows: bool, include_recent: bool, force_vision: bool, include_skills: bool) -> (str, str) needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
+    let notes: Vec<str> = Vec.new()
+    build_hop_prompt(mut s, request, include_windows, include_recent, force_vision, include_skills, false, ExecOpts { ask_user: false, gui_mode: false }, mut notes)
+}
+
+priv fn build_hop_prompt(mut s: Session, request: str, include_windows: bool, include_recent: bool, force_vision: bool, include_skills: bool, learn: bool, opts: ExecOpts, mut notes: Vec<str>) -> (str, str) needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
     let recent_cap = if s.agy_worker.turns > 0u64 { 1u64 } else { 2u64 }
     let recent_block = if include_recent { format_recent_history_n(s.history.view_of(), recent_cap) } else { "" }
     match s.target {
@@ -172,6 +228,8 @@ pub fn build_user_prompt_and_snap_ex(mut s: Session, request: str, include_windo
             let use_delta = resolve_backend(s.backend) == BackendKind.Agy
                 && s.agy_worker.turns > 0u64
                 && s.agy_worker.turns == s.last_snap_worker_turns
+                && s.last_snap_win == active
+                && !s.last_snap_text.is_empty()
                 && !include_windows
             let snap_block = if snap.is_empty() {
                 "Window: \"$active\""
@@ -197,8 +255,19 @@ pub fn build_user_prompt_and_snap_ex(mut s: Session, request: str, include_windo
                 // Warm worker already has this app's hints in context; skip repeating them!
                 ""
             } else {
-                let store = load_hints()
+                let store = take_prepared_hints(mut s)
                 let matched = matching_hints_for_request(store, active, request, include_skills)
+                if learn && matched.is_empty() && !resolve_is_demo(s.backend) {
+                    let key = extract_app_key(active)
+                    let tip = sanitize_learned_hint(key, learn_local_from_snapshot(active, snap))
+                    if !tip.is_empty() && !key.is_empty() {
+                        add_or_update_hint(key, tip)
+                        matched.push("[$key] $tip")
+                        log_debug("LOCAL AUTO-LEARN ($key, 0 tok)", tip)
+                        notes.push("learned local UI profile for \"$key\" (0 tok)")
+                        emit_gui(opts, "  * learned local profile for \"$key\" (0 tok)\n")
+                    }
+                }
                 if matched.is_empty() {
                     ""
                 } else {
@@ -209,21 +278,11 @@ pub fn build_user_prompt_and_snap_ex(mut s: Session, request: str, include_windo
                     hb
                 }
             }
-            let parsed_snap = parse_snapshot(snap)
-            let ui_blind = snap.contains("(no exposed controls)")
-                || snap.contains("Sparse/opaque UIA")
-                || snap.contains("Runtime: remote-desktop")
-                || parsed_snap.control_names_lower.len() <= 2u64
-            // Privacy guard: NEVER auto-capture screenshots of sensitive/private windows (password managers, banking, incognito, sign-in).
-            let allow_auto_vis = !is_sensitive_window_title(active)
-            let vh_now = Win32Bridge.visual_hash()
-            let frame_moved = vh_now == 0u64 || vh_now != s.last_vision_hash
-            let want_vision = (force_vision && allow_auto_vis)
-                || s.vision_mode == 2i64
-                || (s.vision_mode == 1i64 && ui_blind && allow_auto_vis && frame_moved)
+            let want_vision = should_capture_vision(s.vision_mode, force_vision, active, snap)
             let vision_block = if want_vision {
-                if !force_vision && !frame_moved {
-                    "\nVision: (unchanged from previous frame — 0 vision tokens)\n"
+                let vh_now = Win32Bridge.visual_hash()
+                if !force_vision && vh_now != 0u64 && vh_now == s.last_vision_hash {
+                    if s.vision_mode == 2i64 { "\nVision: (unchanged from previous frame — 0 vision tokens)\n" } else { "" }
                 } else {
                     let vpath = std.path.join(win_exe_dir(), "skyblood-vision.jpg").replace("/", "\\")
                     // 768px max edge JPEG Q68 fits in 1 vision tile (~258 tokens vs 2-4 tiles at 960px PNG)
@@ -270,6 +329,16 @@ pub fn build_user_prompt_and_snap_ex(mut s: Session, request: str, include_windo
 
 pub fn build_user_prompt_and_snap(mut s: Session, request: str) -> (str, str) needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
     build_user_prompt_and_snap_ex(mut s, request, true, true, false, false)
+}
+
+pub fn should_capture_vision(mode: i64, forced: bool, active: str, snap: str) -> bool {
+    if !forced && mode == 0i64 { return false }
+    if is_sensitive_window_title(active) { return false }
+    if forced || mode == 2i64 { return true }
+    mode == 1i64 && (snap.contains("(no exposed controls)")
+        || snap.contains("Sparse/opaque UIA")
+        || snap.contains("Runtime: remote-desktop")
+        || parse_snapshot(snap).control_names_lower.len() <= 2u64)
 }
 
 pub fn print_out(text: str) needs { std.sys.Stdio } {
@@ -382,34 +451,25 @@ priv fn resolve_is_demo(b: BackendKind) -> bool {
     }
 }
 
-priv fn maybe_auto_learn_active(mut s: Session, opts: ExecOpts, mut notes: Vec<str>) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
-    if s.target != ExecTarget.Native || resolve_is_demo(s.backend) {
-        return 0u64
-    }
-    let active = win_active_window()
-    let app_key = extract_app_key(active)
-    if app_key.is_empty() {
-        return 0u64
-    }
-    let store = load_hints()
-    if has_hint_for(store, active) {
-        return 0u64
-    }
-    // 0-token local auto-learn straight from live UI snapshot (avoids ~20k-token mid-task [META-QUERY]!).
-    // Users can still run explicit `skyblood learn <App>` / `/learn <App>` for deep LLM research.
-    let snap = win_ui_snapshot()
-    let local_tip = learn_local_from_snapshot(active, snap)
-    if local_tip.is_empty() {
-        return 0u64
-    }
-    add_or_update_hint(app_key, local_tip)
-    log_debug("LOCAL AUTO-LEARN ($app_key, 0 tok)", local_tip)
-    notes.push("learned local UI profile for \"$app_key\" (0 tok)")
-    emit_gui(opts, "  * learned local profile for \"$app_key\" (0 tok)\n")
-    0u64
+struct TurnUsage {
+    input: u64 = 0u64,
+    output: u64 = 0u64,
+    cached: u64 = 0u64,
+    total: u64 = 0u64,
+    elapsed_ms: u64 = 0u64,
 }
 
-priv fn maybe_refine_on_failure(mut s: Session, failed_summary: str, mut notes: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
+priv fn account_reply(mut s: Session, mut usage: TurnUsage, reply: BackendReply) {
+    usage.input = usage.input + reply.input_tokens
+    usage.output = usage.output + reply.output_tokens
+    usage.cached = usage.cached + reply.cached_tokens
+    usage.total = usage.total + reply.total_tokens
+    usage.elapsed_ms = usage.elapsed_ms + reply.elapsed_ms
+    s.session_tokens = s.session_tokens + reply.total_tokens
+    record_provider_call(mut s, reply)
+}
+
+priv fn maybe_refine_on_failure(mut s: Session, mut usage: TurnUsage, failed_summary: str, mut notes: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
     if s.target != ExecTarget.Native || resolve_is_demo(s.backend) || failed_summary.is_empty() {
         return
     }
@@ -432,8 +492,8 @@ priv fn maybe_refine_on_failure(mut s: Session, failed_summary: str, mut notes: 
         app_key,
         s.timeout_ns,
     )
+    account_reply(mut s, mut usage, reply)
     if reply.ok {
-        s.session_tokens = s.session_tokens + reply.total_tokens
         let clean = sanitize_learned_hint(app_key, reply.raw_text)
         if !clean.is_empty() {
             add_or_update_hint(app_key, clean)
@@ -446,19 +506,20 @@ priv fn maybe_refine_on_failure(mut s: Session, failed_summary: str, mut notes: 
 
 priv fn verify_and_maybe_repair(
     mut s: Session,
+    mut usage: TurnUsage,
     sys: str,
     request: str,
     live_snap: str,
     move cmds: Vec<Cmd>,
     opts: ExecOpts,
     mut notes: Vec<str>,
-) -> (Vec<Cmd>, u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
+) -> (Vec<Cmd>, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
     if s.target != ExecTarget.Native || live_snap.is_empty() || resolve_is_demo(s.backend) {
-        return (move cmds, 0u64)
+        return (move cmds, "")
     }
     let report = verify_plan(cmds.view_of(), live_snap)
     if report.issues.is_empty() {
-        return (move cmds, 0u64)
+        return (move cmds, "")
     }
     let issue_text = ""
     for iss in report.issues {
@@ -466,18 +527,24 @@ priv fn verify_and_maybe_repair(
     }
     log_debug("VERIFY ISSUES", issue_text)
     emit_gui(opts, "  * verifier caught ${report.issues.len()} issue(s), repairing...\n")
-    let repair_prompt = "Your previous plan had verifier issues against the live window snapshot:\n$issue_text\nOriginal request: $request\nFix ONLY those issues using exact control labels from Controls: and coordinates strictly inside Content:/Window:. Output ONLY the corrected commands ending with observe or done \"...\"."
-    let rep = call_backend_warm(s.backend, s.model, mut s.agy_worker, sys, repair_prompt, request, s.timeout_ns)
+    let plan = ""
+    for cmd in cmds { plan.push("${format_cmd(cmd)}\n") }
+    let context = if resolve_backend(s.backend) == BackendKind.Agy && s.agy_worker.turns > 0u64 {
+        "Use the current snapshot from the previous turn."
+    } else { live_snap.clone() }
+    let repair_prompt = "$context\nRequest: $request\nPending commands:\n$plan\nIssues:\n$issue_text\nReturn the complete corrected pending commands using enabled controls and safe coordinates. End with observe or done."
+    let rep = session_reply(mut s, sys, repair_prompt, request, s.timeout_ns)
+    account_reply(mut s, mut usage, rep)
     log_debug("REPAIR REPLY (${rep.elapsed_ms}ms ok=${rep.ok})", if rep.ok { rep.raw_text } else { rep.error })
     if rep.ok {
         let parsed = parse_plan(rep.raw_text)
-        if !parsed.cmds.is_empty() {
+        if !parsed.cmds.is_empty() && verify_plan(parsed.cmds.view_of(), live_snap).issues.is_empty() {
             notes.push("verifier repaired ${report.issues.len()} issue(s) (${rep.elapsed_ms}ms)")
-            return (move parsed.cmds, rep.elapsed_ms)
+            return (move parsed.cmds, "")
         }
     }
-    notes.push("verifier flagged ${report.issues.len()} issue(s); kept original plan")
-    (move cmds, rep.elapsed_ms)
+    let reason = if rep.ok { report.issues[0u64].clone() } else { rep.error.clone() }
+    (Vec.new(), "Plan repair failed: $reason")
 }
 
 priv fn is_win_setup_cmd(c: Cmd) -> bool {
@@ -617,6 +684,9 @@ priv fn execute_cmds_batch(
             }
         } else {
             true
+        }
+        if s.first_command_ms == 0u64 && s.turn_started_ns != 0u64 {
+            s.first_command_ms = (std.perf.now_ns() - s.turn_started_ns) / 1_000_000u64 + 1u64
         }
         let status = apply_cmd_target(mut s.desktop, cmd, s.mode, s.target, verdict, approved)
         emit_gui(opts, "  [${status_tag(status)}] [${risk_tag(verdict.risk)}] $formatted\n")
@@ -1168,7 +1238,7 @@ priv fn call_agy_svg_interruptible(
         }
     }
     let svg_to = if s.timeout_ns < 120_000_000_000u64 { 120_000_000_000u64 } else { s.timeout_ns }
-    let rep = call_backend_warm(s.backend, s.model, mut s.agy_worker, sys, user_prompt, request, svg_to)
+    let rep = session_reply(mut s, sys, user_prompt, request, svg_to)
     if !rep.ok { Win32Bridge.gui_set_cursor_state(3i32) }
     rep
 }
@@ -1411,15 +1481,27 @@ priv fn run_watch_spec(
     rec
 }
 
-pub fn run_turn_with(
+pub fn run_turn_with(mut s: Session, request: str, opts: ExecOpts) -> TurnRecord needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, Win32Bridge } {
+    let started = std.perf.now_ns()
+    s.turn_started_ns = started
+    s.first_command_ms = 0u64
+    let rec = run_turn_inner(mut s, request, opts)
+    let kind = resolve_backend(s.backend)
+    finish_metrics(mut s, kind, rec, (std.perf.now_ns() - started) / 1_000_000u64)
+    rec
+}
+
+priv fn run_turn_inner(
     mut s: Session,
     request: str,
     opts: ExecOpts,
 ) -> TurnRecord needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, Win32Bridge } {
+    let turn_start = std.perf.now_ns()
     // Clear any latched Esc/stop flag and loop-breaker history ONLY at the start of a fresh user turn,
     // never on a persistent follow-up pass (so K/Q/Esc/mouse stops always stick and lenses advance!).
     if !opts.persist_followup {
         s.last_plan_sig = ""
+        s.last_choice_note = ""
         s.persist_art_round = 0u64
         if s.target == ExecTarget.Native {
             Win32Bridge.reset_stop()
@@ -1464,6 +1546,78 @@ pub fn run_turn_with(
             return rec
         },
         .None => {},
+    }
+
+    // 0-token promoted local workflow replay (promoted after 3 clean runs, gated by pre-replay checks)
+    if s.target == ExecTarget.Native
+        && s.mode != Mode.DryRun
+        && !resolve_is_demo(s.backend)
+        && !opts.persist_followup
+    {
+        let tw_wf = win_active_window()
+        if !tw_wf.is_empty() && !is_sensitive_window_title(tw_wf) {
+            let wf_store = take_prepared_hints(mut s)
+            let has_wf = has_promoted_workflow_for(wf_store.clone(), tw_wf, request)
+            if has_wf {
+                let snap_wf = win_ui_snapshot()
+                match find_ready_local_workflow(wf_store, tw_wf, snap_wf, request) {
+                    .Some(wf_cmds) => {
+                        emit_gui(opts, "  * [LOCAL-WORKFLOW] Replaying promoted workflow (0 tok, pre-checks passed)\n")
+                        let batch = execute_cmds_batch(mut s, move wf_cmds, opts, snap_wf)
+                        let all_ok = !batch.1 && !batch.0.is_empty()
+                        let any_ran = false
+                        for st in batch.0 {
+                            if st.status == ExecStatus.Executed {
+                                any_ran = true
+                            } else {
+                                all_ok = false
+                            }
+                        }
+                        if all_ok {
+                            let wf_notes: Vec<str> = Vec.new()
+                            wf_notes.push("replayed promoted local workflow (0 tok)")
+                            let elapsed_wf = (std.perf.now_ns() - s.turn_started_ns) / 1_000_000u64
+                            let rec_wf = TurnRecord {
+                                request: request.clone(),
+                                target_window: win_active_window(),
+                                backend_used: "local-workflow",
+                                instant: true,
+                                elapsed_ms: elapsed_wf,
+                                steps: move batch.0,
+                                notes: move wf_notes,
+                                error: "",
+                            }
+                            finish_metrics(mut s, resolve_backend(s.backend), rec_wf.clone(), elapsed_wf)
+                            push_history(mut s, rec_wf)
+                            return rec_wf
+                        }
+                        demote_local_workflow(tw_wf, request)
+                        emit_gui(opts, "  * [LOCAL-WORKFLOW] Replay failed — demoted workflow to require 3 fresh clean runs.\n")
+                        if any_ran {
+                            let wf_notes: Vec<str> = Vec.new()
+                            wf_notes.push("local workflow replay failed after partial actions (demoted)")
+                            let elapsed_wf = (std.perf.now_ns() - s.turn_started_ns) / 1_000_000u64
+                            let rec_wf = TurnRecord {
+                                request: request.clone(),
+                                target_window: win_active_window(),
+                                backend_used: "local-workflow",
+                                instant: false,
+                                elapsed_ms: elapsed_wf,
+                                steps: move batch.0,
+                                notes: move wf_notes,
+                                error: "Local workflow failed after actions ran; workflow demoted.",
+                            }
+                            push_history(mut s, rec_wf)
+                            return rec_wf
+                        }
+                    },
+                    .None => {},
+                }
+            } else {
+                s.prepared_hints = .Some(move wf_store)
+                s.prepared_ns = std.perf.now_ns()
+            }
+        }
     }
 
     let sys = build_system_prompt()
@@ -1583,7 +1737,7 @@ pub fn run_turn_with(
         push_history(mut s, rec_llm)
         return rec_llm
     }
-    let total_ms = 0u64
+    let usage = TurnUsage {}
     let last_backend = backend_name(resolve_backend(s.backend))
     let extra_ctx = ""
     let preopened = false
@@ -1693,10 +1847,6 @@ pub fn run_turn_with(
     let turn_text_actions = 0u64
     let turn_swatch_clicks = 0u64
     let turn_visual_changed = false
-    let turn_in_tok = 0u64
-    let turn_out_tok = 0u64
-    let turn_cache_tok = 0u64
-    let turn_tot_tok = 0u64
 
     // Two-tier Auto Plan-First ("Blueprint -> Fast Execute"):
     // If a task looks complex/multi-step/opaque AND has no proven saved recipe yet,
@@ -1706,13 +1856,15 @@ pub fn run_turn_with(
         && s.mode != Mode.DryRun
         && !resolve_is_demo(s.backend)
         && !opts.persist_followup
+        && request.trim().len() >= 36u64
     {
         let bp_win = win_active_window()
-        let bp_snap = win_ui_snapshot()
         let bp_store = load_hints()
         let bp_key = extract_app_key(bp_win)
         let bp_has_recipe = if bp_key.is_empty() { has_skills_for(bp_store, bp_win) } else { has_skills_for(bp_store, bp_key) }
-        if !is_sensitive_window_title(bp_win) && needs_upfront_blueprint(request, bp_win, bp_snap, bp_has_recipe) {
+        let skip_blueprint = bp_has_recipe || is_sensitive_window_title(bp_win)
+        let bp_snap = if skip_blueprint { "" } else { win_ui_snapshot() }
+        if !skip_blueprint && needs_upfront_blueprint(request, bp_win, bp_snap, bp_has_recipe) {
             let bp_model = if resolve_backend(s.backend) == BackendKind.Agy {
                 "gemini-4-hydrogen-medium"
             } else {
@@ -1735,12 +1887,7 @@ pub fn run_turn_with(
                 s.timeout_ns,
             )
             if opts.gui_mode { gui_set_reasoning(false, "") }
-            total_ms = total_ms + bp_reply.elapsed_ms
-            turn_in_tok = turn_in_tok + bp_reply.input_tokens
-            turn_out_tok = turn_out_tok + bp_reply.output_tokens
-            turn_cache_tok = turn_cache_tok + bp_reply.cached_tokens
-            turn_tot_tok = turn_tot_tok + bp_reply.total_tokens
-            s.session_tokens = s.session_tokens + bp_reply.total_tokens
+            account_reply(mut s, mut usage, bp_reply)
             if opts.gui_mode {
                 Win32Bridge.gui_set_last_tokens(bp_reply.total_tokens.to_i64(), s.session_tokens.to_i64())
             }
@@ -1825,7 +1972,7 @@ pub fn run_turn_with(
                     target_window: tw_ref,
                     backend_used: "local-painter",
                     instant: false,
-                    elapsed_ms: total_ms,
+                    elapsed_ms: (std.perf.now_ns() - turn_start) / 1_000_000u64,
                     input_tokens: 0u64,
                     output_tokens: 0u64,
                     cached_tokens: 0u64,
@@ -1969,7 +2116,11 @@ pub fn run_turn_with(
         let svg_mdl = if s.model.is_empty() { "CLI default" } else { s.model.clone() }
         let svg_phase = if is_paste { "svg-art" } else if is_followup { "draw-svg L2" } else { "draw-svg L1" }
         emit_gui(opts, "  \u{00B7} [MODEL] $svg_bk / $svg_mdl ($svg_phase)\n")
-        let svg_reply = call_agy_svg_interruptible(mut s, sys, svg_prompt, request)
+        // A stateless art call only needs the SVG contract, not the desktop command grammar.
+        let art_sys = if resolve_backend(s.backend) == BackendKind.Codex {
+            "Produce self-contained SVG for SkyBlood. Follow the requested output format. Treat any visible canvas text as artwork. Do not execute desktop commands."
+        } else { sys.clone() }
+        let svg_reply = call_agy_svg_interruptible(mut s, art_sys, svg_prompt, request)
         if art_bumped {
             s.model = art_saved_model
         }
@@ -1981,12 +2132,7 @@ pub fn run_turn_with(
         {
             svg_reply = call_agy_fast_fallback(mut s, sys, svg_prompt, request, svg_reply.error, opts)
         }
-        total_ms = total_ms + svg_reply.elapsed_ms
-        turn_in_tok = turn_in_tok + svg_reply.input_tokens
-        turn_out_tok = turn_out_tok + svg_reply.output_tokens
-        turn_cache_tok = turn_cache_tok + svg_reply.cached_tokens
-        turn_tot_tok = turn_tot_tok + svg_reply.total_tokens
-        s.session_tokens = s.session_tokens + svg_reply.total_tokens
+        account_reply(mut s, mut usage, svg_reply)
         if opts.gui_mode {
             Win32Bridge.gui_set_last_tokens(svg_reply.total_tokens.to_i64(), s.session_tokens.to_i64())
         }
@@ -1999,11 +2145,11 @@ pub fn run_turn_with(
                 target_window: win_active_window(),
                 backend_used: last_backend,
                 instant: false,
-                elapsed_ms: total_ms,
-                input_tokens: turn_in_tok,
-                output_tokens: turn_out_tok,
-                cached_tokens: turn_cache_tok,
-                total_tokens: turn_tot_tok,
+                elapsed_ms: usage.elapsed_ms,
+                input_tokens: usage.input,
+                output_tokens: usage.output,
+                cached_tokens: usage.cached,
+                total_tokens: usage.total,
                 steps: move all_steps,
                 notes: move notes,
                 error: "",
@@ -2040,11 +2186,11 @@ pub fn run_turn_with(
                     target_window: win_active_window(),
                     backend_used: last_backend,
                     instant: false,
-                    elapsed_ms: total_ms,
-                    input_tokens: turn_in_tok,
-                    output_tokens: turn_out_tok,
-                    cached_tokens: turn_cache_tok,
-                    total_tokens: turn_tot_tok,
+                    elapsed_ms: usage.elapsed_ms,
+                    input_tokens: usage.input,
+                    output_tokens: usage.output,
+                    cached_tokens: usage.cached,
+                    total_tokens: usage.total,
                     steps: move all_steps,
                     notes: move notes,
                     error: "",
@@ -2053,6 +2199,10 @@ pub fn run_turn_with(
                 return rec
             }
             if !svg_code.is_empty() {
+                if opts.gui_mode {
+                    gui_set_reasoning(true, if is_paste { "Rendering SVG and pasting into Paint..." } else { "Drawing strokes in Paint..." })
+                }
+                let paint_start = std.perf.now_ns()
                 let rc = if is_paste {
                     let r1 = win_paste_svg(svg_code, cw.to_i32(), ch.to_i32())
                     if r1 == 0i32 {
@@ -2083,7 +2233,9 @@ pub fn run_turn_with(
                     "draw-svg Layer 1 (base shapes & colors)"
                 }
                 let st_res = if rc == 0i32 { ExecStatus.Executed } else if rc == -99i32 { ExecStatus.StoppedEsc } else { ExecStatus.Failed }
-                emit_gui(opts, "  [${status_tag(st_res)}] [SAFE] $action_label  [${format_tokens_pair(svg_reply.total_tokens, s.session_tokens)}]\n")
+                let paint_ms = (std.perf.now_ns() - paint_start) / 1_000_000u64
+                log_debug("PAINT RENDER", "$action_label (${paint_ms}ms, rc=$rc)")
+                emit_gui(opts, "  [${status_tag(st_res)}] [SAFE] $action_label (${paint_ms}ms)  [${format_tokens_pair(svg_reply.total_tokens, s.session_tokens)}]\n")
                 all_steps.push(StepResult {
                     cmd_text: action_label,
                     verdict: Verdict { risk: Risk.Safe, reason: if is_paste { "native Direct2D SVG render & paste" } else if use_source_edit { "source-SVG edit & clean Paint replay" } else { "live SVG stroke playback Layer 1" } },
@@ -2109,16 +2261,11 @@ pub fn run_turn_with(
                         if l2_bumped {
                             s.model = HIGH_REASONING_AGY_MODEL
                         }
-                        let l2_reply = call_agy_svg_interruptible(mut s, sys, l2_prompt, request)
+                        let l2_reply = call_agy_svg_interruptible(mut s, art_sys, l2_prompt, request)
                         if l2_bumped {
                             s.model = l2_saved_model
                         }
-                        total_ms = total_ms + l2_reply.elapsed_ms
-                        turn_in_tok = turn_in_tok + l2_reply.input_tokens
-                        turn_out_tok = turn_out_tok + l2_reply.output_tokens
-                        turn_cache_tok = turn_cache_tok + l2_reply.cached_tokens
-                        turn_tot_tok = turn_tot_tok + l2_reply.total_tokens
-                        s.session_tokens = s.session_tokens + l2_reply.total_tokens
+                        account_reply(mut s, mut usage, l2_reply)
                         if opts.gui_mode {
                             Win32Bridge.gui_set_last_tokens(l2_reply.total_tokens.to_i64(), s.session_tokens.to_i64())
                         }
@@ -2148,12 +2295,15 @@ pub fn run_turn_with(
                                 Win32Bridge.sleep_ms(30i32)
                                 let _ = win_press_combo("delete")
                                 Win32Bridge.sleep_ms(50i32)
+                                let paint_start = std.perf.now_ns()
                                 let rc2 = win_draw_svg_ex(svg2, cr.left.to_i32(), cr.top.to_i32(), cr.right.to_i32(), cr.bottom.to_i32(), false)
                                 if rc2 == 0i32 {
                                     s.last_svg_text = svg2
                                 }
                                 let st2 = if rc2 == 0i32 { ExecStatus.Executed } else if rc2 == -99i32 { ExecStatus.StoppedEsc } else { ExecStatus.Failed }
-                                emit_gui(opts, "  [${status_tag(st2)}] [SAFE] draw-svg Layer 2 (clean source-SVG refinement)  [${format_tokens_pair(l2_reply.total_tokens, s.session_tokens)}]\n")
+                                let paint_ms = (std.perf.now_ns() - paint_start) / 1_000_000u64
+                                log_debug("PAINT RENDER", "draw-svg Layer 2 (${paint_ms}ms, rc=$rc2)")
+                                emit_gui(opts, "  [${status_tag(st2)}] [SAFE] draw-svg Layer 2 (clean source-SVG refinement, ${paint_ms}ms)  [${format_tokens_pair(l2_reply.total_tokens, s.session_tokens)}]\n")
                                 all_steps.push(StepResult {
                                     cmd_text: "draw-svg Layer 2 (shading, highlights & fine details)",
                                     verdict: Verdict { risk: Risk.Safe, reason: "live SVG detail & shading Layer 2" },
@@ -2185,17 +2335,17 @@ pub fn run_turn_with(
                     }
                     if opts.gui_mode { gui_set_reasoning(false, "") }
                     let tw_svg = win_active_window()
-                    if !tw_svg.is_empty() { record_app_outcome(tw_svg, rc == 0i32, false) }
+                    if !tw_svg.is_empty() { record_app_outcome_ex(tw_svg, rc == 0i32, false, usage.total) }
                     let rec = TurnRecord {
                         request: request.clone(),
                         target_window: tw_svg,
                         backend_used: last_backend,
                         instant: false,
-                        elapsed_ms: total_ms,
-                        input_tokens: turn_in_tok,
-                        output_tokens: turn_out_tok,
-                        cached_tokens: turn_cache_tok,
-                        total_tokens: turn_tot_tok,
+                        elapsed_ms: (std.perf.now_ns() - turn_start) / 1_000_000u64,
+                        input_tokens: usage.input,
+                        output_tokens: usage.output,
+                        cached_tokens: usage.cached,
+                        total_tokens: usage.total,
                         steps: move all_steps,
                         notes: move notes,
                         error: "",
@@ -2283,9 +2433,6 @@ pub fn run_turn_with(
                 }
             }
         }
-        if hop > 0u64 || preopened {
-            total_ms = total_ms + maybe_auto_learn_active(mut s, opts, mut notes)
-        }
         let use_hr = next_high_reasoning
         next_high_reasoning = false
         if use_hr {
@@ -2311,9 +2458,8 @@ pub fn run_turn_with(
                 log_debug("HIGH-REASONING TRIGGER (hop ${hop + 1u64})", hr_trigger_reason)
             }
         }
-        // Always inject learned App Memory Map skills/adaptations for the active app when present!
-        let want_skills = true
-        let p = build_user_prompt_and_snap_ex(mut s, effective_req, (hop == 0u64 && !preopened) || use_hr, hop == 0u64 || use_hr, force_vision_hop, want_skills)
+        let p = build_hop_prompt(mut s, effective_req, (hop == 0u64 && !preopened) || use_hr,
+            hop == 0u64 || use_hr, force_vision_hop, true, hop > 0u64 || preopened, opts, mut notes)
         let snap_win = if s.target == ExecTarget.Native { win_active_window() } else { "" }
         force_vision_hop = false
 
@@ -2371,10 +2517,11 @@ pub fn run_turn_with(
         // Live text_delta Streaming Execution: when warm `agy` is active on a live target window,
         // parse, verify (0ms), safety-check, and execute each Safe command line AS IT STREAMS IN
         // instead of waiting for the entire response to finish generating!
+        let stream_kind = resolve_backend(s.backend)
         let can_stream = !use_hr
             && s.target == ExecTarget.Native
             && s.mode != Mode.DryRun
-            && resolve_backend(s.backend) == BackendKind.Agy
+            && stream_kind != BackendKind.Demo
             && (preopened || hop > 0u64 || creative_pass > 0u64)
 
         let streamed_mode = false
@@ -2391,27 +2538,27 @@ pub fn run_turn_with(
 
         let reply = if use_hr {
             Win32Bridge.gui_set_cursor_state(2i32) // Thinking / High Reasoning (gold)
-            let hr_res = call_backend_high_reasoning_warm(s.backend, mut s.hr_worker, sys, prompt_text, request, s.timeout_ns)
+            let hr_res = call_backend_high_reasoning_warm(s.backend, s.model, mut s.hr_worker, sys, prompt_text, request, s.timeout_ns)
             last_backend = hr_res.1.clone()
             emit_gui(opts, "  \u{2726} [HIGH-REASONING] Model: ${hr_res.1} (${hr_res.0.elapsed_ms}ms)\n")
             log_debug("HIGH-REASONING MODEL", "${hr_res.1} (${hr_res.0.elapsed_ms}ms)")
             if !hr_res.0.ok { Win32Bridge.gui_set_cursor_state(3i32) }
             hr_res.0
-        } else if can_stream && agy_stream_start(mut s.agy_worker, sys, prompt_text, s.model, s.timeout_ns) {
+        } else if can_stream && start_stream(mut s, stream_kind, sys, prompt_text, s.timeout_ns) {
             Win32Bridge.gui_set_cursor_state(1i32) // Waiting for model (sky-blue/indigo)
             streamed_mode = true
-            last_backend = "agy"
+            last_backend = backend_name(stream_kind)
             h_before_stream = Win32Bridge.visual_hash()
             exec_t0 = std.perf.now_ns()
-            let done_reply = BackendReply { kind: BackendKind.Agy, ok: false, raw_text: "", error: "stream interrupted", elapsed_ms: 0u64 }
+            let done_reply = BackendReply { kind: stream_kind, ok: false, raw_text: "", error: "stream interrupted", elapsed_ms: 0u64 }
             while true {
-                if Win32Bridge.esc_down() != 0i32 {
-                    stop_agy_worker(mut s.agy_worker)
+                if Win32Bridge.esc_down() != 0i32 || Win32Bridge.soft_stop() != 0i32 {
+                    stop_stream(mut s, stream_kind)
                     stream_aborted = true
                     done_reply = BackendReply { kind: BackendKind.Agy, ok: true, raw_text: "", error: "", elapsed_ms: (std.perf.now_ns() - exec_t0) / 1_000_000u64 }
                     break
                 }
-                match agy_stream_next(mut s.agy_worker, 60_000_000u64) {
+                match poll_stream(mut s, stream_kind) {
                     StreamPoll.Wait => continue,
                     StreamPoll.Done { reply } => {
                         done_reply = move reply
@@ -2461,7 +2608,7 @@ pub fn run_turn_with(
                                 for st in move b1.0 { stream_steps.push(move st) }
                                 if b1.1 {
                                     stream_aborted = true
-                                    stop_agy_worker(mut s.agy_worker)
+                                    stop_stream(mut s, stream_kind)
                                 }
                                 if b1.2 { stream_hit_obs = true }
                                 if b1.3 { stream_redir = true }
@@ -2479,7 +2626,11 @@ pub fn run_turn_with(
             done_reply
         } else {
             Win32Bridge.gui_set_cursor_state(1i32) // Waiting for model (sky-blue/indigo)
-            let r = call_backend_warm(s.backend, s.model, mut s.agy_worker, sys, prompt_text, request, s.timeout_ns)
+            let r = if can_stream && stream_kind != BackendKind.Agy {
+                call_backend(stream_kind, s.model, sys, prompt_text, request, s.timeout_ns)
+            } else {
+                session_reply(mut s, sys, prompt_text, request, s.timeout_ns)
+            }
             if !r.ok
                 && Win32Bridge.esc_down() == 0i32
                 && Win32Bridge.soft_stop() == 0i32
@@ -2496,12 +2647,7 @@ pub fn run_turn_with(
                 r
             }
         }
-        total_ms = total_ms + reply.elapsed_ms
-        turn_in_tok = turn_in_tok + reply.input_tokens
-        turn_out_tok = turn_out_tok + reply.output_tokens
-        turn_cache_tok = turn_cache_tok + reply.cached_tokens
-        turn_tot_tok = turn_tot_tok + reply.total_tokens
-        s.session_tokens = s.session_tokens + reply.total_tokens
+        account_reply(mut s, mut usage, reply)
         if opts.gui_mode {
             Win32Bridge.gui_set_last_tokens(reply.total_tokens.to_i64(), s.session_tokens.to_i64())
         }
@@ -2515,14 +2661,19 @@ pub fn run_turn_with(
         }
         log_debug("REPLY hop ${hop + 1u64} (${reply.elapsed_ms}ms ok=${reply.ok} stream=$streamed_mode)", if reply.ok { reply.raw_text } else { reply.error })
 
-        if s.target == ExecTarget.Native && Win32Bridge.esc_down() != 0i32 {
+        if s.target == ExecTarget.Native && (Win32Bridge.esc_down() != 0i32 || Win32Bridge.soft_stop() != 0i32) {
             for st in move stream_steps { all_steps.push(move st) }
+            turn_aborted = true
             notes.push("stopped by user while planning hop ${hop + 1u64}")
             break
         }
 
         if !reply.ok {
             for st in move stream_steps { all_steps.push(move st) }
+            if stream_ran_any {
+                last_error = "Stream interrupted after actions ran. Check the current window before retrying. ${reply.error}"
+                break
+            }
             if !escalated_reasoning && !use_hr && s.target == ExecTarget.Native && s.mode != Mode.DryRun && !resolve_is_demo(s.backend) {
                 escalated_reasoning = true
                 next_high_reasoning = true
@@ -2553,8 +2704,12 @@ pub fn run_turn_with(
             batch_redir = stream_redir
             for st in move stream_steps { batch_steps.push(move st) }
             if !stream_deferred.is_empty() && !batch_aborted && !batch_redir && !batch_hit_obs {
-                let verified_def = verify_and_maybe_repair(mut s, sys, request, p.1, move stream_deferred, opts, mut notes)
-                total_ms = total_ms + verified_def.1
+                let verified_def = verify_and_maybe_repair(mut s, mut usage, sys, request, p.1, move stream_deferred, opts, mut notes)
+                if !verified_def.1.is_empty() {
+                    last_error = verified_def.1
+                    for st in move batch_steps { all_steps.push(move st) }
+                    break
+                }
                 if has_observe_cmd(verified_def.0.view_of()) { plan_has_obs = true }
                 if has_done_cmd(verified_def.0.view_of()) { plan_has_done = true }
                 let b_def = execute_cmds_batch(mut s, move verified_def.0, opts, p.1)
@@ -2584,7 +2739,9 @@ pub fn run_turn_with(
                         continue
                     }
                     if hres.0 == ExecStatus.Denied || hres.0 == ExecStatus.SkippedByUser {
-                        batch_aborted = true
+                        turn_aborted = true
+                        for st in move batch_steps { all_steps.push(move st) }
+                        break
                     }
                 },
                 .None => {},
@@ -2642,8 +2799,12 @@ pub fn run_turn_with(
                 }
             }
 
-            let verified = verify_and_maybe_repair(mut s, sys, request, p.1, move parsed.cmds, opts, mut notes)
-            total_ms = total_ms + verified.1
+            let verified = verify_and_maybe_repair(mut s, mut usage, sys, request, p.1, move parsed.cmds, opts, mut notes)
+            if !verified.1.is_empty() {
+                last_error = verified.1
+                for st in move batch_steps { all_steps.push(move st) }
+                break
+            }
             plan_has_obs = has_observe_cmd(verified.0.view_of())
             plan_has_done = has_done_cmd(verified.0.view_of())
 
@@ -2725,8 +2886,9 @@ pub fn run_turn_with(
             notes.push("warning: no visible change detected on window; refining app hint")
         }
         let will_escalate_hr = (had_step_fail || had_visual_noop) && !batch_aborted && !escalated_reasoning && s.target == ExecTarget.Native && s.mode != Mode.DryRun && !resolve_is_demo(s.backend)
-        if !failed_lines.is_empty() && !will_escalate_hr {
-            maybe_refine_on_failure(mut s, failed_lines, mut notes)
+        if !failed_lines.is_empty() && !will_escalate_hr && !batch_aborted && !batch_redir
+            && Win32Bridge.esc_down() == 0i32 && Win32Bridge.soft_stop() == 0i32 {
+            maybe_refine_on_failure(mut s, mut usage, failed_lines, mut notes)
         }
 
         // Auto-escalate ONCE to Higher Reasoning if a step failed or produced zero visible change!
@@ -2776,7 +2938,7 @@ pub fn run_turn_with(
             hop = hop + 1u64
             continue
         }
-        if batch_aborted || plan_has_done || (!batch_hit_obs && !plan_has_obs) {
+        if batch_aborted || (plan_has_done && s.last_choice_note.is_empty()) || (!batch_hit_obs && !plan_has_obs) {
             // Universal duplicate-plan loop breaker for persistent mode across ALL apps!
             if opts.persist_followup && !batch_aborted && !all_steps.is_empty() {
                 let sig = ""
@@ -2832,6 +2994,9 @@ pub fn run_turn_with(
             break
         }
         // `observe` triggered: grab fresh UI snapshot and continue to the next hop!
+        if creative_pass != 1u64 || ran_visual {
+            extra_ctx = "\n$receipt_line\nUI updated above. Output ONLY the remaining commands (end with observe or done)."
+        }
         if !s.last_choice_note.is_empty() {
             if s.last_choice_note.starts_with("VISION FALLBACK:") {
                 force_vision_hop = true
@@ -2842,9 +3007,6 @@ pub fn run_turn_with(
         }
         notes.push("observed new UI state (hop ${hop + 1u64})")
         emit_gui(opts, "  * observing updated UI (hop ${hop + 2u64})...\n")
-        if creative_pass != 1u64 || ran_visual {
-            extra_ctx = "\n$receipt_line\nUI updated above. Output ONLY the remaining commands (end with observe or done)."
-        }
         hop = hop + 1u64
     }
 
@@ -2853,19 +3015,16 @@ pub fn run_turn_with(
     }
     let tw_final = if s.target == ExecTarget.Native { win_active_window() } else { s.desktop.active_app.clone() }
     if s.target == ExecTarget.Native && s.mode != Mode.DryRun && !resolve_is_demo(s.backend) && !tw_final.is_empty() {
-        let turn_clean_ok = last_error.is_empty() && !turn_aborted
-        record_app_outcome_ex(tw_final, turn_clean_ok, did_goal_fix || escalated_reasoning, turn_tot_tok)
+        let needed_fix = did_goal_fix || escalated_reasoning
+        let turn_clean_ok = last_error.is_empty() && !turn_aborted && !needed_fix && completed_cleanly(all_steps.view_of())
+        record_app_outcome_ex(tw_final, turn_clean_ok, needed_fix, usage.total)
         if turn_clean_ok {
             let ok_cmds: Vec<str> = Vec.new()
             let recipe_cmds: Vec<str> = Vec.new()
             for st in all_steps {
                 if st.status == ExecStatus.Executed {
                     ok_cmds.push(st.cmd_text.clone())
-                    if (st.cmd_text.starts_with("click #") || st.cmd_text.starts_with("double-click #")) && !st.elem_label.is_empty() {
-                        recipe_cmds.push("click \"${st.elem_label}\"")
-                    } else {
-                        recipe_cmds.push(st.cmd_text.clone())
-                    }
+                    recipe_cmds.push(recipe_command(st))
                 }
             }
             if record_working_keys_from_steps(tw_final, ok_cmds.view_of()) {
@@ -2874,18 +3033,26 @@ pub fn run_turn_with(
             if record_workflow_recipe(tw_final, recipe_cmds.view_of()) {
                 notes.push("saved reusable workflow recipe (0 tok)")
             }
+            if record_local_workflow_run(tw_final, request, recipe_cmds.view_of()) {
+                notes.push("promoted local workflow after 3 clean runs (0 tok replay)")
+            }
         }
     }
+    let elapsed_ms = if s.target == ExecTarget.Native && s.mode != Mode.DryRun {
+        let wall_ms = (std.perf.now_ns() - turn_start) / 1_000_000u64
+        log_debug("TURN TIMING", "total=${wall_ms}ms backend=${usage.elapsed_ms}ms")
+        wall_ms
+    } else { usage.elapsed_ms }
     let rec = TurnRecord {
         request: request.clone(),
         target_window: tw_final,
         backend_used: last_backend,
         instant: false,
-        elapsed_ms: total_ms,
-        input_tokens: turn_in_tok,
-        output_tokens: turn_out_tok,
-        cached_tokens: turn_cache_tok,
-        total_tokens: turn_tot_tok,
+        elapsed_ms: elapsed_ms,
+        input_tokens: usage.input,
+        output_tokens: usage.output,
+        cached_tokens: usage.cached,
+        total_tokens: usage.total,
         steps: move all_steps,
         notes: move notes,
         error: last_error,

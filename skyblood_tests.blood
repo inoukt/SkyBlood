@@ -54,6 +54,13 @@ test "parse plan ignores fences and captures notes" {
 test "instant match handles common commands locally" {
     assert instant_match("scroll down") is .Some(Cmd.Scroll { dir: ScrollDir.Down, amount: 5i64 })
     assert instant_match("next tab") is .Some(Cmd.Press { combo: "ctrl+tab" })
+    assert instant_match("please scroll down 7") is .Some(Cmd.Scroll { dir: ScrollDir.Down, amount: 7i64 })
+    assert instant_match("scroll left 50") is .Some(Cmd.Scroll { dir: ScrollDir.Left, amount: 50i64 })
+    assert instant_match("scroll up 51") is .None
+    assert instant_match("scroll down 3 until the headline") is .None
+    assert instant_match("scroll up 3 and copy") is .None
+    assert instant_match("scroll to the top") is .Some(Cmd.Press { combo: "ctrl+home" })
+    assert instant_match("scroll to bottom") is .Some(Cmd.Press { combo: "ctrl+end" })
     assert instant_match("open Notepad") is .Some(Cmd.OpenApp { name: "Notepad" })
     assert instant_match("maximize") is .Some(Cmd.WindowAction { action: "maximize" })
     assert instant_match("snap left") is .Some(Cmd.WindowAction { action: "left" })
@@ -133,6 +140,21 @@ test "agy stream-json result extraction" {
     assert parsed_err is .Some((false, "quota exceeded"))
 }
 
+test "auto-learning requires a completed sequence and preserves click types" {
+    let verdict = Verdict { risk: Risk.Safe, reason: "test" }
+    let steps: Vec<StepResult> = Vec.new()
+    steps.push(StepResult { cmd_text: "double-click #3", elem_label: "Folder", verdict: verdict.clone(), status: ExecStatus.Executed })
+    assert recipe_command(steps[0u64]) == "double-click \"Folder\""
+    assert !completed_cleanly(steps.view_of())
+    steps.push(StepResult { cmd_text: "done \"opened\"", verdict: verdict.clone(), status: ExecStatus.Executed })
+    assert completed_cleanly(steps.view_of())
+    steps[0u64].status = ExecStatus.Failed
+    assert !completed_cleanly(steps.view_of())
+    assert !should_capture_vision(0i64, false, "Paint", "")
+    assert should_capture_vision(1i64, false, "Paint", "Sparse/opaque UIA")
+    assert !should_capture_vision(2i64, true, "Password Manager", "")
+}
+
 test "backend parsing accepts aliases" {
     assert parse_backend("codex") is .Some(BackendKind.Codex)
     assert parse_backend("claude") is .Some(BackendKind.Claude)
@@ -141,6 +163,20 @@ test "backend parsing accepts aliases" {
     assert parse_backend("antigravity") is .Some(BackendKind.Agy)
     assert parse_backend("demo") is .Some(BackendKind.Demo)
     assert parse_backend("unknown") is .None
+}
+
+test "Codex events use final usage instead of numbers in messages" {
+    let events = parse_codex_events("{\"type\":\"item.completed\",\"item\":{\"input_tokens\":999}}\n{\"type\":\"error\",\"message\":\"Retrying\"}\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":120,\"cached_input_tokens\":80,\"output_tokens\":7}}\n")
+    assert !events.failed
+    assert events.input_tokens == 120u64
+    assert events.cached_tokens == 80u64
+    assert events.output_tokens == 7u64
+}
+
+test "Codex terminal error decodes its nested message" {
+    let events = parse_codex_events("{\"type\":\"error\",\"message\":\"Retrying\"}\nnot JSON\n{\"type\":\"turn.failed\",\"error\":{\"message\":\"{\\\"error\\\":{\\\"message\\\":\\\"Sign in again\\\"}}\"}}\n")
+    assert events.failed
+    assert events.error == "Sign in again"
 }
 
 test "executor honors dry-run, deny, and approval" {
@@ -526,6 +562,11 @@ test "stream text_delta parser and delta UIA snapshot compressor" {
     assert diff.contains("unchanged")
     assert diff.len() < moved_focus.len()
 
+    let shortened = base_snap.replace("#10[Swatch]\"Turquoise\"(1080,75)\n", "")
+    assert compress_ui_snapshot_delta(base_snap, shortened, "Paint", "Paint") == shortened
+    let warning = base_snap.replace("Controls:", "Runtime: remote-desktop\nControls:")
+    assert compress_ui_snapshot_delta(base_snap, warning, "Paint", "Paint").contains("remote-desktop")
+
     // Window change MUST return full snapshot
     let full = compress_ui_snapshot_delta(base_snap, base_snap, "Notepad", "Untitled - Paint")
     assert full == base_snap
@@ -825,4 +866,53 @@ test "security gates block PowerShell obfuscation, risky scripts, and false-posi
     assert needs_upfront_blueprint("Import file A and file B then add both clips to the timeline", "wide.video", "Controls:\n#1[Btn]\"Import\"(1,1)", true) == false
     assert needs_upfront_blueprint("Import file A and file B then add both clips to the timeline", "wide.video", "Controls:\n#1[Btn]\"Import\"(1,1)", false) == true
     assert needs_upfront_blueprint("Enter customer record and press save key", "DMS", "Note: Sparse/opaque UIA", false) == true
+}
+
+test "local workflow promotion after 3 clean runs and pre-replay safety checks" {
+    let store = default_hint_store()
+    let seq: Vec<str> = Vec.new()
+    seq.push("click \"Refresh\"")
+    seq.push("press ctrl+l")
+    seq.push("done \"Refreshed\"")
+
+    // Runs 1 and 2 accumulate clean_runs without promoting.
+    assert record_local_workflow_in_store(mut store, "Demo - Notepad", "refresh view!", seq.view_of()) == false
+    assert has_promoted_workflow_for(store.clone(), "Demo - Notepad", "refresh view") == false
+    assert record_local_workflow_in_store(mut store, "Demo - Notepad", "Refresh view", seq.view_of()) == false
+    assert has_promoted_workflow_for(store.clone(), "Demo - Notepad", "refresh view") == false
+
+    // Run 3 promotes the workflow.
+    assert record_local_workflow_in_store(mut store, "Demo - Notepad", "refresh view", seq.view_of()) == true
+    assert has_promoted_workflow_for(store.clone(), "Demo - Notepad", "refresh view") == true
+
+    // Pre-replay passes when required control label is present and enabled.
+    let good_snap = "Window: \"Demo - Notepad\" rect=(0,0,800,600)\nControls:\n#1[Btn]\"Refresh\"(40,40)\n"
+    match find_ready_local_workflow(store.clone(), "Demo - Notepad", good_snap, "refresh view") {
+        .Some(cmds) => assert cmds.len() == 2u64,
+        .None => assert false,
+    }
+
+    // Pre-replay rejects when required control is missing or disabled, or on sensitive windows.
+    let missing_snap = "Window: \"Demo - Notepad\" rect=(0,0,800,600)\nControls:\n#1[Btn]\"Other\"(40,40)\n"
+    assert find_ready_local_workflow(store.clone(), "Demo - Notepad", missing_snap, "refresh view").is_none()
+    let disabled_snap = "Window: \"Demo - Notepad\" rect=(0,0,800,600)\nControls:\n#1[Btn]\"Refresh\"[disabled](40,40)\n"
+    assert find_ready_local_workflow(store.clone(), "Demo - Notepad", disabled_snap, "refresh view").is_none()
+    assert find_ready_local_workflow(store.clone(), "1Password", good_snap, "refresh view").is_none()
+
+    // Non-SAFE commands (e.g. risky click label or destructive hotkey) are never promoted.
+    let unsafe_seq: Vec<str> = Vec.new()
+    unsafe_seq.push("click \"Delete item\"")
+    assert extract_local_workflow_steps(unsafe_seq.view_of()).0.is_empty()
+
+    // Changing the command sequence resets clean_runs back to 1 (unpromoted).
+    let seq2: Vec<str> = Vec.new()
+    seq2.push("press f5")
+    assert record_local_workflow_in_store(mut store, "Demo - Notepad", "refresh view", seq2.view_of()) == false
+    assert has_promoted_workflow_for(store.clone(), "Demo - Notepad", "refresh view") == false
+
+    // Legacy app-hints.json without "workflows" field decodes cleanly.
+    let legacy = "{\"hints\":[{\"app_match\":\"Paint\",\"tip\":\"use shapes\"}]}"
+    let decoded = try { std.json.decode<HintStore>(legacy)? } catch { _ => default_hint_store() }
+    assert decoded.hints.len() == 1u64
+    assert decoded.hints[0u64].workflows.is_empty()
 }

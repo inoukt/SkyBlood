@@ -1,0 +1,127 @@
+namespace skyblood
+
+pub struct ProviderStats {
+    pub kind: BackendKind,
+    pub calls: u64 = 0u64,
+    pub errors: u64 = 0u64,
+    pub tokens: u64 = 0u64,
+    pub cached: u64 = 0u64,
+    pub elapsed: u64 = 0u64,
+    pub startup: u64 = 0u64,
+    pub first: u64 = 0u64,
+    pub turns: u64 = 0u64,
+    pub completed: u64 = 0u64,
+    pub steps: u64 = 0u64,
+    pub wall: u64 = 0u64,
+    pub recoveries: u64 = 0u64,
+}
+
+fn finish_metrics(mut s: Session, kind: BackendKind, record: TurnRecord, wall_ms: u64) {
+    if record.instant { s.local_runs = s.local_runs + 1u64; return }
+    let i = provider_slot(mut s, kind)
+    let row = s.performance[i].clone()
+    row.turns = row.turns + 1u64
+    row.wall = row.wall + wall_ms
+    row.first = s.first_command_ms
+    if record.error.is_empty() && completed_cleanly(record.steps.view_of()) { row.completed = row.completed + 1u64 }
+    for step in record.steps {
+        if step.status == ExecStatus.Executed && !step.cmd_text.starts_with("done ") { row.steps = row.steps + 1u64 }
+    }
+    for note in record.notes {
+        if note.starts_with("verifier ") || note.starts_with("high-reasoning:") || note.starts_with("goal-check") {
+            row.recoveries = row.recoveries + 1u64
+            break
+        }
+    }
+    s.performance[i] = row
+}
+
+fn provider_slot(mut s: Session, kind: BackendKind) -> u64 {
+    let i = 0u64
+    for row in s.performance {
+        if row.kind == kind { return i }
+        i = i + 1u64
+    }
+    s.performance.push(ProviderStats { kind: kind })
+    i
+}
+
+fn record_startup(mut s: Session, kind: BackendKind, ms: u64) {
+    let i = provider_slot(mut s, kind)
+    s.performance[i].startup = ms
+}
+
+fn record_provider_call(mut s: Session, reply: BackendReply) {
+    let i = provider_slot(mut s, reply.kind)
+    let row = s.performance[i].clone()
+    row.calls = row.calls + 1u64
+    if !reply.ok { row.errors = row.errors + 1u64 }
+    row.tokens = row.tokens + reply.total_tokens
+    row.cached = row.cached + reply.cached_tokens
+    row.elapsed = row.elapsed + reply.elapsed_ms
+    s.performance[i] = row
+}
+
+pub fn planner_stats(s: Session) -> str {
+    let out = "Session performance · ${s.local_runs} local turns\n"
+    for row in s.performance {
+        let avg = if row.calls > 0u64 { row.elapsed / row.calls } else { 0u64 }
+        let rate = if row.wall > 0u64 { row.steps * 1000u64 / row.wall } else { 0u64 }
+        out.push("  ${backend_name(row.kind)} · startup ${row.startup}ms · ${row.calls} calls, ${row.errors} errors · avg ${avg}ms · ${row.tokens} tokens (${row.cached} cached)\n")
+        out.push("    ${row.completed}/${row.turns} completed · ${row.recoveries} recoveries · last first action ${row.first}ms · ${row.wall}ms total · $rate steps/s\n")
+    }
+    out
+}
+
+fn take_prepared_hints(mut s: Session) -> HintStore needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
+    let cached = std.mem.replace(mut s.prepared_hints, .None)
+    match move cached {
+        .Some(store) => if std.perf.now_ns() - s.prepared_ns < 5_000_000_000u64 { move store } else { load_hints() },
+        .None => load_hints(),
+    }
+}
+
+fn stop_stream(mut s: Session, kind: BackendKind) needs { std.sys.Process } {
+    match kind {
+        BackendKind.Agy => stop_agy_worker(mut s.agy_worker),
+        BackendKind.Codex => stop_codex_worker(mut s.codex_worker),
+        BackendKind.Claude => stop_claude_worker(mut s.claude_worker),
+        _ => {},
+    }
+}
+
+fn start_stream(mut s: Session, kind: BackendKind, sys: str, prompt: str, timeout: u64) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
+    if env_or_empty("SKYBLOOD_WORKERS") == "0" { return false }
+    match kind {
+        BackendKind.Agy => agy_stream_start(mut s.agy_worker, sys, prompt, s.model, timeout),
+        BackendKind.Codex => s.interactive && codex_stream_start(mut s.codex_worker, sys, prompt, s.model, timeout),
+        BackendKind.Claude => s.interactive && claude_stream_start(mut s.claude_worker, sys, prompt, s.model, timeout),
+        _ => false,
+    }
+}
+
+fn poll_stream(mut s: Session, kind: BackendKind) -> StreamPoll needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
+    match kind {
+        BackendKind.Codex => codex_stream_next(mut s.codex_worker, 50_000_000u64),
+        BackendKind.Claude => claude_stream_next(mut s.claude_worker, 50_000_000u64),
+        _ => agy_stream_next(mut s.agy_worker, 50_000_000u64),
+    }
+}
+
+fn session_reply(mut s: Session, sys: str, prompt: str, request: str, timeout: u64) -> BackendReply needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
+    let kind = resolve_backend(s.backend)
+    if env_or_empty("SKYBLOOD_WORKERS") == "0" { return call_backend(kind, s.model, sys, prompt, request, timeout) }
+    if kind != BackendKind.Agy && start_stream(mut s, kind, sys, prompt, timeout) {
+        while true {
+            if Win32Bridge.esc_down() != 0i32 || Win32Bridge.soft_stop() != 0i32 {
+                stop_stream(mut s, kind)
+                return BackendReply { kind: kind, ok: false, raw_text: "", error: "stopped by user", elapsed_ms: 0u64 }
+            }
+            match poll_stream(mut s, kind) {
+                StreamPoll.Done { reply } => return reply,
+                _ => {},
+            }
+        }
+    }
+    call_backend_warm(kind, s.model, mut s.agy_worker, sys, prompt, request, timeout)
+}

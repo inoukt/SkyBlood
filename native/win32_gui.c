@@ -85,6 +85,7 @@
 #define TIMER_DONE        2
 #define TIMER_CURSOR      3
 #define TIMER_HUD         4
+#define TIMER_PREPARE     5
 
 extern void sb_cursor_set_active(int active, int gold_mode);
 extern int  sb_cursor_tick(int paused, int gold_mode);
@@ -125,6 +126,7 @@ static int g_voice_spec_opened = 0;
 #define EVT_HINTS       8
 #define EVT_OCR         9
 #define EVT_RECORD_DONE 10
+#define EVT_PREPARE     11
 
 #define WM_SB_APPEND_LOG  (WM_APP + 1)
 #define WM_SB_CLEAR_LOG   (WM_APP + 2)
@@ -2501,6 +2503,11 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         case WM_TIMER: {
+            if (wp == TIMER_PREPARE) {
+                KillTimer(hwnd, TIMER_PREPARE);
+                if (!g_busy && GetWindowTextLengthW(g_input) > 0) push_event(EVT_PREPARE);
+                return 0;
+            }
             if (wp == TIMER_VOICE && g_voice_on) {
                 g_voice_tick++;
                 if (g_mini_mode) {
@@ -3242,6 +3249,9 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         case WM_COMMAND: {
             int id = LOWORD(wp);
             int code = HIWORD(wp);
+            if (id == ID_INPUT && code == EN_CHANGE && !g_busy) {
+                SetTimer(hwnd, TIMER_PREPARE, 350, NULL);
+            }
             if (id >= MENU_BACKEND_BASE && id < MENU_BACKEND_BASE + 5) {
                 int old_b = (int)InterlockedCompareExchange(&g_cur_backend, 0, 0);
                 int new_b = id - MENU_BACKEND_BASE;

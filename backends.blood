@@ -116,58 +116,59 @@ fn find_node() -> str needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
+fn codex_installation(path: str, runner: str, note: str) -> BackendInfo {
+    BackendInfo { kind: BackendKind.Codex, available: !path.is_empty(), path: path.clone(), runner: runner.clone(), note: note.clone() }
+}
+
+fn npm_codex(npm_bin: str, note: str) -> BackendInfo needs { std.sys.Env, std.sys.Fs } {
+    let entry = std.path.join(npm_bin, "node_modules\\@openai\\codex\\bin\\codex.js")
+    if fs_exists(entry) {
+        let local_node = std.path.join(npm_bin, "node.exe")
+        let runner = if fs_exists(local_node) { local_node } else { find_node() }
+        if !runner.is_empty() { return codex_installation(entry, runner, note) }
+    }
+    codex_installation("", "", "Codex npm entry point or Node.js was not found")
+}
+
 pub fn probe_codex() -> BackendInfo needs { std.sys.Env, std.sys.Fs } {
     let override_bin = env_or_empty("SKYBLOOD_CODEX_BIN")
-    if !override_bin.is_empty() && fs_exists(override_bin) {
-        return BackendInfo {
-            kind: BackendKind.Codex,
-            available: true,
-            path: override_bin,
-            runner: "",
-            note: "override via SKYBLOOD_CODEX_BIN",
+    if !override_bin.is_empty() {
+        let lower = std.text.ascii_lower_str(override_bin)
+        if fs_exists(override_bin) {
+            if lower.ends_with(".exe") { return codex_installation(override_bin, "", "override via SKYBLOOD_CODEX_BIN") }
+            if lower.ends_with(".js") {
+                let node = find_node()
+                if !node.is_empty() { return codex_installation(override_bin, node, "override via SKYBLOOD_CODEX_BIN") }
+            }
+            if lower.ends_with("\\codex.cmd") || lower.ends_with("/codex.cmd") {
+                let parent = try { std.path.parent(override_bin)? } catch { _ => "" }
+                if !parent.is_empty() { return npm_codex(parent, "npm override via SKYBLOOD_CODEX_BIN") }
+            }
         }
+        return codex_installation("", "", "SKYBLOOD_CODEX_BIN must point to a Codex executable or an npm Codex installation with Node.js")
     }
     let appdata = env_or_empty("APPDATA")
     if !appdata.is_empty() {
-        let p = std.path.join(appdata, "npm\\codex.cmd")
-        if fs_exists(p) {
-            return BackendInfo {
-                kind: BackendKind.Codex,
-                available: true,
-                path: p,
-                runner: "",
-                note: "OpenAI Codex CLI via npm (uses your ChatGPT login)",
-            }
-        }
+        let npm = npm_codex(std.path.join(appdata, "npm"), "OpenAI Codex CLI via npm (uses your ChatGPT login)")
+        if npm.available { return npm }
     }
     let local = env_or_empty("LOCALAPPDATA")
     if !local.is_empty() {
         let p = std.path.join(local, "Programs\\OpenAI\\Codex\\bin\\codex.exe")
         if fs_exists(p) {
-            return BackendInfo {
-                kind: BackendKind.Codex,
-                available: true,
-                path: p,
-                runner: "",
-                note: "OpenAI Codex CLI (uses your ChatGPT login)",
-            }
+            return codex_installation(p, "", "OpenAI Codex CLI (uses your ChatGPT login)")
         }
     }
-    match find_on_path(["codex.exe", "codex", "codex.cmd"]) {
-        .Some(p) => BackendInfo {
-            kind: BackendKind.Codex,
-            available: true,
-            path: p,
-            runner: "",
-            note: "found on PATH",
+    match find_on_path(["codex.exe"]) {
+        .Some(p) => return codex_installation(p, "", "found on PATH"),
+        .None => {},
+    }
+    match find_on_path(["codex.cmd"]) {
+        .Some(p) => {
+            let parent = try { std.path.parent(p)? } catch { _ => "" }
+            npm_codex(parent, "OpenAI Codex CLI via npm on PATH")
         },
-        .None => BackendInfo {
-            kind: BackendKind.Codex,
-            available: false,
-            path: "",
-            runner: "",
-            note: "not found — install: winget install -e --id OpenAI.Codex",
-        },
+        .None => codex_installation("", "", "not found — install: winget install -e --id OpenAI.Codex"),
     }
 }
 
@@ -360,13 +361,6 @@ pub fn demo_reply(user_request: str) -> BackendReply {
     }
 }
 
-fn temp_output_path() -> str needs { std.sys.Env, std.sys.Process } {
-    let base = env_or_empty("TEMP")
-    let dir = if base.is_empty() { "." } else { base }
-    let pid = std.sys.Process.pid()
-    std.path.join(dir, "skyblood-codex-$pid.txt")
-}
-
 fn fmt_io_err(e: std.sys.IoError) -> str {
     let k = match e.kind {
         std.sys.IoKind.NotFound => "not found",
@@ -457,148 +451,164 @@ fn pick_codex_error_line(raw: str) -> str {
     if best.is_empty() { raw.trim() } else { best }
 }
 
-fn call_codex(prompt: str, model: str, timeout_ns: u64) -> BackendReply needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
+pub struct CodexEvents {
+    pub input_tokens: u64 = 0u64,
+    pub output_tokens: u64 = 0u64,
+    pub cached_tokens: u64 = 0u64,
+    pub failed: bool = false,
+    pub error: str = "",
+}
+
+fn codex_error_message(message: str) -> str {
+    if !message.trim().starts_with("{") { return message.trim() }
+    try {
+        let bytes = std.bytes.of_str(message)
+        let root = std.json.Cursor.new(bytes.view_of())
+        root.field("error")?.str_or("message", message)?
+    } catch {
+        _ => message,
+    }
+}
+
+pub fn parse_codex_events(log: str) -> CodexEvents {
+    let result = CodexEvents {}
+    for line in log.lines() {
+        let text = line.trim()
+        if !text.starts_with("{") { continue }
+        try {
+            let bytes = std.bytes.of_str(text)
+            let event = std.json.Cursor.new(bytes.view_of())
+            match event.str_or("type", "")? {
+                "turn.completed" => {
+                    let usage = event.field("usage")?
+                    result.input_tokens = usage.u64_or("input_tokens", 0u64)?
+                    result.output_tokens = usage.u64_or("output_tokens", 0u64)?
+                    result.cached_tokens = usage.u64_or("cached_input_tokens", 0u64)?
+                },
+                "error" => {
+                    let message = event.str_or("message", "")?
+                    if !result.failed && !message.is_empty() { result.error = codex_error_message(message) }
+                },
+                "turn.failed" => {
+                    result.failed = true
+                    let message = event.field("error")?.str_or("message", "")?
+                    if !message.is_empty() { result.error = codex_error_message(message) }
+                },
+                _ => {},
+            }
+        } catch { std.json.Bad { .. } => {} }
+    }
+    result
+}
+
+fn codex_failure(message: str, elapsed_ms: u64) -> BackendReply {
+    BackendReply { kind: BackendKind.Codex, ok: false, raw_text: "", error: message.clone(), elapsed_ms: elapsed_ms }
+}
+
+fn codex_stderr_hint(log: str) -> str {
+    let first = ""
+    for line in log.lines() {
+        let text = line.trim()
+        let low = std.text.ascii_lower_str(text)
+        if text.is_empty() || low.starts_with("warning:") || low.starts_with("reading ") || text.contains(" WARN ") {
+            continue
+        }
+        if low.starts_with("error:") || low.starts_with("error ") { return text }
+        if first.is_empty() { first = text }
+    }
+    first
+}
+
+fn codex_model_spec(model: str) -> str needs { std.sys.Env } {
+    let selected = model.trim()
+    let low = std.text.ascii_lower_str(selected)
+    if !selected.is_empty() && !low.starts_with("gemini-") && !low.starts_with("claude-") {
+        return selected
+    }
+    let configured = env_or_empty("SKYBLOOD_CODEX_MODEL").trim()
+    if configured.is_empty() { "gpt-6-luna:low:fast" } else { configured }
+}
+
+fn call_codex(prompt: str, model: str, high_reasoning: bool, timeout_ns: u64) -> BackendReply needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
     let info = probe_codex()
-    if !info.available {
-        return BackendReply {
-            kind: BackendKind.Codex,
-            ok: false,
-            raw_text: "",
-            error: info.note,
-            elapsed_ms: 0u64,
-        }
+    if !info.available { return codex_failure(info.note, 0u64) }
+
+    let spec = codex_model_spec(model)
+    let parts = spec.split(":")
+    if parts.is_empty() || parts.len() > 3u64 || parts[0u64].trim().is_empty() {
+        return codex_failure("Invalid Codex model. Use model[:effort[:service-tier]].", 0u64)
     }
-    let home = env_or_empty("USERPROFILE")
-    let api_key = env_or_empty("OPENAI_API_KEY")
-    if !home.is_empty() && api_key.is_empty() {
-        let auth_p = std.path.join(home, ".codex\\auth.json")
-        if !fs_exists(auth_p) {
-            return BackendReply {
-                kind: BackendKind.Codex,
-                ok: false,
-                raw_text: "",
-                error: "codex not signed in (~/.codex/auth.json missing) — run `codex` once in a terminal to sign in",
-                elapsed_ms: 0u64,
+    let slug = parts[0u64].trim()
+    let effort = if high_reasoning { "high" } else if parts.len() > 1u64 { parts[1u64].trim() } else { "" }
+    let tier = if parts.len() > 2u64 { parts[2u64].trim() } else { "" }
+
+    let start = std.perf.now_ns()
+    try {
+        let temp = std.r#test.TempDir.with_prefix("skyblood-codex")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        std.sys.Fs.make_dir_all(temp.join("work")?)?
+        std.sys.Fs.write(temp.join("prompt.txt")?, std.bytes.of_str(prompt))?
+        let out_file = temp.join("reply.txt")?
+        let args: Vec<str> = Vec.new()
+        let exe = if info.runner.is_empty() { info.path.clone() } else { info.runner.clone() }
+        if !info.runner.is_empty() { args.push(info.path.clone()) }
+        for arg in ["exec", "--json", "--model", slug, "--ignore-user-config", "--ignore-rules",
+                    "--no-read-memories", "--no-subagents", "--web-search", "disabled",
+                    "-c", "approval_policy=\"never\"", "-c", "mcp_servers={}", "--sandbox", "read-only",
+                    "--ephemeral", "--skip-git-repo-check", "--color", "never",
+                    "--output-last-message", out_file.clone()] {
+            args.push(arg.clone())
+        }
+        if !effort.is_empty() {
+            args.push("--effort")
+            args.push(effort)
+        }
+        if !tier.is_empty() {
+            args.push("--service-tier")
+            args.push(tier)
+        }
+        args.push("-")
+        let requested_ms = timeout_ns / 1_000_000u64
+        let timeout_ms = if timeout_ns == 0u64 { 60000i32 } else { std.num.clamp(requested_ms, 1u64, 2_147_483_647u64).to_i32() }
+        let rc = win_run_cli(exe, args.view_of(), dir, timeout_ms)
+        let elapsed_ms = (std.perf.now_ns() - start) / 1_000_000u64
+        if rc == -99i32 { return codex_failure("stopped by user", elapsed_ms) }
+        if rc == -98i32 { return codex_failure("codex timed out after ${elapsed_ms}ms", elapsed_ms) }
+        if rc < 0i32 {
+            let detail = match rc {
+                -1i32 => "invalid launch arguments or paths",
+                -2i32 => "could not open Codex input or output files",
+                -3i32 => "could not start Codex in a cancellable Windows job",
+                -4i32 => "could not wait for Codex",
+                _ => if rc <= -1000i32 && rc > -65536i32 { "Windows error ${-1000i32 - rc}" } else { "process status $rc" },
             }
+            return codex_failure("Could not run Codex: $detail", elapsed_ms)
         }
-    }
-    let out_file = temp_output_path()
-    let prompt_file = "${out_file}.prompt.txt"
-    let json_file = "${out_file}.json.log"
-    let run_file = "${out_file}.run.cmd"
-    let tmp_base = env_or_empty("TEMP")
-    let cx_cwd = std.path.join(if tmp_base.is_empty() { "." } else { tmp_base }, "skyblood_codex_cwd")
-    try { std.sys.Fs.make_dir_all(cx_cwd)? } catch { _ => {} }
-    let wrote_pf = try {
-        std.sys.Fs.write(prompt_file, std.bytes.of_str(prompt))?
-        true
-    } catch {
-        _ => false,
-    }
-    let cx_line = "@echo off\r\n\"${info.path}\" exec --json -C \"$cx_cwd\""
-    let m_low = std.text.ascii_lower_str(model.trim())
-    let foreign_model = m_low.starts_with("gemini-") || m_low.starts_with("claude-")
-    if !model.is_empty() && !foreign_model {
-        let mt = model.trim()
-        let parts = mt.split(":")
-        let slug = if parts.len() > 0u64 { parts[0u64].trim() } else { mt }
-        if !slug.is_empty() {
-            cx_line.push(" --model \"$slug\"")
+
+        let events = parse_codex_events(read_text_or_empty(temp.join("events.jsonl")?))
+        if rc != 0i32 || events.failed {
+            let raw = if events.error.is_empty() { codex_stderr_hint(read_text_or_empty(temp.join("stderr.txt")?)) } else { events.error.clone() }
+            let detail = if raw.len() <= 400u64 { raw } else { raw[0u64..raw.floor_char_boundary(400u64)].clone() }
+            let summary = if rc == 0i32 { "Codex turn failed" } else { "Codex exit $rc" }
+            let hint = if detail.contains("unexpected argument") { " (update Codex CLI and try again)" } else { "" }
+            return codex_failure(if detail.is_empty() { summary } else { "$summary: $detail$hint" }, elapsed_ms)
         }
-        if parts.len() > 1u64 {
-            let eff = parts[1u64].trim()
-            if !eff.is_empty() {
-                cx_line.push(" --effort \"$eff\"")
-            }
-        }
-        if parts.len() > 2u64 {
-            let tier = parts[2u64].trim()
-            if !tier.is_empty() {
-                cx_line.push(" --service-tier \"$tier\"")
-            }
-        }
-    } else {
-        let env_model = env_or_empty("SKYBLOOD_CODEX_MODEL")
-        if !env_model.is_empty() {
-            cx_line.push(" --model \"$env_model\"")
-        } else {
-            cx_line.push(" --model \"gpt-6-luna\" --effort \"low\" --service-tier \"fast\"")
-        }
-    }
-    cx_line.push(" --ignore-user-config --ignore-rules --no-read-memories --no-subagents --web-search disabled -c approval_policy=\"never\" --sandbox read-only --ephemeral --skip-git-repo-check --color never -o \"$out_file\" - < \"$prompt_file\" > \"$json_file\" 2>&1\r\n")
-    let wrote_rf = try {
-        std.sys.Fs.write(run_file, std.bytes.of_str(cx_line))?
-        true
-    } catch {
-        _ => false,
-    }
-    let t0 = std.perf.now_ns()
-    let to_ms = (timeout_ns / 1_000_000u64).to_i32()
-    let rc = win_run_cmd_cancelable(run_file, if to_ms > 1000i32 { to_ms } else { 60000i32 })
-    let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
-    if wrote_pf && fs_exists(prompt_file) {
-        try { std.sys.Fs.remove(prompt_file)? } catch { _ => {} }
-    }
-    if wrote_rf && fs_exists(run_file) {
-        try { std.sys.Fs.remove(run_file)? } catch { _ => {} }
-    }
-    let raw_log = if fs_exists(json_file) {
-        let s = read_text_or_empty(json_file)
-        try { std.sys.Fs.remove(json_file)? } catch { _ => {} }
-        s
-    } else {
-        ""
-    }
-    let text = if fs_exists(out_file) {
-        let t = read_text_or_empty(out_file)
-        try { std.sys.Fs.remove(out_file)? } catch { _ => {} }
-        t
-    } else {
-        ""
-    }
-    if rc == -99i32 {
-        return BackendReply {
+        let text = read_text_or_empty(out_file).trim()
+        if text.is_empty() { return codex_failure("Codex finished without a response", elapsed_ms) }
+        BackendReply {
             kind: BackendKind.Codex,
-            ok: false,
-            raw_text: "",
-            error: "stopped by user",
-            elapsed_ms: elapsed_ms,
-        }
-    }
-    if rc == -98i32 {
-        let hint = pick_codex_error_line(raw_log)
-        return BackendReply {
-            kind: BackendKind.Codex,
-            ok: false,
+            ok: true,
             raw_text: text,
-            error: if hint.is_empty() { "codex timed out (${elapsed_ms}ms) — tip: open `codex` once in a terminal after updating" } else { "codex timed out (${elapsed_ms}ms): $hint" },
+            error: "",
             elapsed_ms: elapsed_ms,
+            input_tokens: events.input_tokens,
+            output_tokens: events.output_tokens,
+            cached_tokens: events.cached_tokens,
+            total_tokens: events.input_tokens + events.output_tokens,
         }
-    }
-    if rc != 0i32 {
-        let msg = pick_codex_error_line(raw_log)
-        return BackendReply {
-            kind: BackendKind.Codex,
-            ok: false,
-            raw_text: text,
-            error: "codex exit $rc: $msg",
-            elapsed_ms: elapsed_ms,
-        }
-    }
-    let cx_in = extract_json_u64(raw_log, "\"input_tokens\":")
-    let cx_out = extract_json_u64(raw_log, "\"output_tokens\":")
-    let cx_cache = extract_json_u64(raw_log, "\"cached_input_tokens\":")
-    let cx_tot = cx_in + cx_out + cx_cache
-    BackendReply {
-        kind: BackendKind.Codex,
-        ok: true,
-        raw_text: text.trim(),
-        error: "",
-        elapsed_ms: elapsed_ms,
-        input_tokens: cx_in,
-        output_tokens: cx_out,
-        cached_tokens: cx_cache,
-        total_tokens: cx_tot,
+    } catch {
+        e => codex_failure("Could not prepare Codex request: ${fmt_io_err(e)}", (std.perf.now_ns() - start) / 1_000_000u64),
     }
 }
 
@@ -622,7 +632,7 @@ fn call_claude(system_prompt: str, user_prompt: str, model: str, timeout_ns: u64
     }
     std.sys.arg(mut cmd, "-p")
     let m_low = std.text.ascii_lower_str(model.trim())
-    let foreign_model = m_low.starts_with("gemini-") || m_low.starts_with("claude-")
+    let foreign_model = m_low.starts_with("gemini-") || m_low.starts_with("gpt-")
     if !model.is_empty() && !foreign_model {
         std.sys.arg(mut cmd, "--model")
         std.sys.arg(mut cmd, model)
@@ -1046,6 +1056,11 @@ pub fn agy_stream_start(
     model: str,
     timeout_ns: u64,
 ) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
+    // A worker has one stdin/stdout conversation at a time. Starting another
+    // turn here would overwrite the live stream state and orphan its reply.
+    if w.stream_active {
+        return false
+    }
     if !ensure_agy_worker(mut w, model) {
         return false
     }
@@ -1222,6 +1237,17 @@ pub fn agy_stream_next(mut w: AgyWorker, wait_ns: u64) -> StreamPoll needs { std
         },
     }
     if !read_err.is_empty() || (!timed_out_slice && got == 0u64) {
+        // Some CLI builds flush their final NDJSON event without a trailing
+        // newline. Give the parser one last chance to consume that record.
+        if read_err.is_empty() && got == 0u64 && w.pending.len() > 0u64 {
+            w.pending.push_byte(10u8)
+            let prev = std.mem.replace(mut w.child, .Some(move child))
+            match move prev {
+                .Some(old_c) => old_c.abort(),
+                .None => {},
+            }
+            return agy_stream_next(mut w, 0u64)
+        }
         child.abort()
         w.pending.clear()
         w.turns = 0u64
@@ -1259,6 +1285,15 @@ pub fn call_agy_warm(
     model: str,
     timeout_ns: u64,
 ) -> BackendReply needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
+    if w.stream_active {
+        return BackendReply {
+            kind: BackendKind.Agy,
+            ok: false,
+            raw_text: "",
+            error: "agy worker already has an active stream",
+            elapsed_ms: 0u64,
+        }
+    }
     if !ensure_agy_worker(mut w, model) {
         return call_agy("${system_prompt}\n\n${user_prompt}", model, timeout_ns)
     }
@@ -1341,6 +1376,10 @@ pub fn call_agy_warm(
             continue
         }
         if got == 0u64 {
+            if w.pending.len() > 0u64 {
+                w.pending.push_byte(10u8)
+                continue
+            }
             read_err = "agy warm session closed unexpectedly"
             break
         }
@@ -1486,6 +1525,7 @@ fn call_agy(prompt: str, model: str, timeout_ns: u64) -> BackendReply needs { st
 
 pub fn call_backend_high_reasoning_warm(
     requested: BackendKind,
+    model: str,
     mut hr_worker: AgyWorker,
     system_prompt: str,
     user_prompt: str,
@@ -1500,7 +1540,7 @@ pub fn call_backend_high_reasoning_warm(
             let r = call_agy_warm(mut hr_worker, system_prompt, user_prompt, hr_model, hr_timeout)
             (r, "agy/$hr_model")
         },
-        BackendKind.Codex => (call_codex("${system_prompt}\n\n${user_prompt}", "", timeout_ns), "codex high-reasoning"),
+        BackendKind.Codex => (call_codex("${system_prompt}\n\n${user_prompt}", model, true, timeout_ns), "codex/${codex_model_spec(model).split(":")[0u64]} (high effort)"),
         BackendKind.Claude => (call_claude(system_prompt, user_prompt, "", timeout_ns), "claude high-reasoning"),
         _ => (demo_reply(raw_request), "demo"),
     }
@@ -1521,7 +1561,7 @@ pub fn call_backend_high_reasoning(
             let r = call_agy_ex("${system_prompt}\n\n${user_prompt}", hr_model, "", hr_timeout)
             (r, "agy/$hr_model")
         },
-        BackendKind.Codex => (call_codex("${system_prompt}\n\n${user_prompt}", "", timeout_ns), "codex high-reasoning"),
+        BackendKind.Codex => (call_codex("${system_prompt}\n\n${user_prompt}", "", true, timeout_ns), "codex (high effort)"),
         BackendKind.Claude => (call_claude(system_prompt, user_prompt, "", timeout_ns), "claude high-reasoning"),
         _ => (demo_reply(raw_request), "demo"),
     }
@@ -1538,7 +1578,7 @@ pub fn call_backend_warm(
 ) -> BackendReply needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
     let chosen = resolve_backend(requested)
     match chosen {
-        BackendKind.Codex => call_codex("${system_prompt}\n\n${user_prompt}", model, timeout_ns),
+        BackendKind.Codex => call_codex("${system_prompt}\n\n${user_prompt}", model, false, timeout_ns),
         BackendKind.Claude => call_claude(system_prompt, user_prompt, model, timeout_ns),
         BackendKind.Agy => call_agy_warm(mut agy_worker, system_prompt, user_prompt, model, timeout_ns),
         BackendKind.Demo => demo_reply(raw_request),
@@ -1556,7 +1596,7 @@ pub fn call_backend(
 ) -> BackendReply needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32Bridge } {
     let chosen = resolve_backend(requested)
     match chosen {
-        BackendKind.Codex => call_codex("${system_prompt}\n\n${user_prompt}", model, timeout_ns),
+        BackendKind.Codex => call_codex("${system_prompt}\n\n${user_prompt}", model, false, timeout_ns),
         BackendKind.Claude => call_claude(system_prompt, user_prompt, model, timeout_ns),
         BackendKind.Agy => call_agy("${system_prompt}\n\n${user_prompt}", model, timeout_ns),
         BackendKind.Demo => demo_reply(raw_request),
