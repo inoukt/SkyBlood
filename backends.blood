@@ -537,18 +537,41 @@ fn codex_model_spec(model: str) -> str needs { std.sys.Env } {
     if configured.is_empty() { "gpt-6-luna:low:fast" } else { configured }
 }
 
+pub fn parse_codex_model_spec(spec: str) -> Option<(str, str, str)> {
+    let parts = spec.split(":")
+    if parts.is_empty() || parts.len() > 3u64 {
+        return .None
+    }
+    let slug = parts[0u64].trim()
+    if slug.is_empty() {
+        return .None
+    }
+    if parts.len() == 1u64 {
+        return .Some((slug, "", ""))
+    }
+    if parts.len() == 2u64 {
+        let p1 = parts[1u64].trim()
+        let p1_low = std.text.ascii_lower_str(p1)
+        if p1_low == "fast" || p1_low == "flex" || p1_low == "default" {
+            return .Some((slug, "", p1))
+        }
+        return .Some((slug, p1, ""))
+    }
+    .Some((slug, parts[1u64].trim(), parts[2u64].trim()))
+}
+
 fn call_codex(prompt: str, model: str, high_reasoning: bool, timeout_ns: u64) -> BackendReply needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
     let info = probe_codex()
     if !info.available { return codex_failure(info.note, 0u64) }
 
     let spec = codex_model_spec(model)
-    let parts = spec.split(":")
-    if parts.is_empty() || parts.len() > 3u64 || parts[0u64].trim().is_empty() {
-        return codex_failure("Invalid Codex model. Use model[:effort[:service-tier]].", 0u64)
+    let parsed_spec = match parse_codex_model_spec(spec) {
+        .Some(p) => p,
+        .None => return codex_failure("Invalid Codex model. Use model[:effort[:service-tier]].", 0u64),
     }
-    let slug = parts[0u64].trim()
-    let effort = if high_reasoning { "high" } else if parts.len() > 1u64 { parts[1u64].trim() } else { "" }
-    let tier = if parts.len() > 2u64 { parts[2u64].trim() } else { "" }
+    let slug = parsed_spec.0
+    let effort = if high_reasoning { "high" } else { parsed_spec.1 }
+    let tier = parsed_spec.2
 
     let start = std.perf.now_ns()
     try {

@@ -193,12 +193,11 @@ fn pop_claude_text_line(mut buf: str) -> Option<str> {
 }
 
 pub fn claude_stream_start(mut w: ClaudeWorker, system_prompt: str, user_prompt: str, model: str, timeout_ns: u64) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if w.stream_active || !ensure_claude_worker(mut w, model) { return false }
-    // system_prompt is passed through the supported CLI flag at warmup. Keep this
-    // argument for API parity with the other backends; caller text is deliberately
-    // not sent as a second system message.
-    let content = if system_prompt == build_system_prompt() { user_prompt.clone() } else { "$system_prompt\n\n$user_prompt" }
-    let payload = std.json.encode(content)
+    // Only reuse the warm worker (which was booted with build_system_prompt() and keeps
+    // desktop conversation history) for standard desktop planning turns; stateless custom
+    // system prompts (e.g. SVG art) should fall back to one-shot call_claude().
+    if w.stream_active || system_prompt != build_system_prompt() || !ensure_claude_worker(mut w, model) { return false }
+    let payload = std.json.encode(user_prompt)
     let msg = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":$payload}}\n"
     let old = std.mem.replace(mut w.child, .None)
     let child = match move old { .Some(c) => move c, .None => return false }
