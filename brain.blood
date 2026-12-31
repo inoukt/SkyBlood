@@ -422,11 +422,9 @@ pub fn research_app(mut s: Session, app_name: str) -> (bool, str) needs { std.sy
     if target.is_empty() {
         return (false, "Skipped learning (sensitive, transient, or unrecognized window).")
     }
-    let prompt = "[META-QUERY — reply with ONE concise plain-text hint only; resume command-only output on the next User request.] Give 2-3 generic Windows UI automation rules for \"$target\" (keyboard shortcuts, focus/selection quirks, or pitfalls). STRICT PRIVACY: generic UI mechanics ONLY — NEVER include personal names, emails, usernames, file paths, URLs, account numbers, or user data. Remember: in Windows apps, Esc cancels/discards edits — never say Esc commits. Max 260 chars, no markdown, no bullets."
-    let reply = call_backend_warm(
-        s.backend,
-        s.model,
-        mut s.agy_worker,
+    let prompt = "[META-QUERY — reply with structured plain-text lines only; resume command-only output on the next User request.] Teach me the most useful generic Windows UI automation knowledge for \"$target\". Output 1 `TIP: <summary <=220 chars>`, up to 3 `SKILL: <key shortcut or reliable UI workflow <=140 chars>`, and up to 2 `PITFALL: <common trap to avoid <=140 chars>`. STRICT PRIVACY: generic UI mechanics ONLY — NEVER include personal names, emails, usernames, file paths, URLs, account numbers, or user data. Remember: in Windows apps, Esc cancels/discards edits — never say Esc commits. No markdown."
+    let reply = session_reply(
+        mut s,
         "You are a concise Windows UI automation researcher.",
         prompt,
         target,
@@ -435,13 +433,42 @@ pub fn research_app(mut s: Session, app_name: str) -> (bool, str) needs { std.sy
     if !reply.ok {
         return (false, "Research failed: ${reply.error}")
     }
-    let clean = sanitize_learned_hint(target, reply.raw_text)
-    if clean.is_empty() {
+    let tip = ""
+    let saved_skills = 0u64
+    let saved_pitfalls = 0u64
+    let summary = ""
+    for raw_l in reply.raw_text.lines() {
+        let l = raw_l.trim()
+        let low = std.text.ascii_lower_str(l)
+        if low.starts_with("tip:") {
+            let v = sanitize_learned_hint(target, l[4u64..l.len()].trim())
+            if !v.is_empty() { tip = v }
+        } else if low.starts_with("skill:") {
+            let v = sanitize_learned_hint(target, l[6u64..l.len()].trim())
+            if !v.is_empty() && record_app_memory(target, v, false) {
+                saved_skills = saved_skills + 1u64
+                summary.push("  + skill: $v\n")
+            }
+        } else if low.starts_with("pitfall:") {
+            let v = sanitize_learned_hint(target, l[8u64..l.len()].trim())
+            if !v.is_empty() && record_app_memory(target, v, true) {
+                saved_pitfalls = saved_pitfalls + 1u64
+                summary.push("  ! pitfall: $v\n")
+            }
+        }
+    }
+    if tip.is_empty() {
+        tip = sanitize_learned_hint(target, reply.raw_text)
+    }
+    if tip.is_empty() && saved_skills == 0u64 && saved_pitfalls == 0u64 {
         return (false, "Research skipped (empty or contained sensitive/personal data).")
     }
-    add_or_update_hint(target, clean)
-    log_debug("AUTO-LEARN ($target, ${reply.elapsed_ms}ms)", clean)
-    (true, "Learned \"$target\" (${reply.elapsed_ms}ms): $clean")
+    if !tip.is_empty() {
+        add_or_update_hint(target, tip)
+    }
+    log_debug("AUTO-LEARN ($target, ${reply.elapsed_ms}ms, +$saved_skills skills, +$saved_pitfalls pitfalls)", "$tip\n$summary")
+    let out = "Learned \"$target\" (${reply.elapsed_ms}ms · ${format_tok_num(reply.total_tokens)} tok · +$saved_skills skills, +$saved_pitfalls pitfalls):\n  tip: $tip\n$summary"
+    (true, out.trim())
 }
 
 priv fn resolve_is_demo(b: BackendKind) -> bool {

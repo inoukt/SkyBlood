@@ -614,6 +614,14 @@ fn run_gui(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, use
                 } else if req == "/ghost off" {
                     let _ = win_ghost_set(false)
                     gui_append_log("Ghost Desktop OFF.\n\n")
+                } else if req == "/learn" || req.starts_with("/learn ") {
+                    let app = if req.len() > 7u64 { req[7u64..req.len()].trim() } else { "" }
+                    Win32Bridge.gui_set_busy(1i32)
+                    gui_set_status("Learning ${if app.is_empty() { "active app" } else { app }}...")
+                    let res = research_app(mut s, app)
+                    gui_append_log("${res.1}\n\n")
+                    Win32Bridge.gui_set_busy(0i32)
+                    gui_notify_done(if res.0 { 1i32 } else { 2i32 }, if res.0 { "✓ Learned app memory" } else { "Learn skipped/failed" })
                 } else if req == "/state" {
                     let aw = if s.target == ExecTarget.Native { win_active_window() } else { s.desktop.active_app.clone() }
                     gui_append_log("State · backend=${backend_name(s.backend)} -> ${backend_name(resolve_backend(s.backend))} · model=${if s.model.is_empty() { "default" } else { s.model }} · mode=${mode_str(s.mode)} · target=${target_str(s.target)} · active=\"$aw\" · tokens=${format_tok_num(s.session_tokens)}\n\n")
