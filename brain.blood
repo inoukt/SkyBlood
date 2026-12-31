@@ -1802,7 +1802,7 @@ priv fn run_turn_inner(
             || req_low_g.contains("in mspaint")
             || req_low_g.contains("dans paint")
             || req_low_g.contains("with paint")
-        if !aw_low_g.contains("paint") && !explicit_paint_g {
+        if !aw_low_g.contains("paint") && !explicit_paint_g && !win_ghost_active() {
             emit_gui(opts, "  ? [SAFETY-GUARD] Triage wanted MS Paint while active window is \"$triage_win\" — asking (10s, default: stay)\n")
             let pick_p = if opts.ask_user {
                 gui_choice_timeout(

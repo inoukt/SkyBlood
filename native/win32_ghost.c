@@ -1199,6 +1199,34 @@ static int ghost_call_rpc(GhostReqKind kind) {
 
 /* ---------- Live Floating Glass Ghost Portal (PiP Window on Main Desktop) ---------- */
 
+static void pip_ini_path(wchar_t *out, size_t cap) {
+    out[0] = L'\0';
+    DWORD n = GetModuleFileNameW(NULL, out, (DWORD)cap);
+    if (n == 0 || n >= cap) { out[0] = L'\0'; return; }
+    wchar_t *sl = wcsrchr(out, L'\\');
+    if (sl) sl[1] = L'\0';
+    wcscat_s(out, cap, L"skyblood-ghost.ini");
+}
+
+static void pip_save_prefs(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    wchar_t ini[MAX_PATH];
+    pip_ini_path(ini, MAX_PATH);
+    if (!ini[0]) return;
+    wchar_t buf[32];
+    if (!g_pip_collapsed) {
+        RECT r;
+        if (GetWindowRect(hwnd, &r) && (r.right - r.left) >= 240 && (r.bottom - r.top) >= 160) {
+            swprintf_s(buf, 32, L"%ld", (long)r.left);              WritePrivateProfileStringW(L"portal", L"x", buf, ini);
+            swprintf_s(buf, 32, L"%ld", (long)r.top);               WritePrivateProfileStringW(L"portal", L"y", buf, ini);
+            swprintf_s(buf, 32, L"%ld", (long)(r.right - r.left));  WritePrivateProfileStringW(L"portal", L"w", buf, ini);
+            swprintf_s(buf, 32, L"%ld", (long)(r.bottom - r.top));  WritePrivateProfileStringW(L"portal", L"h", buf, ini);
+        }
+    }
+    swprintf_s(buf, 32, L"%d", g_pip_size_idx);  WritePrivateProfileStringW(L"portal", L"size_idx", buf, ini);
+    swprintf_s(buf, 32, L"%d", g_pip_alpha_pct); WritePrivateProfileStringW(L"portal", L"alpha", buf, ini);
+}
+
 static void pip_apply_alpha(HWND hwnd) {
     if (!hwnd) return;
     if (g_pip_alpha_pct < 30) g_pip_alpha_pct = 30;
@@ -1560,7 +1588,12 @@ static LRESULT CALLBACK pip_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         EndPaint(hwnd, &ps);
         return 0;
     }
+    if (msg == WM_EXITSIZEMOVE) {
+        pip_save_prefs(hwnd);
+        return 0;
+    }
     if (msg == WM_CLOSE) {
+        pip_save_prefs(hwnd);
         KillTimer(hwnd, GHOST_TIMER_PIP);
         DestroyWindow(hwnd);
         g_pip_hwnd = NULL;
@@ -1573,8 +1606,15 @@ static LRESULT CALLBACK pip_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 static DWORD WINAPI pip_thread_proc(LPVOID unused) {
     (void)unused;
     g_pip_collapsed = 0;
-    g_pip_size_idx = 1;
-    g_pip_alpha_pct = 100;
+
+    wchar_t ini[MAX_PATH];
+    pip_ini_path(ini, MAX_PATH);
+    int saved_idx   = ini[0] ? (int)GetPrivateProfileIntW(L"portal", L"size_idx", 1, ini) : 1;
+    int saved_alpha = ini[0] ? (int)GetPrivateProfileIntW(L"portal", L"alpha", 100, ini) : 100;
+    if (saved_idx < 0 || saved_idx > 2) saved_idx = 1;
+    if (saved_alpha < 30 || saved_alpha > 100) saved_alpha = 100;
+    g_pip_size_idx = saved_idx;
+    g_pip_alpha_pct = saved_alpha;
 
     HINSTANCE hi = GetModuleHandleW(NULL);
     WNDCLASSEXW wc;
@@ -1588,9 +1628,22 @@ static DWORD WINAPI pip_thread_proc(LPVOID unused) {
 
     RECT wa;
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-    int init_w = 500, init_h = 332;
-    int px = wa.right - init_w - 18;
-    int py = wa.bottom - init_h - 96;
+    int init_w = ini[0] ? (int)GetPrivateProfileIntW(L"portal", L"w", 500, ini) : 500;
+    int init_h = ini[0] ? (int)GetPrivateProfileIntW(L"portal", L"h", 332, ini) : 332;
+    if (init_w < 240) init_w = 240;
+    if (init_h < 160) init_h = 160;
+    int max_w = (int)(wa.right - wa.left);
+    int max_h = (int)(wa.bottom - wa.top);
+    if (init_w > max_w) init_w = max_w;
+    if (init_h > max_h) init_h = max_h;
+    int def_x = (int)wa.right - init_w - 18;
+    int def_y = (int)wa.bottom - init_h - 96;
+    int px = ini[0] ? (int)GetPrivateProfileIntW(L"portal", L"x", def_x, ini) : def_x;
+    int py = ini[0] ? (int)GetPrivateProfileIntW(L"portal", L"y", def_y, ini) : def_y;
+    if (px < (int)wa.left) px = (int)wa.left;
+    if (py < (int)wa.top) py = (int)wa.top;
+    if (px + init_w > (int)wa.right) px = (int)wa.right - init_w;
+    if (py + init_h > (int)wa.bottom) py = (int)wa.bottom - init_h;
 
     g_pip_hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
