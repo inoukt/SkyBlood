@@ -917,6 +917,17 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
         print_out(format_memory_map(st))
         return 0u8
     }
+    if cmd == "workflows" {
+        if args.len() >= 2u64 && args[1u64] == "clear" {
+            let filt = if args.len() >= 3u64 { args[2u64] } else { "" }
+            let n = clear_local_workflows(filt)
+            print_out("Cleared $n local workflow(s).\n")
+            return 0u8
+        }
+        let st = load_hints()
+        print_out(format_local_workflows(st))
+        return 0u8
+    }
     if cmd == "learn" || cmd == "research" {
         let parsed = parse_flags_and_rest(args, 1u64)
         let app = std.text.join(parsed.4, " ")

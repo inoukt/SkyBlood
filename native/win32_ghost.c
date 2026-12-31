@@ -912,7 +912,7 @@ static void handle_ghost_rpc(void) {
                     ghost_wide_to_utf8(wt, g_rpc.str_out, (int)sizeof(g_rpc.str_out));
                 }
             }
-            if (!g_rpc.str_out[0]) strcpy(g_rpc.str_out, "Ghost Desktop (empty)");
+            if (!g_rpc.str_out[0]) snprintf(g_rpc.str_out, sizeof(g_rpc.str_out), "Ghost Desktop (empty)");
             break;
         }
         case GREQ_LIST_WINDOWS: {
@@ -926,7 +926,7 @@ static void handle_ghost_rpc(void) {
                 snprintf(g_rpc.str_out, sizeof(g_rpc.str_out), "  [Ghost] \"%s\" (%ldx%ld)\n",
                          u8, (long)(r.right - r.left), (long)(r.bottom - r.top));
             } else {
-                strcpy(g_rpc.str_out, "  (no open windows on Ghost Desktop)\n");
+                snprintf(g_rpc.str_out, sizeof(g_rpc.str_out), "  (no open windows on Ghost Desktop)\n");
             }
             break;
         }
@@ -934,7 +934,7 @@ static void handle_ghost_rpc(void) {
             g_ghost_elem_cnt = 0;
             HWND hw = ghost_pick_target();
             if (!hw) {
-                strcpy(g_rpc.str_out, "Window: \"Ghost Desktop (empty)\" rect=(0,0)-(1280,720) size=1280x720\nRuntime: ghost-desktop\nControls:\n  (open an app first, e.g. `open notepad` or `open paint`)\n");
+                snprintf(g_rpc.str_out, sizeof(g_rpc.str_out), "Window: \"Ghost Desktop (empty)\" rect=(0,0)-(1280,720) size=1280x720\nRuntime: ghost-desktop\nControls:\n  (open an app first, e.g. `open notepad` or `open paint`)\n");
                 break;
             }
             wchar_t wt[256] = {0};

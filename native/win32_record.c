@@ -197,11 +197,12 @@ static void handle_rec_key(int vk, int mods) {
 
     if (kname) {
         g_rec_in_typing = 0;
-        char combo[64] = "press ";
-        if (mods & 1) strcat(combo, "ctrl+");
-        if (mods & 2) strcat(combo, "alt+");
-        if (mods & 4) strcat(combo, "shift+");
-        strcat(combo, kname);
+        char combo[64];
+        snprintf(combo, sizeof(combo), "press %s%s%s%s",
+            (mods & 1) ? "ctrl+" : "",
+            (mods & 2) ? "alt+" : "",
+            (mods & 4) ? "shift+" : "",
+            kname);
         rec_push_step(combo);
         return;
     }

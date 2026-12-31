@@ -3824,6 +3824,7 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             KillTimer(hwnd, TIMER_DONE);
             KillTimer(hwnd, TIMER_CURSOR);
             KillTimer(hwnd, TIMER_HUD);
+            KillTimer(hwnd, TIMER_PREPARE);
             sb_cursor_destroy();
             sb_hud_destroy();
             UnregisterHotKey(hwnd, HOTKEY_SUMMON);
