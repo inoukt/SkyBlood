@@ -969,4 +969,41 @@ test "polite workflow normalization, memory map display, and single-count local_
     let dec_bom = try { std.json.decode<HintStore>(stripped)? } catch { _ => default_hint_store() }
     assert dec_bom.hints.len() == 1u64
     assert extract_app_key("Ghost Desktop (empty)") == ""
+
+    // Polite prefixes still hit fast pre-open.
+    match extract_safe_preopen("Please open notepad and type hello") {
+        .Some(p) => {
+            assert p.0 == "notepad"
+            assert p.1 == "type hello"
+        },
+        .None => assert false,
+    }
+
+    // Safe open + type workflows promote cleanly; privileged/sensitive ones are rejected.
+    let safe_wf: Vec<str> = Vec.new()
+    safe_wf.push("open \"notepad\"")
+    safe_wf.push("wait 150")
+    safe_wf.push("type \"WF_TEST_123\"")
+    let safe_pair = extract_local_workflow_steps(safe_wf.view_of())
+    assert safe_pair.0.len() == 3u64
+
+    let bad_wf: Vec<str> = Vec.new()
+    bad_wf.push("open \"Command Prompt\"")
+    let bad_pair = extract_local_workflow_steps(bad_wf.view_of())
+    assert bad_pair.0.is_empty()
+    assert evaluate_cmd(Cmd.OpenApp { name: "Command Prompt" }).risk == Risk.Confirm
+
+    // Read-only visual describe queries should not trigger false-positive compound goal-check.
+    assert check_goal_sufficiency(
+        "look at the paint canvas and describe what shape and color is drawn",
+        TaskProfile.VisualInspect,
+        "Untitled - Paint",
+        0u64, 0u64, 0u64, 0u64, false,
+    ) == ""
+    assert !check_goal_sufficiency(
+        "open notepad and type hello",
+        TaskProfile.FastStandard,
+        "Untitled - Notepad",
+        0u64, 0u64, 0u64, 0u64, false,
+    ).is_empty()
 }

@@ -152,7 +152,7 @@ pub fn warm_codex_worker(mut w: CodexWorker, model: str) -> bool needs { std.sys
     } else {
         std.sys.command(info.path)
     }
-    for arg in ["app-server", "--stdio", "-c", "approval_policy=\"never\"", "-c", "web_search=\"disabled\"", "-c", "mcp_servers={}"] {
+    for arg in ["app-server", "--stdio", "-c", "approval_policy=\"never\"", "-c", "web_search=\"disabled\"", "-c", "mcp_servers={}", "--disable", "computer_use", "--disable", "browser_use", "--disable", "apps", "--disable", "plugins", "--disable", "multi_agent", "--disable", "shell_tool"] {
         std.sys.arg(mut cmd, arg)
     }
     let opts = std.sys.SpawnOptions {
@@ -164,9 +164,9 @@ pub fn warm_codex_worker(mut w: CodexWorker, model: str) -> bool needs { std.sys
         detached: false,
     }
     let cli_desc = if !info.runner.is_empty() {
-        "${info.runner} ${info.path} app-server --stdio -c approval_policy=\"never\" -c web_search=\"disabled\" -c mcp_servers={}"
+        "${info.runner} ${info.path} app-server --stdio -c approval_policy=\"never\" -c web_search=\"disabled\" -c mcp_servers={} --disable computer_use --disable browser_use --disable apps --disable plugins --disable multi_agent --disable shell_tool"
     } else {
-        "${info.path} app-server --stdio -c approval_policy=\"never\" -c web_search=\"disabled\" -c mcp_servers={}"
+        "${info.path} app-server --stdio -c approval_policy=\"never\" -c web_search=\"disabled\" -c mcp_servers={} --disable computer_use --disable browser_use --disable apps --disable plugins --disable multi_agent --disable shell_tool"
     }
     gui_append_log("  \u{00B7} [CLI] $cli_desc\n")
     let spawned = try { std.sys.spawn_io(cmd, opts)? } catch { _ => return false }

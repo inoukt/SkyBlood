@@ -76,7 +76,8 @@ pub fn planner_stats(s: Session) -> str {
     let out = "Session performance · ${s.local_runs} local turns\n"
     for row in s.performance {
         let avg = if row.calls > 0u64 { row.elapsed / row.calls } else { 0u64 }
-        let rate = if row.wall > 0u64 { row.steps * 1000u64 / row.wall } else { 0u64 }
+        let rate10 = if row.wall > 0u64 { row.steps * 10_000u64 / row.wall } else { 0u64 }
+        let rate = "${rate10 / 10u64}.${rate10 % 10u64}"
         out.push("  ${backend_name(row.kind)} · startup ${row.startup}ms · ${row.calls} calls, ${row.errors} errors · avg ${avg}ms · ${row.tokens} tokens (${row.cached} cached)\n")
         out.push("    ${row.completed}/${row.turns} completed · ${row.recoveries} recoveries · last first action ${row.first}ms · ${row.wall}ms total · $rate steps/s\n")
     }

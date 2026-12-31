@@ -614,6 +614,23 @@ fn run_gui(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, use
                 } else if req == "/ghost off" {
                     let _ = win_ghost_set(false)
                     gui_append_log("Ghost Desktop OFF.\n\n")
+                } else if req.starts_with("/vision ") || req == "/vision" {
+                    let arg = if req.len() > 8u64 { std.text.ascii_lower_str(req[8u64..req.len()].trim()) } else { "" }
+                    if arg == "on" || arg == "always" || arg == "2" {
+                        s.vision_mode = 2i64
+                        save_prefs(s)
+                        gui_append_log("Vision mode: ON (always attach screenshot).\n\n")
+                    } else if arg == "auto" || arg == "1" {
+                        s.vision_mode = 1i64
+                        save_prefs(s)
+                        gui_append_log("Vision mode: Auto (attach on visual/sparse UI).\n\n")
+                    } else if arg == "off" || arg == "0" {
+                        s.vision_mode = 0i64
+                        save_prefs(s)
+                        gui_append_log("Vision mode: OFF (0 vision tokens).\n\n")
+                    } else {
+                        gui_append_log("Vision mode is ${if s.vision_mode == 2i64 { "ON" } else if s.vision_mode == 1i64 { "Auto" } else { "OFF" }}. Use: /vision on|auto|off\n\n")
+                    }
                 } else if req == "/learn" || req.starts_with("/learn ") {
                     let app = if req.len() > 7u64 { req[7u64..req.len()].trim() } else { "" }
                     Win32Bridge.gui_set_busy(1i32)
@@ -842,6 +859,23 @@ fn run_chat(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, us
             } else {
                 print_out("Use: /nologin on or /nologin off\n")
             }
+        } else if line.starts_with("/vision ") || line == "/vision" {
+            let arg = if line.len() > 8u64 { std.text.ascii_lower_str(line[8u64..line.len()].trim()) } else { "" }
+            if arg == "on" || arg == "always" || arg == "2" {
+                s.vision_mode = 2i64
+                save_prefs(s)
+                print_out("Vision mode: ON (always attach screenshot).\n")
+            } else if arg == "auto" || arg == "1" {
+                s.vision_mode = 1i64
+                save_prefs(s)
+                print_out("Vision mode: Auto (attach on visual/sparse UI).\n")
+            } else if arg == "off" || arg == "0" {
+                s.vision_mode = 0i64
+                save_prefs(s)
+                print_out("Vision mode: OFF (0 vision tokens).\n")
+            } else {
+                print_out("Vision mode is ${if s.vision_mode == 2i64 { "ON" } else if s.vision_mode == 1i64 { "Auto" } else { "OFF" }}. Use: /vision on|auto|off\n")
+            }
         } else if line.starts_with("/native ") {
             let arg = std.text.ascii_lower_str(line[8u64..line.len()].trim())
             if arg == "on" || arg == "true" || arg == "1" {
@@ -855,6 +889,8 @@ fn run_chat(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, us
             } else {
                 print_out("Use: /native on or /native off\n")
             }
+        } else if line.starts_with("/") {
+            print_out("Unknown command '$line'. Type /help to see all commands.\n")
         } else {
             let show_guard = s.target == ExecTarget.Native && s.mode != Mode.DryRun
             if show_guard { Win32Bridge.cli_guard_start() }

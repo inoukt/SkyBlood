@@ -579,6 +579,22 @@ pub fn instant_match(input: str) -> Option<Cmd> {
         || low.contains(",")
         || low.contains(";")
     if !has_compound_sep {
+        if low.starts_with("scroll ") {
+            let parts = split_verb(low[7u64..low.len()].trim())
+            let amount = parse_i64_or(parts.1, 0i64)
+            if amount >= 1i64 && amount <= 50i64 {
+                match parse_scroll_dir(parts.0) {
+                    .Some(dir) => return .Some(Cmd.Scroll { dir: dir, amount: amount }),
+                    .None => {},
+                }
+            }
+        }
+        if low == "scroll to top" || low == "scroll to the top" || low == "go to top of page" {
+            return .Some(Cmd.Press { combo: "ctrl+home" })
+        }
+        if low == "scroll to bottom" || low == "scroll to the bottom" || low == "go to bottom of page" {
+            return .Some(Cmd.Press { combo: "ctrl+end" })
+        }
         if low == "scroll down" || low == "page down" || low == "scroll down a bit" || low == "go down" || low == "descends" || low == "descendre" {
             return .Some(Cmd.Scroll { dir: ScrollDir.Down, amount: 5i64 })
         }
@@ -724,6 +740,19 @@ pub fn instant_match(input: str) -> Option<Cmd> {
 pub fn extract_safe_preopen(input: str) -> Option<(str, str)> {
     let raw = input.trim()
     let low = std.text.ascii_lower_str(raw)
+    // Strip common polite lead-ins so "please open notepad and ..." still hits fast pre-open.
+    let changed = true
+    while changed {
+        changed = false
+        for pol in ["please ", "pls ", "can you ", "could you ", "would you ", "hey ", "svp ", "s'il te plait ", "s'il vous plait ", "peux-tu ", "pourrais-tu "] {
+            if low.starts_with(pol) {
+                raw = raw[pol.len()..raw.len()].trim()
+                low = std.text.ascii_lower_str(raw)
+                changed = true
+                break
+            }
+        }
+    }
     let prefix_len = if low.starts_with("open ") {
         5u64
     } else if low.starts_with("ouvre ") {

@@ -671,7 +671,7 @@ static int resolve_ghost_app_cmd(const wchar_t *name, wchar_t *out, size_t cap) 
         wcscpy_s(out, cap, L"calc.exe");
     } else if (_wcsicmp(name, L"wordpad") == 0) {
         wcscpy_s(out, cap, L"write.exe");
-    } else if (_wcsicmp(name, L"cmd") == 0 || _wcsicmp(name, L"terminal") == 0) {
+    } else if (_wcsicmp(name, L"cmd") == 0 || _wcsicmp(name, L"cmd.exe") == 0 || _wcsicmp(name, L"command prompt") == 0 || _wcsicmp(name, L"terminal") == 0) {
         wcscpy_s(out, cap, L"cmd.exe");
     } else if (_wcsicmp(name, L"explorer") == 0 || _wcsicmp(name, L"files") == 0) {
         wcscpy_s(out, cap, L"explorer.exe");

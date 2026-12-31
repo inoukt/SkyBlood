@@ -735,7 +735,15 @@ priv fn execute_cmds_batch(
             s.first_command_ms = (std.perf.now_ns() - s.turn_started_ns) / 1_000_000u64 + 1u64
         }
         let step_t0 = std.perf.now_ns()
+        let is_win_change = match cmd {
+            Cmd.OpenApp { .. } => true,
+            Cmd.FocusWindow { .. } => true,
+            _ => false,
+        }
         let status = apply_cmd_target(mut s.desktop, cmd, s.mode, s.target, verdict, approved)
+        if status == ExecStatus.Executed && s.target == ExecTarget.Native && is_win_change {
+            let _ = win_ui_snapshot()
+        }
         let step_ms = (std.perf.now_ns() - step_t0) / 1_000_000u64
         let lbl_hint = if !elem_label.is_empty() && !formatted.contains("\"") { " (\"$elem_label\")" } else { "" }
         let ms_hint = if step_ms > 0u64 && s.target == ExecTarget.Native { " · ${step_ms}ms" } else { "" }
@@ -1626,12 +1634,26 @@ priv fn run_turn_inner(
         && !opts.persist_followup
     {
         let tw_wf = win_active_window()
-        if !tw_wf.is_empty() && !is_sensitive_window_title(tw_wf) {
+        if !is_sensitive_window_title(tw_wf) {
             let wf_store = take_prepared_hints(mut s)
-            let has_wf = has_promoted_workflow_for(wf_store.clone(), tw_wf, request)
+            let wf_lookup_win = tw_wf.clone()
+            let has_wf = if !wf_lookup_win.is_empty() {
+                has_promoted_workflow_for(wf_store.clone(), wf_lookup_win, request)
+            } else { false }
+            if !has_wf {
+                match extract_safe_preopen(request) {
+                    .Some(pair) => {
+                        if has_promoted_workflow_for(wf_store.clone(), pair.0, request) {
+                            wf_lookup_win = pair.0
+                            has_wf = true
+                        }
+                    },
+                    .None => {},
+                }
+            }
             if has_wf {
                 let snap_wf = win_ui_snapshot()
-                match find_ready_local_workflow(wf_store, tw_wf, snap_wf, request) {
+                match find_ready_local_workflow(wf_store, wf_lookup_win, snap_wf, request) {
                     .Some(wf_cmds) => {
                         emit_gui(opts, "  \u{00B7} [MODEL] local / workflow (0 tok)\n")
                         emit_gui(opts, "  * [LOCAL-WORKFLOW] Replaying promoted workflow (0 tok, pre-checks passed)\n")
@@ -1663,7 +1685,7 @@ priv fn run_turn_inner(
                             push_history(mut s, rec_wf)
                             return rec_wf
                         }
-                        demote_local_workflow(tw_wf, request)
+                        demote_local_workflow(wf_lookup_win, request)
                         emit_gui(opts, "  * [LOCAL-WORKFLOW] Replay failed — demoted workflow to require 3 fresh clean runs.\n")
                         if any_ran {
                             let wf_notes: Vec<str> = Vec.new()
@@ -2411,7 +2433,7 @@ priv fn run_turn_inner(
                     } else if is_followup {
                         "Added new detail layer live on Paint canvas"
                     } else {
-                        "Drew 2-layer artwork live in Paint (base + Vision detail & shading layer)"
+                        "Drew artwork live in Paint"
                     }
                     if rc == 0i32 {
                         emit_gui(opts, "  [OK] [SAFE] done \"$done_msg\"\n")

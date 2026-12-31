@@ -236,7 +236,7 @@ pub fn evaluate_cmd(cmd: Cmd) -> Verdict {
                 return Verdict { risk: Risk.Deny, reason: "dangerous script, installer, or URI handler blocked" }
             }
             if low == "wt" || low == "wt.exe" || low == "pwsh" || low == "pwsh.exe"
-                || low.contains("powershell") || low.contains("cmd") || low.contains("terminal")
+                || low.contains("powershell") || low.contains("cmd") || low.contains("command prompt") || low.contains("terminal")
                 || low.contains("regedit") || low.contains("diskmgmt") || low.contains("wscript")
                 || low.contains("cscript") || low.contains("mshta") || low.contains("gpedit")
                 || low.contains("taskkill") || low.contains("shutdown") || low.contains("schtasks") {
