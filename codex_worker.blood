@@ -15,6 +15,7 @@ pub struct CodexWorker {
     pub output: str,
     pub line_buf: str,
     pub thread_id: str,
+    pub last_item_id: str,
     pub request_id: u64,
     pub in_tok: u64,
     pub out_tok: u64,
@@ -39,6 +40,7 @@ pub fn new_codex_worker() -> CodexWorker {
         output: "",
         line_buf: "",
         thread_id: "",
+        last_item_id: "",
         request_id: 1u64,
         in_tok: 0u64,
         out_tok: 0u64,
@@ -233,6 +235,7 @@ pub fn codex_stream_start(mut w: CodexWorker, sys: str, prompt: str, model: str,
     w.deadline = w.t0 + w.timeout_ns
     w.output = ""
     w.line_buf = ""
+    w.last_item_id = ""
     w.in_tok = 0u64
     w.out_tok = 0u64
     w.cache_tok = 0u64
@@ -243,16 +246,25 @@ pub fn codex_stream_start(mut w: CodexWorker, sys: str, prompt: str, model: str,
     true
 }
 
-fn codex_event_text(line: str) -> Option<str> {
+fn codex_event_delta(line: str) -> Option<(str, str)> {
     let bytes = std.bytes.of_str(line)
     try {
         let root = std.json.Cursor.new(bytes.view_of())
         if root.str_or("method", "")? == "item/agentMessage/delta" {
-            let delta = root.field("params")?.str_or("delta", "")?
-            if !delta.is_empty() { return .Some(delta) }
+            let params = root.field("params")?
+            let delta = params.str_or("delta", "")?
+            let item_id = params.str_or("itemId", "")?
+            if !delta.is_empty() { return .Some((item_id, delta)) }
         }
         .None
     } catch { _ => .None }
+}
+
+fn codex_event_text(line: str) -> Option<str> {
+    match codex_event_delta(line) {
+        .Some(p) => .Some(p.1),
+        .None => .None,
+    }
 }
 
 fn codex_completed_item_text(line: str) -> Option<str> {
@@ -367,25 +379,44 @@ pub fn codex_stream_next(mut w: CodexWorker, wait_ns: u64) -> StreamPoll needs {
         match codex_pop_line(mut w.pending) {
             .Some(line) => {
                 if line.trim().is_empty() { continue }
-                match codex_event_text(line) {
-                    .Some(delta) => {
+                match codex_event_delta(line) {
+                    .Some(ev) => {
+                        let item_id = ev.0
+                        let delta = ev.1
+                        if !item_id.is_empty() && !w.last_item_id.is_empty() && item_id != w.last_item_id {
+                            if !w.output.is_empty() && !w.output.ends_with("\n") {
+                                w.output.push("\n")
+                                w.line_buf.push("\n")
+                            }
+                        }
+                        if !item_id.is_empty() { w.last_item_id = item_id }
                         w.output.push(delta)
                         w.line_buf.push(delta)
-                        match pop_str_line(mut w.line_buf) { .Some(s) => return StreamPoll.Line { text: s }, .None => {} }
+                        match pop_str_line(mut w.line_buf) {
+                            .Some(s) => {
+                                w.deadline = std.perf.now_ns() + w.timeout_ns
+                                return StreamPoll.Line { text: s }
+                            },
+                            .None => {},
+                        }
                         continue
                     },
                     .None => {},
                 }
-                if w.output.is_empty() {
-                    match codex_completed_item_text(line) {
-                        .Some(txt) => {
+                match codex_completed_item_text(line) {
+                    .Some(txt) => {
+                        if w.output.is_empty() {
                             w.output.push(txt)
                             w.line_buf.push(txt)
                             match pop_str_line(mut w.line_buf) { .Some(s) => return StreamPoll.Line { text: s }, .None => {} }
-                            continue
-                        },
-                        .None => {},
-                    }
+                        } else if !w.output.ends_with("\n") {
+                            w.output.push("\n")
+                            w.line_buf.push("\n")
+                            match pop_str_line(mut w.line_buf) { .Some(s) => return StreamPoll.Line { text: s }, .None => {} }
+                        }
+                        continue
+                    },
+                    .None => {},
                 }
                 match parse_codex_token_usage(line) {
                     .Some(u) => {

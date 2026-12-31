@@ -430,6 +430,8 @@ pub fn research_app(mut s: Session, app_name: str) -> (bool, str) needs { std.sy
         target,
         s.timeout_ns,
     )
+    record_provider_call(mut s, reply)
+    s.session_tokens = s.session_tokens + reply.total_tokens
     if !reply.ok {
         return (false, "Research failed: ${reply.error}")
     }
