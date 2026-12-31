@@ -13,6 +13,8 @@
 
 extern int32_t sb_win_esc_down(void);
 extern int32_t sb_win_soft_stop(void);
+extern int32_t sb_win_ghost_active(void);
+extern void    sb_ghost_set_status(const wchar_t *text, int state);
 extern int32_t sb_gui_check_pause(void);
 extern int32_t sb_win_click(int32_t x, int32_t y, int32_t button, int32_t count);
 extern int32_t sb_win_drag(int32_t x1, int32_t y1, int32_t x2, int32_t y2, int32_t steps);
@@ -225,6 +227,12 @@ typedef struct {
     uint8_t r, g, b;
 } SvgColor;
 
+typedef struct {
+    int tool; /* 1 = Brushes, 2 = Fill, 3 = Pencil */
+    int size;
+    SvgColor color;
+} SvgPaintState;
+
 static int hex_val(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
@@ -350,11 +358,20 @@ static int map_y(const SvgMap *m, double y) {
     return v;
 }
 
-static void select_paint_tool(const char *name, int *cur_tool, int want_id) {
-    if (*cur_tool == want_id) return;
+static void select_paint_tool(const char *name, SvgPaintState *paint, int want_id) {
+    if (paint->tool == want_id) return;
     sb_win_click_label((const uint8_t *)name, (uint64_t)strlen(name));
     Sleep(35);
-    *cur_tool = want_id;
+    paint->tool = want_id;
+    paint->color.valid = 0;
+}
+
+static void select_paint_color(SvgPaintState *paint, SvgColor color) {
+    if (paint->color.valid && paint->color.r == color.r &&
+        paint->color.g == color.g && paint->color.b == color.b) return;
+
+    color.valid = sb_win_click_nearest_swatch(color.r, color.g, color.b) == 0;
+    paint->color = color;
 }
 
 static HWND g_svg_target_hwnd = NULL;
@@ -362,6 +379,7 @@ static DWORD g_svg_target_pid = 0;
 
 static int svg_aborted(void) {
     if (sb_win_esc_down()) return 1;
+    if (sb_win_ghost_active()) return 0;
     if (!g_svg_target_hwnd || !IsWindow(g_svg_target_hwnd)) return 1;
     HWND fg = GetForegroundWindow();
     if (!fg) return 1;
@@ -387,23 +405,23 @@ static void send_ctrl_vk(WORD vk, int repeat) {
     }
 }
 
-static void select_paint_size(const char *px_label, int *cur_size, int want_sz) {
+static void select_paint_size(const char *px_label, SvgPaintState *paint, int want_sz) {
     (void)px_label;
-    if (*cur_size == want_sz || svg_aborted()) return;
+    if (paint->size == want_sz || svg_aborted()) return;
     /* Classic Paint: Ctrl+Num- (with scan code) resets to 1px; Ctrl+Num+ steps 2->3px, 4->5px, 8->8px. */
     send_ctrl_vk(VK_SUBTRACT, 8);
     int ups = (want_sz >= 8) ? 8 : ((want_sz >= 5) ? 4 : ((want_sz >= 3) ? 2 : 0));
     if (ups > 0) send_ctrl_vk(VK_ADD, ups);
-    *cur_size = want_sz;
+    paint->size = want_sz;
 }
 
-static void select_stroke_tool(double stroke_w, int *cur_tool, int *cur_size) {
+static void select_stroke_tool(double stroke_w, SvgPaintState *paint) {
     if (stroke_w > 0.0 && stroke_w <= 2.2) {
-        select_paint_tool("Pencil", cur_tool, 3);
+        select_paint_tool("Pencil", paint, 3);
     } else {
-        select_paint_tool("Brushes", cur_tool, 1);
-        if (stroke_w >= 6.5) select_paint_size("8px", cur_size, 8);
-        else select_paint_size("3px", cur_size, 3);
+        select_paint_tool("Brushes", paint, 1);
+        if (stroke_w >= 6.5) select_paint_size("8px", paint, 8);
+        else select_paint_size("3px", paint, 3);
     }
 }
 
@@ -437,7 +455,7 @@ static int fast_hline_brush(int x1, int x2, int y) {
 
 /* Clipped zig-zag Brush scanline fill for ANY convex or concave polygon.
    100% immune to background horizon lines (never splits across hills/mountains) and never leaks! */
-static void fill_poly_scanlines(const int *xs, const int *ys, int npts, SvgColor fill_c, int *cur_tool, int *cur_size) {
+static void fill_poly_scanlines(const int *xs, const int *ys, int npts, SvgColor fill_c, SvgPaintState *paint) {
     if (npts < 3 || !fill_c.valid) return;
     int min_x = xs[0], max_x = xs[0], min_y = ys[0], max_y = ys[0];
     for (int i = 1; i < npts; i++) {
@@ -450,11 +468,11 @@ static void fill_poly_scanlines(const int *xs, const int *ys, int npts, SvgColor
     int bh = max_y - min_y;
     if (bw < 3 || bh < 3) return;
 
-    select_paint_tool("Brushes", cur_tool, 1);
+    select_paint_tool("Brushes", paint, 1);
     int use_big = (bw >= 18 && bh >= 16);
-    if (use_big) select_paint_size("8px", cur_size, 8);
-    else select_paint_size("3px", cur_size, 3);
-    sb_win_click_nearest_swatch(fill_c.r, fill_c.g, fill_c.b);
+    if (use_big) select_paint_size("8px", paint, 8);
+    else select_paint_size("3px", paint, 3);
+    select_paint_color(paint, fill_c);
 
     int dy = use_big ? 5 : 2;
     int inset = use_big ? 3 : 1;
@@ -618,7 +636,7 @@ static void draw_svg_text(
     int anchor, /* 0=start, 1=middle, 2=end */
     const char *text,
     SvgColor col,
-    int *cur_tool, int *cur_size
+    SvgPaintState *paint
 ) {
     if (!text || !text[0] || !col.valid) return;
     /* Decode UTF-8 stream into compact glyph codes (cap at 28 visible glyphs for speed). */
@@ -655,8 +673,8 @@ static void draw_svg_text(
     if (anchor == 1) bx -= total_w * 0.5;
     else if (anchor == 2) bx -= total_w;
 
-    select_stroke_tool((px_h >= 34.0) ? 6.0 : 2.5, cur_tool, cur_size);
-    sb_win_click_nearest_swatch(col.r, col.g, col.b);
+    select_stroke_tool((px_h >= 34.0) ? 6.0 : 2.5, paint);
+    select_paint_color(paint, col);
 
     int cw = m->cr - m->cl, ch = m->cb - m->ct;
     int lt_pad = (cw >= 120 && ch >= 120) ? 4 : 2;
@@ -694,7 +712,7 @@ static void draw_svg_text(
     }
 }
 
-static void draw_svg_path_d(const SvgMap *m, const char *d, SvgColor fill_c, SvgColor stroke_c, double stroke_w, int *cur_tool, int *cur_size) {
+static void draw_svg_path_d(const SvgMap *m, const char *d, SvgColor fill_c, SvgColor stroke_c, double stroke_w, SvgPaintState *paint) {
     int xs[256], ys[256];
     int npts = 0;
     double cx = 0.0, cy = 0.0, sx = 0.0, sy = 0.0;
@@ -717,12 +735,12 @@ static void draw_svg_path_d(const SvgMap *m, const char *d, SvgColor fill_c, Svg
         if (uc == 'M') {
             if (npts >= 2) {
                 if (closed && fill_c.valid && npts >= 3) {
-                    fill_poly_scanlines(xs, ys, npts, fill_c, cur_tool, cur_size);
+                    fill_poly_scanlines(xs, ys, npts, fill_c, paint);
                 }
                 SvgColor col = stroke_c.valid ? stroke_c : fill_c;
                 if (col.valid) {
-                    select_stroke_tool(stroke_w, cur_tool, cur_size);
-                    sb_win_click_nearest_swatch(col.r, col.g, col.b);
+                    select_stroke_tool(stroke_w, paint);
+                    select_paint_color(paint, col);
                     emit_path_points(xs, ys, npts, closed);
                 }
                 npts = 0; closed = 0;
@@ -783,16 +801,16 @@ static void draw_svg_path_d(const SvgMap *m, const char *d, SvgColor fill_c, Svg
     if (npts >= 2) {
         if (closed && fill_c.valid && npts >= 3) {
             /* Clipped zig-zag Brush scanlines: 100% solid over ANY horizon/background, zero leaks! */
-            fill_poly_scanlines(xs, ys, npts, fill_c, cur_tool, cur_size);
+            fill_poly_scanlines(xs, ys, npts, fill_c, paint);
             SvgColor edge_col = stroke_c.valid ? stroke_c : fill_c;
-            select_stroke_tool(stroke_c.valid ? stroke_w : 3.0, cur_tool, cur_size);
-            sb_win_click_nearest_swatch(edge_col.r, edge_col.g, edge_col.b);
+            select_stroke_tool(stroke_c.valid ? stroke_w : 3.0, paint);
+            select_paint_color(paint, edge_col);
             emit_path_points(xs, ys, npts, 1);
         } else {
             SvgColor outline_col = stroke_c.valid ? stroke_c : fill_c;
             if (outline_col.valid) {
-                select_stroke_tool(stroke_w, cur_tool, cur_size);
-                sb_win_click_nearest_swatch(outline_col.r, outline_col.g, outline_col.b);
+                select_stroke_tool(stroke_w, paint);
+                select_paint_color(paint, outline_col);
                 emit_path_points(xs, ys, npts, closed);
             }
         }
@@ -889,22 +907,32 @@ int32_t sb_win_draw_svg_ex(const uint8_t *svg_ptr, uint64_t svg_len, int32_t cl,
 
     sb_win_ensure_focused_pub();
     Sleep(40);
-    g_svg_target_hwnd = GetForegroundWindow();
-    g_svg_target_pid = 0;
-    if (g_svg_target_hwnd) GetWindowThreadProcessId(g_svg_target_hwnd, &g_svg_target_pid);
-    if (!g_svg_target_hwnd || g_svg_target_pid == 0) { free(svg); return -5; }
-    int cur_tool = 0; /* 1=Brushes, 2=Fill, 3=Pencil */
-    int cur_size = 0; /* 3 or 8 px */
+    if (!sb_win_ghost_active()) {
+        g_svg_target_hwnd = GetForegroundWindow();
+        g_svg_target_pid = 0;
+        if (g_svg_target_hwnd) GetWindowThreadProcessId(g_svg_target_hwnd, &g_svg_target_pid);
+        if (!g_svg_target_hwnd || g_svg_target_pid == 0) { free(svg); return -5; }
+    } else {
+        g_svg_target_hwnd = NULL;
+        g_svg_target_pid = 0;
+    }
+    SvgPaintState paint = {0};
     int in_defs = 0;
     int drawn = 0;
 
     const char *p = svg;
     while (*p && drawn < 120) {
+        if (sb_win_ghost_active()) {
+            wchar_t st[96];
+            swprintf_s(st, 96, L"Drawing SVG in Paint (shape %d)...", drawn + 1);
+            sb_ghost_set_status(st, 2);
+        }
         if (svg_aborted()) { free(svg); return -99; }
         if (sb_win_soft_stop()) { free(svg); return -99; }
         int prc = sb_gui_check_pause();
         if (prc < 0) { free(svg); return -99; }
         if (prc > 0) {
+            paint.color.valid = 0;
             sb_win_ensure_focused_pub();
             Sleep(45);
         }
@@ -941,21 +969,21 @@ int32_t sb_win_draw_svg_ex(const uint8_t *svg_ptr, uint64_t svg_len, int32_t cl,
                 /* Never wipe an existing painting with a full-canvas background wash during continue/additive mode! */
                 if (additive) continue;
                 /* Full-canvas background wash via instant 1-click Fill with color */
-                select_paint_tool("Fill with color", &cur_tool, 2);
-                sb_win_click_nearest_swatch(fill_c.r, fill_c.g, fill_c.b);
+                select_paint_tool("Fill with color", &paint, 2);
+                select_paint_color(&paint, fill_c);
                 sb_win_click((x1 + x2) / 2, (y1 + y2) / 2, 0, 1);
             } else {
                 int rxs[4] = { x1, x2, x2, x1 };
                 int rys[4] = { y1, y1, y2, y2 };
                 if (fill_c.valid) {
-                    fill_poly_scanlines(rxs, rys, 4, fill_c, &cur_tool, &cur_size);
+                    fill_poly_scanlines(rxs, rys, 4, fill_c, &paint);
                 }
                 SvgColor ec = stroke_c.valid ? stroke_c : fill_c;
                 if (ec.valid) {
                     char pb[128];
                     int n = snprintf(pb, sizeof(pb), "%d %d %d %d %d %d %d %d", x1, y1, x2, y1, x2, y2, x1, y2);
-                    select_stroke_tool(stroke_c.valid ? stroke_w : 3.0, &cur_tool, &cur_size);
-                    sb_win_click_nearest_swatch(ec.r, ec.g, ec.b);
+                    select_stroke_tool(stroke_c.valid ? stroke_w : 3.0, &paint);
+                    select_paint_color(&paint, ec);
                     sb_win_poly_str((const uint8_t *)pb, (uint64_t)n);
                 }
             }
@@ -971,22 +999,22 @@ int32_t sb_win_draw_svg_ex(const uint8_t *svg_ptr, uint64_t svg_len, int32_t cl,
             if (pr < 2) pr = 2;
             if (fill_c.valid) {
                 if (pr <= 4) {
-                    select_paint_tool("Brushes", &cur_tool, 1);
-                    select_paint_size((pr >= 3) ? "8px" : "3px", &cur_size, (pr >= 3) ? 8 : 3);
-                    sb_win_click_nearest_swatch(fill_c.r, fill_c.g, fill_c.b);
+                    select_paint_tool("Brushes", &paint, 1);
+                    select_paint_size((pr >= 3) ? "8px" : "3px", &paint, (pr >= 3) ? 8 : 3);
+                    select_paint_color(&paint, fill_c);
                     sb_win_click(px, py, 0, 1);
                 } else {
                     int exs[28], eys[28];
                     build_ellipse_poly(px, py, pr, pr, exs, eys, 28);
-                    fill_poly_scanlines(exs, eys, 28, fill_c, &cur_tool, &cur_size);
+                    fill_poly_scanlines(exs, eys, 28, fill_c, &paint);
                     SvgColor ec = stroke_c.valid ? stroke_c : fill_c;
-                    select_stroke_tool(stroke_c.valid ? stroke_w : 3.0, &cur_tool, &cur_size);
-                    sb_win_click_nearest_swatch(ec.r, ec.g, ec.b);
+                    select_stroke_tool(stroke_c.valid ? stroke_w : 3.0, &paint);
+                    select_paint_color(&paint, ec);
                     sb_win_arc(px, py, pr, pr, 0, 360);
                 }
             } else if (stroke_c.valid) {
-                select_stroke_tool(stroke_w, &cur_tool, &cur_size);
-                sb_win_click_nearest_swatch(stroke_c.r, stroke_c.g, stroke_c.b);
+                select_stroke_tool(stroke_w, &paint);
+                select_paint_color(&paint, stroke_c);
                 if (pr <= 3) sb_win_click(px, py, 0, 1);
                 else sb_win_arc(px, py, pr, pr, 0, 360);
             }
@@ -1004,14 +1032,14 @@ int32_t sb_win_draw_svg_ex(const uint8_t *svg_ptr, uint64_t svg_len, int32_t cl,
             if (fill_c.valid) {
                 int exs[28], eys[28];
                 build_ellipse_poly(px, py, prx, pry, exs, eys, 28);
-                fill_poly_scanlines(exs, eys, 28, fill_c, &cur_tool, &cur_size);
+                fill_poly_scanlines(exs, eys, 28, fill_c, &paint);
                 SvgColor ec = stroke_c.valid ? stroke_c : fill_c;
-                select_stroke_tool(stroke_c.valid ? stroke_w : 3.0, &cur_tool, &cur_size);
-                sb_win_click_nearest_swatch(ec.r, ec.g, ec.b);
+                select_stroke_tool(stroke_c.valid ? stroke_w : 3.0, &paint);
+                select_paint_color(&paint, ec);
                 sb_win_arc(px, py, prx, pry, 0, 360);
             } else if (stroke_c.valid) {
-                select_stroke_tool(stroke_w, &cur_tool, &cur_size);
-                sb_win_click_nearest_swatch(stroke_c.r, stroke_c.g, stroke_c.b);
+                select_stroke_tool(stroke_w, &paint);
+                select_paint_color(&paint, stroke_c);
                 sb_win_arc(px, py, prx, pry, 0, 360);
             }
             drawn++;
@@ -1023,8 +1051,8 @@ int32_t sb_win_draw_svg_ex(const uint8_t *svg_ptr, uint64_t svg_len, int32_t cl,
             double y2 = extract_attr(lt, tlen, "y2", sy2, sizeof(sy2)) ? strtod(sy2, NULL) : 0.0;
             SvgColor oc = stroke_c.valid ? stroke_c : fill_c;
             if (oc.valid) {
-                select_stroke_tool(stroke_w, &cur_tool, &cur_size);
-                sb_win_click_nearest_swatch(oc.r, oc.g, oc.b);
+                select_stroke_tool(stroke_w, &paint);
+                select_paint_color(&paint, oc);
                 sb_win_drag(map_x(&map, x1), map_y(&map, y1), map_x(&map, x2), map_y(&map, y2), 10);
                 drawn++;
             }
@@ -1044,16 +1072,16 @@ int32_t sb_win_draw_svg_ex(const uint8_t *svg_ptr, uint64_t svg_len, int32_t cl,
                 }
                 if (npts >= 2) {
                     if (is_poly && fill_c.valid && npts >= 3) {
-                        fill_poly_scanlines(xs, ys, npts, fill_c, &cur_tool, &cur_size);
+                        fill_poly_scanlines(xs, ys, npts, fill_c, &paint);
                         SvgColor ec = stroke_c.valid ? stroke_c : fill_c;
-                        select_stroke_tool(stroke_c.valid ? stroke_w : 3.0, &cur_tool, &cur_size);
-                        sb_win_click_nearest_swatch(ec.r, ec.g, ec.b);
+                        select_stroke_tool(stroke_c.valid ? stroke_w : 3.0, &paint);
+                        select_paint_color(&paint, ec);
                         emit_path_points(xs, ys, npts, 1);
                     } else {
                         SvgColor oc = stroke_c.valid ? stroke_c : fill_c;
                         if (oc.valid) {
-                            select_stroke_tool(stroke_w, &cur_tool, &cur_size);
-                            sb_win_click_nearest_swatch(oc.r, oc.g, oc.b);
+                            select_stroke_tool(stroke_w, &paint);
+                            select_paint_color(&paint, oc);
                             emit_path_points(xs, ys, npts, is_poly);
                         }
                     }
@@ -1063,7 +1091,7 @@ int32_t sb_win_draw_svg_ex(const uint8_t *svg_ptr, uint64_t svg_len, int32_t cl,
         } else if (_strnicmp(lt, "<path", 5) == 0 && (isspace((unsigned char)lt[5]) || lt[5] == '>')) {
             char d[1024];
             if (extract_attr(lt, tlen, "d", d, sizeof(d))) {
-                draw_svg_path_d(&map, d, fill_c, stroke_c, stroke_w, &cur_tool, &cur_size);
+                draw_svg_path_d(&map, d, fill_c, stroke_c, stroke_w, &paint);
                 drawn++;
             }
         } else if (_strnicmp(lt, "<text", 5) == 0 && (isspace((unsigned char)lt[5]) || lt[5] == '>')) {
@@ -1091,7 +1119,7 @@ int32_t sb_win_draw_svg_ex(const uint8_t *svg_ptr, uint64_t svg_len, int32_t cl,
                 p = end_gt ? (end_gt + 1) : close;
                 SvgColor tc = fill_c.valid ? fill_c : stroke_c;
                 if (tc.valid && n > 0) {
-                    draw_svg_text(&map, tx, ty, fs, anchor, txt, tc, &cur_tool, &cur_size);
+                    draw_svg_text(&map, tx, ty, fs, anchor, txt, tc, &paint);
                     drawn++;
                 }
             }

@@ -3747,7 +3747,10 @@ static LRESULT CALLBACK SkyBloodWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 sb_cursor_set_active(0, 0);
                 if (!sb_cursor_tick(0, 0)) KillTimer(hwnd, TIMER_CURSOR);
                 sb_hud_set_active(0);
-                if (sb_win_ghost_active()) sb_ghost_set_status(L"", 0);
+                if (sb_win_ghost_active()) {
+                    if (g_done_msg[0]) sb_ghost_set_status(g_done_msg, (g_done_state == 2) ? 3 : 0);
+                    else sb_ghost_set_status(L"", 0);
+                }
             }
             if (g_mini_mode) {
                 resize_mini_capsule((now_busy || g_voice_on || g_done_state != 0) ? 1 : 0);
