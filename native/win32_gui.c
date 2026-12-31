@@ -452,9 +452,12 @@ static void get_friendly_model_name(wchar_t *out, size_t cap) {
         wcsncpy_s(out, cap, pretty, _TRUNCATE);
         return;
     }
-    if (ml && mi >= 0 && mi < mc && ml[mi].short_label && ml[mi].short_label[0]) {
-        wcsncpy_s(out, cap, ml[mi].short_label, _TRUNCATE);
-        return;
+    if (ml && mi >= 0 && mi < mc) {
+        const wchar_t *best = (ml[mi].label && ml[mi].label[0]) ? ml[mi].label : ml[mi].short_label;
+        if (best && best[0]) {
+            wcsncpy_s(out, cap, best, _TRUNCATE);
+            return;
+        }
     }
     wcsncpy_s(out, cap, kBackends[b % 5], _TRUNCATE);
 }

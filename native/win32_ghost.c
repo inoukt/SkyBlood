@@ -133,14 +133,14 @@ typedef struct {
     uint8_t r, g, b;
     int32_t rx, ry;
 } GhostSwatch;
-static GhostSwatch g_ghost_swatches[48];
+static GhostSwatch g_ghost_swatches[128];
 static int         g_ghost_swatch_cnt = 0;
 static HWND        g_ghost_swatch_hwnd = NULL;
 static int         g_ghost_swatch_w = 0;
 static int         g_ghost_swatch_h = 0;
 
 static void ghost_scan_ribbon_swatches(HWND hw, int sw, int sh) {
-    if (g_ghost_swatch_hwnd == hw && g_ghost_swatch_w == sw && g_ghost_swatch_h == sh && g_ghost_swatch_cnt >= 8) {
+    if (g_ghost_swatch_hwnd == hw && g_ghost_swatch_w == sw && g_ghost_swatch_h == sh && g_ghost_swatch_cnt >= 12) {
         return;
     }
     g_ghost_swatch_cnt = 0;
@@ -167,27 +167,31 @@ static void ghost_scan_ribbon_swatches(HWND hw, int sw, int sh) {
         BOOL ok = PrintWindow(hw, dc, PW_RENDERFULLCONTENT);
         if (!ok) ok = PrintWindow(hw, dc, 0);
         if (ok) {
-            int y_min = 48;
-            int y_max = (sh < 165) ? (sh - 8) : 155;
-            int x_min = (sw * 52) / 100;
-            int x_max = sw - 12;
-            for (int y = y_min; y <= y_max && g_ghost_swatch_cnt < 48; y += 4) {
-                for (int x = x_min; x <= x_max && g_ghost_swatch_cnt < 48; x += 4) {
+            /* Scan the Paint Colors palette area (to the right of Color 1 / Color 2 boxes) */
+            int y_min = 56;
+            int y_max = (sh < 140) ? (sh - 8) : 132;
+            int x_min = (sw * 64) / 100;
+            int x_max = (sw * 90) / 100;
+            if (x_max > sw - 10) x_max = sw - 10;
+            for (int y = y_min; y <= y_max && g_ghost_swatch_cnt < 128; y += 3) {
+                for (int x = x_min; x <= x_max && g_ghost_swatch_cnt < 128; x += 3) {
                     uint32_t c0 = bits[y * sw + x];
                     int r0 = (int)((c0 >> 16) & 0xFF);
                     int g0 = (int)((c0 >> 8)  & 0xFF);
                     int b0 = (int)(c0 & 0xFF);
-                    /* Skip off-white / light-gray Paint ribbon chrome (keep pure white >=252 and true colors/grays) */
-                    if (r0 >= 235 && r0 <= 250 && g0 >= 235 && g0 <= 250 && b0 >= 235 && b0 <= 250) continue;
+                    int mx = r0; if (g0 > mx) mx = g0; if (b0 > mx) mx = b0;
+                    int mn = r0; if (g0 < mn) mn = g0; if (b0 < mn) mn = b0;
+                    /* Skip light ribbon chrome / borders / empty slots (keep pure white >=252 and true grays <=205) */
+                    if ((mx - mn) < 10 && mx > 205 && mx < 252) continue;
                     /* Require a uniform 9x9 solid swatch patch */
                     int uniform = 1;
-                    static const int offs[4][2] = { {-3,-3}, {3,-3}, {-3,3}, {3,3} };
+                    static const int offs[4][2] = { {-4,-4}, {4,-4}, {-4,4}, {4,4} };
                     for (int k = 0; k < 4; k++) {
                         uint32_t ck = bits[(y + offs[k][1]) * sw + (x + offs[k][0])];
                         int rk = (int)((ck >> 16) & 0xFF);
                         int gk = (int)((ck >> 8)  & 0xFF);
                         int bk = (int)(ck & 0xFF);
-                        if (abs(rk - r0) > 4 || abs(gk - g0) > 4 || abs(bk - b0) > 4) { uniform = 0; break; }
+                        if (abs(rk - r0) > 3 || abs(gk - g0) > 3 || abs(bk - b0) > 3) { uniform = 0; break; }
                     }
                     if (!uniform) continue;
                     /* Deduplicate nearby pixels belonging to the same swatch tile */
