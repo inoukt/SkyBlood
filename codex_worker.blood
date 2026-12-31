@@ -388,9 +388,8 @@ pub fn codex_stream_next(mut w: CodexWorker, wait_ns: u64) -> StreamPoll needs {
     }
     if n == 0u64 && !timed {
         if w.pending.len() > 0u64 {
+            child.abort()
             w.pending.push_byte(10u8)
-            let prev_eof = std.mem.replace(mut w.child, .Some(move child))
-            match move prev_eof { .Some(old) => old.abort(), .None => {} }
             return codex_stream_next(mut w, 0u64)
         }
         child.abort()

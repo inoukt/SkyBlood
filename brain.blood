@@ -2636,11 +2636,13 @@ priv fn run_turn_inner(
                 session_reply(mut s, sys, prompt_text, request, s.timeout_ns)
             }
             if !r.ok
+                && env_or_empty("SKYBLOOD_NO_FALLBACK") != "1"
                 && Win32Bridge.esc_down() == 0i32
                 && Win32Bridge.soft_stop() == 0i32
                 && (resolve_backend(s.backend) != BackendKind.Agy || (s.model != DEFAULT_AGY_MODEL && !s.model.is_empty()))
                 && probe_agy().available
             {
+                record_provider_call(mut s, r)
                 let fb = call_agy_fast_fallback(mut s, sys, prompt_text, request, r.error, opts)
                 last_backend = "agy/$DEFAULT_AGY_MODEL"
                 if !fb.ok { Win32Bridge.gui_set_cursor_state(3i32) }

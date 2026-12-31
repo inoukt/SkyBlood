@@ -236,12 +236,16 @@ pub fn probe_claude() -> BackendInfo needs { std.sys.Env, std.sys.Fs } {
 pub fn probe_agy() -> BackendInfo needs { std.sys.Env, std.sys.Fs } {
     let override_bin = env_or_empty("SKYBLOOD_AGY_BIN")
     if !override_bin.is_empty() && fs_exists(override_bin) {
-        return BackendInfo {
-            kind: BackendKind.Agy,
-            available: true,
-            path: override_bin,
-            runner: "",
-            note: "override via SKYBLOOD_AGY_BIN",
+        let low = std.text.ascii_lower_str(override_bin)
+        let runner = if low.ends_with(".js") { find_node() } else { "" }
+        if !low.ends_with(".js") || !runner.is_empty() {
+            return BackendInfo {
+                kind: BackendKind.Agy,
+                available: true,
+                path: override_bin,
+                runner: runner,
+                note: "override via SKYBLOOD_AGY_BIN",
+            }
         }
     }
     let local = env_or_empty("LOCALAPPDATA")
@@ -963,7 +967,13 @@ fn ensure_agy_worker(mut w: AgyWorker, model: str) -> bool needs { std.sys.Env, 
         return true
     }
     stop_agy_worker(mut w)
-    let cmd = std.sys.command(info.path)
+    let cmd = if info.runner.is_empty() {
+        std.sys.command(info.path)
+    } else {
+        let c = std.sys.command(info.runner)
+        std.sys.arg(mut c, info.path)
+        c
+    }
     std.sys.arg(mut cmd, "--disable-slash-commands")
     std.sys.arg(mut cmd, "--sandbox")
     std.sys.arg(mut cmd, "--add-dir")
@@ -1244,12 +1254,8 @@ pub fn agy_stream_next(mut w: AgyWorker, wait_ns: u64) -> StreamPoll needs { std
         // Some CLI builds flush their final NDJSON event without a trailing
         // newline. Give the parser one last chance to consume that record.
         if read_err.is_empty() && got == 0u64 && w.pending.len() > 0u64 {
+            child.abort()
             w.pending.push_byte(10u8)
-            let prev = std.mem.replace(mut w.child, .Some(move child))
-            match move prev {
-                .Some(old_c) => old_c.abort(),
-                .None => {},
-            }
             return agy_stream_next(mut w, 0u64)
         }
         child.abort()
@@ -1337,6 +1343,7 @@ pub fn call_agy_warm(
     let reply_opt: Option<(bool, str)> = .None
     let reply_usage = (0u64, 0u64, 0u64, 0u64)
     let read_err = ""
+    let eof_seen = false
     while true {
         match pop_next_line(mut w.pending) {
             .Some(line) => {
@@ -1380,7 +1387,8 @@ pub fn call_agy_warm(
             continue
         }
         if got == 0u64 {
-            if w.pending.len() > 0u64 {
+            if !eof_seen && w.pending.len() > 0u64 {
+                eof_seen = true
                 w.pending.push_byte(10u8)
                 continue
             }
@@ -1393,12 +1401,18 @@ pub fn call_agy_warm(
     let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
     match move reply_opt {
         .Some(res) => {
-            let prev = std.mem.replace(mut w.child, .Some(move child))
-            match move prev {
-                .Some(old_c) => old_c.abort(),
-                .None => {},
+            if eof_seen {
+                child.abort()
+                w.pending.clear()
+                w.turns = 0u64
+            } else {
+                let prev = std.mem.replace(mut w.child, .Some(move child))
+                match move prev {
+                    .Some(old_c) => old_c.abort(),
+                    .None => {},
+                }
+                w.turns = w.turns + 1u64
             }
-            w.turns = w.turns + 1u64
             if res.0 {
                 BackendReply {
                     kind: BackendKind.Agy,

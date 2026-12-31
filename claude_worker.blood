@@ -307,9 +307,8 @@ pub fn claude_stream_next(mut w: ClaudeWorker, wait_ns: u64) -> StreamPoll needs
     }
     if !read_error.is_empty() || (!timeout_slice && got == 0u64) {
         if read_error.is_empty() && got == 0u64 && w.pending.len() > 0u64 {
+            child.abort()
             w.pending.push_byte(10u8)
-            let prev_eof = std.mem.replace(mut w.child, .Some(move child))
-            match move prev_eof { .Some(old_c) => old_c.abort(), .None => {} }
             return claude_stream_next(mut w, 0u64)
         }
         child.abort()
