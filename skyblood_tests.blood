@@ -1073,3 +1073,64 @@ test "polite workflow normalization, memory map display, and single-count local_
     assert find_ready_local_workflow(p_store.clone(), "Notepad", "", "open notepad and type rm -rf /").is_none()
     assert find_ready_local_workflow(p_store.clone(), "Notepad", "", "open notepad and type my password is 123").is_none()
 }
+
+test "web engine commands, url normalization, domain key, and safety gating" {
+    // Parsing & formatting all 7 Web Engine commands (+ web select alias)
+    let c_goto = parse_line("web goto \"https://example.com\"")?
+    assert c_goto is .Some(Cmd.WebGoto { url: "https://example.com" })
+    assert format_cmd(Cmd.WebGoto { url: "https://example.com" }) == "web goto \"https://example.com\""
+
+    let c_click = parse_line("web click @e3")?
+    assert c_click is .Some(Cmd.WebClick { ref_id: 3i64 })
+    assert format_cmd(Cmd.WebClick { ref_id: 3i64 }) == "web click @e3"
+    assert parse_line("web click #4")? is .Some(Cmd.WebClick { ref_id: 4i64 })
+    assert parse_line("web click 5")? is .Some(Cmd.WebClick { ref_id: 5i64 })
+
+    let c_fill = parse_line("web fill @e2 \"Alice\"")?
+    assert c_fill is .Some(Cmd.WebFill { ref_id: 2i64, value: "Alice" })
+    assert format_cmd(Cmd.WebFill { ref_id: 2i64, value: "Alice" }) == "web fill @e2 \"Alice\""
+
+    let c_sel = parse_line("web select @e4 \"QC\"")?
+    assert c_sel is .Some(Cmd.WebFill { ref_id: 4i64, value: "QC" })
+
+    let c_find = parse_line("web find \"Pricing\"")?
+    assert c_find is .Some(Cmd.WebFind { query: "Pricing" })
+    assert format_cmd(Cmd.WebFind { query: "Pricing" }) == "web find \"Pricing\""
+
+    let c_read = parse_line("web read table")?
+    assert c_read is .Some(Cmd.WebRead { mode: "table" })
+    assert format_cmd(Cmd.WebRead { mode: "table" }) == "web read table"
+    assert format_cmd(Cmd.WebRead { mode: "" }) == "web read"
+
+    let c_tabs = parse_line("web tabs")?
+    assert c_tabs is .Some(Cmd.WebTab { action: "list" })
+    assert format_cmd(Cmd.WebTab { action: "" }) == "web tabs"
+    assert format_cmd(Cmd.WebTab { action: "new" }) == "web tab \"new\""
+
+    let c_fetch = parse_line("web fetch \"https://example.com\"")?
+    assert c_fetch is .Some(Cmd.WebFetch { url: "https://example.com" })
+    assert format_cmd(Cmd.WebFetch { url: "https://example.com" }) == "web fetch \"https://example.com\""
+
+    // URL normalization helper
+    assert normalize_web_url_or_search("https://example.com/a") == "https://example.com/a"
+    assert normalize_web_url_or_search("excalidraw.com") == "https://excalidraw.com"
+    assert normalize_web_url_or_search("desmos.com/calculator") == "https://desmos.com/calculator"
+    assert normalize_web_url_or_search("blood language") == "https://duckduckgo.com/?q=blood+language"
+
+    // Domain key extraction
+    assert extract_domain_key("https://www.excalidraw.com/board?x=1") == "excalidraw.com"
+    assert extract_domain_key("file:///C:/temp/smoke.html") == "local-html"
+
+    // Safety gating
+    assert evaluate_cmd(Cmd.WebGoto { url: "javascript:alert(1)" }).risk == Risk.Deny
+    assert evaluate_cmd(Cmd.WebGoto { url: "data:text/html,<script>" }).risk == Risk.Deny
+    assert evaluate_cmd(Cmd.WebFetch { url: "file:///C:/Windows/win.ini" }).risk == Risk.Deny
+    assert evaluate_cmd(Cmd.WebGoto { url: "file:///C:/temp/smoke.html" }).risk == Risk.Safe
+    assert evaluate_cmd(Cmd.WebGoto { url: "https://www.paypal.com/checkout" }).risk == Risk.Confirm
+    assert evaluate_cmd(Cmd.WebFill { ref_id: 1i64, value: "rm -rf /" }).risk == Risk.Deny
+    assert evaluate_cmd(Cmd.WebFill { ref_id: 1i64, value: "my password is 123" }).risk == Risk.Confirm
+    assert evaluate_cmd(Cmd.WebGoto { url: "https://example.com" }).risk == Risk.Safe
+    assert evaluate_cmd(Cmd.WebClick { ref_id: 3i64 }).risk == Risk.Safe
+    assert evaluate_cmd(Cmd.WebFill { ref_id: 2i64, value: "Alice" }).risk == Risk.Safe
+    assert evaluate_cmd_with_label(Cmd.WebClick { ref_id: 9i64 }, "Delete Account").risk == Risk.Confirm
+}

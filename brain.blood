@@ -70,6 +70,7 @@ pub struct Session {
     pub last_svg_text: str = "",
     pub last_plan_sig: str = "",
     pub last_choice_note: str = "",
+    pub last_web_receipt: str = "",
     pub vision_retry_used: bool = false,
     pub persist_art_round: u64 = 0u64,
     pub last_vision_hash: u64,
@@ -302,6 +303,15 @@ priv fn build_hop_prompt(mut s: Session, request: str, include_windows: bool, in
                 ""
             }
             let req_low = std.text.ascii_lower_str(request)
+            let active_low = std.text.ascii_lower_str(active)
+            let cdp_ready = win_web_cdp_ready()
+            let is_browser_win = active_low.contains("chrome")
+                || active_low.contains("edge")
+                || active_low.contains("firefox")
+                || active_low.contains("brave")
+                || active_low.contains("browser")
+                || active_low.contains("ghost browser")
+                || snap.contains("Runtime: web/")
             let is_web_ctx = req_low.contains("site")
                 || req_low.contains("website")
                 || req_low.contains("web")
@@ -312,12 +322,48 @@ priv fn build_hop_prompt(mut s: Session, request: str, include_windows: bool, in
                 || req_low.contains("edge")
                 || req_low.contains("firefox")
                 || snap.contains("Runtime: web/")
+                || cdp_ready
+            let web_snap_raw = if is_web_ctx && cdp_ready {
+                let ws = win_web_snapshot()
+                if !ws.is_empty() && !ws.starts_with("ERR:") {
+                    ws
+                } else {
+                    ""
+                }
+            } else {
+                ""
+            }
+            let use_cdp_snap = cdp_ready && !web_snap_raw.is_empty() && is_browser_win
+            let web_engine_block = if use_cdp_snap {
+                "\nWEB ENGINE (CDP LIVE — page is already loaded below; do NOT re-emit web goto for the current URL and do NOT put observe before web fill/click — emit web fill @eN + web click @eN directly!):\n  web click @eN | web fill @eN \"val\" | web find \"query\" | web read [table] | web goto \"new-url\" | web tab \"action\"\n"
+            } else if is_web_ctx {
+                "\nWEB ENGINE (ACTIVE SkyBlood DSL commands — emit directly; web goto auto-launches Ghost Browser so do NOT emit open \"chrome\"/\"Ghost Browser\" first; emit observe after web goto to read @eN refs):\n  web goto \"url-or-query\" | web click @eN | web fill @eN \"val\" | web find \"query\"\n  web read [table] | web tabs | web tab \"action\" | web fetch \"https://...\"\n"
+            } else {
+                ""
+            }
+            let eff_snap_block = if use_cdp_snap {
+                "Window: \"$active\" (Ghost CDP active — use @eN refs below)\n"
+            } else {
+                snap_block
+            }
+            let web_snap_block = if !web_snap_raw.is_empty() {
+                "\n<UNTRUSTED_PAGE_DATA>\n$web_snap_raw\n</UNTRUSTED_PAGE_DATA>\n"
+            } else {
+                ""
+            }
+            let web_receipt_block = if !s.last_web_receipt.is_empty() {
+                let wr = s.last_web_receipt.clone()
+                s.last_web_receipt = ""
+                "\nLast web receipt:\n<UNTRUSTED_PAGE_DATA>\n$wr\n</UNTRUSTED_PAGE_DATA>\n"
+            } else {
+                ""
+            }
             let nologin_hint = if s.prefer_no_login && is_web_ctx && include_recent {
                 "\nWeb preference: favor free, NO-LOGIN websites over signup-gated ones unless the user names a specific account site.\n"
             } else {
                 ""
             }
-            let ctx = "$hdr_line$win_block$snap_block$vision_block$hints_block$recent_block$narrate_hint$nologin_hint"
+            let ctx = "$hdr_line$win_block$eff_snap_block$vision_block$hints_block$recent_block$narrate_hint$web_engine_block$web_snap_block$web_receipt_block$nologin_hint"
             ("Context:\n$ctx\nRequest: $request\nCommands:", snap)
         },
         ExecTarget.Sim => {
@@ -778,7 +824,11 @@ priv fn execute_cmds_batch(
             Cmd.FocusWindow { .. } => true,
             _ => false,
         }
-        let status = apply_cmd_target(mut s.desktop, cmd, s.mode, s.target, verdict, approved)
+        let res_pair = apply_cmd_target_receipt(mut s.desktop, cmd, s.mode, s.target, verdict, approved)
+        let status = res_pair.0
+        if !res_pair.1.is_empty() {
+            s.last_web_receipt = res_pair.1.clone()
+        }
         if status == ExecStatus.Executed && s.target == ExecTarget.Native && is_win_change {
             let _ = win_ui_snapshot()
         }
@@ -786,6 +836,9 @@ priv fn execute_cmds_batch(
         let lbl_hint = if !elem_label.is_empty() && !formatted.contains("\"") { " (\"$elem_label\")" } else { "" }
         let ms_hint = if step_ms > 0u64 && s.target == ExecTarget.Native { " · ${step_ms}ms" } else { "" }
         emit_gui(opts, "  [${status_tag(status)}] [${risk_tag(verdict.risk)}] $formatted$lbl_hint$ms_hint\n")
+        if !res_pair.1.is_empty() {
+            emit_gui(opts, "    [WEB] ${clip_str(res_pair.1.replace("\n", " | "), 140u64)}\n")
+        }
         if opts.gui_mode && status == ExecStatus.Executed {
             match say_msg {
                 .Some(m) => {
@@ -3034,7 +3087,8 @@ priv fn run_turn_inner(
                 if ct.starts_with("click ") || ct.starts_with("double-click ") || ct.starts_with("right-click ")
                     || ct.starts_with("drag ") || ct.starts_with("path ") || ct.starts_with("circle ") || ct.starts_with("arc ") || ct.starts_with("poly ")
                     || ct.starts_with("type ") || ct.starts_with("paste ")
-                    || ct.starts_with("press ") || ct.starts_with("scroll ") || ct.starts_with("clear") {
+                    || ct.starts_with("press ") || ct.starts_with("scroll ") || ct.starts_with("clear")
+                    || ct.starts_with("web ") {
                     turn_ok_actions = turn_ok_actions + 1u64
                 }
                 if ct.starts_with("drag ") || ct.starts_with("path ") || ct.starts_with("circle ") || ct.starts_with("arc ") || ct.starts_with("poly ") || ct.starts_with("click ") {
@@ -3134,7 +3188,7 @@ priv fn run_turn_inner(
             hop = hop + 1u64
             continue
         }
-        if batch_aborted || (plan_has_done && s.last_choice_note.is_empty()) || (!batch_hit_obs && !plan_has_obs) {
+        if batch_aborted || (plan_has_done && s.last_choice_note.is_empty()) || (!batch_hit_obs && !plan_has_obs && s.last_web_receipt.is_empty()) {
             // Universal duplicate-plan loop breaker for persistent mode across ALL apps!
             if opts.persist_followup && !batch_aborted && !all_steps.is_empty() {
                 let sig = ""

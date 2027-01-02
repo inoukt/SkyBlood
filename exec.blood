@@ -139,6 +139,17 @@ fn exec_sim_cmd(mut d: DesktopState, cmd: Cmd) -> ExecStatus {
             d.active_app = title.clone()
         },
         Cmd.WindowAction { .. } => {},
+        Cmd.WebGoto { url } => {
+            d.active_app = url.clone()
+        },
+        Cmd.WebClick { .. } => {},
+        Cmd.WebFill { value, .. } => {
+            d.typed_log.push(value.clone())
+        },
+        Cmd.WebFind { .. } => {},
+        Cmd.WebRead { .. } => {},
+        Cmd.WebTab { .. } => {},
+        Cmd.WebFetch { .. } => {},
         Cmd.Observe { .. } => {},
         Cmd.AskHuman { .. } => {},
         Cmd.AskChoice { .. } => {},
@@ -151,7 +162,52 @@ fn exec_sim_cmd(mut d: DesktopState, cmd: Cmd) -> ExecStatus {
     ExecStatus.Executed
 }
 
+fn exec_web_native(mut d: DesktopState, cmd: Cmd) -> (ExecStatus, str) needs { Win32Bridge } {
+    if Win32Bridge.esc_down() != 0i32 {
+        d.actions_blocked = d.actions_blocked + 1u64
+        return (ExecStatus.StoppedEsc, "")
+    }
+    let out = match cmd {
+        Cmd.WebGoto { url } => {
+            d.active_app = url.clone()
+            win_web_goto(url)
+        },
+        Cmd.WebClick { ref_id } => win_web_click(ref_id),
+        Cmd.WebFill { ref_id, value } => {
+            d.typed_log.push(value.clone())
+            win_web_fill(ref_id, value)
+        },
+        Cmd.WebFind { query } => win_web_find(query),
+        Cmd.WebRead { mode } => win_web_read(mode),
+        Cmd.WebTab { action } => win_web_tabs(action),
+        Cmd.WebFetch { url } => win_web_fetch(url),
+        _ => "ERR: not a web command",
+    }
+    if out.trim().is_empty() || out.starts_with("ERR:") {
+        d.actions_blocked = d.actions_blocked + 1u64
+        return (ExecStatus.Failed, out)
+    }
+    d.actions_run = d.actions_run + 1u64
+    (ExecStatus.Executed, out)
+}
+
+fn is_web_cmd(cmd: Cmd) -> bool {
+    match cmd {
+        Cmd.WebGoto { .. } => true,
+        Cmd.WebClick { .. } => true,
+        Cmd.WebFill { .. } => true,
+        Cmd.WebFind { .. } => true,
+        Cmd.WebRead { .. } => true,
+        Cmd.WebTab { .. } => true,
+        Cmd.WebFetch { .. } => true,
+        _ => false,
+    }
+}
+
 fn exec_native_cmd(mut d: DesktopState, cmd: Cmd) -> ExecStatus needs { Win32Bridge } {
+    if is_web_cmd(cmd) {
+        return exec_web_native(mut d, cmd).0
+    }
     if Win32Bridge.esc_down() != 0i32 {
         d.actions_blocked = d.actions_blocked + 1u64
         return ExecStatus.StoppedEsc
@@ -278,6 +334,13 @@ fn exec_native_cmd(mut d: DesktopState, cmd: Cmd) -> ExecStatus needs { Win32Bri
             win_focus_window(title)
         },
         Cmd.WindowAction { action } => win_window_action(action),
+        Cmd.WebGoto { .. } => -1i32,
+        Cmd.WebClick { .. } => -1i32,
+        Cmd.WebFill { .. } => -1i32,
+        Cmd.WebFind { .. } => -1i32,
+        Cmd.WebRead { .. } => -1i32,
+        Cmd.WebTab { .. } => -1i32,
+        Cmd.WebFetch { .. } => -1i32,
         Cmd.Observe { .. } => {
             Win32Bridge.wait_settle(900i32)
         },
@@ -331,23 +394,40 @@ pub fn apply_cmd_target(
     verdict: Verdict,
     approved: bool,
 ) -> ExecStatus needs { Win32Bridge } {
+    apply_cmd_target_receipt(mut d, cmd, mode, target, verdict, approved).0
+}
+
+pub fn apply_cmd_target_receipt(
+    mut d: DesktopState,
+    cmd: Cmd,
+    mode: Mode,
+    target: ExecTarget,
+    verdict: Verdict,
+    approved: bool,
+) -> (ExecStatus, str) needs { Win32Bridge } {
     match verdict.risk {
         Risk.Deny => {
             d.actions_blocked = d.actions_blocked + 1u64
-            return ExecStatus.Denied
+            return (ExecStatus.Denied, "")
         },
         _ => {},
     }
     match mode {
-        Mode.DryRun => return ExecStatus.DryRun,
+        Mode.DryRun => return (ExecStatus.DryRun, ""),
         _ => {},
     }
     if verdict.risk == Risk.Confirm && !approved {
         d.actions_blocked = d.actions_blocked + 1u64
-        return ExecStatus.SkippedByUser
+        return (ExecStatus.SkippedByUser, "")
     }
     match target {
-        ExecTarget.Sim => apply_cmd(mut d, cmd, mode, verdict, approved),
-        ExecTarget.Native => exec_native_cmd(mut d, cmd),
+        ExecTarget.Sim => (apply_cmd(mut d, cmd, mode, verdict, approved), ""),
+        ExecTarget.Native => {
+            if is_web_cmd(cmd) {
+                exec_web_native(mut d, cmd)
+            } else {
+                (exec_native_cmd(mut d, cmd), "")
+            }
+        },
     }
 }

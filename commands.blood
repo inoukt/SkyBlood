@@ -32,6 +32,13 @@ pub enum Cmd {
     OpenApp { name: str },
     FocusWindow { title: str },
     WindowAction { action: str },
+    WebGoto { url: str },
+    WebClick { ref_id: i64 },
+    WebFill { ref_id: i64, value: str },
+    WebFind { query: str },
+    WebRead { mode: str },
+    WebTab { action: str },
+    WebFetch { url: str },
     Observe { reason: str },
     AskHuman { reason: str },
     AskChoice { question: str, opt_a: str, opt_b: str },
@@ -99,6 +106,13 @@ pub fn format_cmd(cmd: Cmd) -> str {
         Cmd.OpenApp { name } => "open \"$name\"",
         Cmd.FocusWindow { title } => "focus \"$title\"",
         Cmd.WindowAction { action } => "window $action",
+        Cmd.WebGoto { url } => "web goto \"$url\"",
+        Cmd.WebClick { ref_id } => "web click @e$ref_id",
+        Cmd.WebFill { ref_id, value } => "web fill @e$ref_id \"$value\"",
+        Cmd.WebFind { query } => "web find \"$query\"",
+        Cmd.WebRead { mode } => if mode.is_empty() { "web read" } else { "web read $mode" },
+        Cmd.WebTab { action } => if action.is_empty() { "web tabs" } else { "web tab \"$action\"" },
+        Cmd.WebFetch { url } => "web fetch \"$url\"",
         Cmd.Observe { reason } => if reason.is_empty() { "observe" } else { "observe \"$reason\"" },
         Cmd.AskHuman { reason } => if reason.is_empty() { "ask-human" } else { "ask-human \"$reason\"" },
         Cmd.AskChoice { question, opt_a, opt_b } => "ask-choice \"$question\" \"$opt_a\" \"$opt_b\"",
@@ -202,6 +216,42 @@ fn parse_elem_id(rest: str) -> Option<i64> {
     } catch {
         _ => .None,
     }
+}
+
+fn parse_web_ref_id(tok: str) -> Option<i64> {
+    let t = tok.trim()
+    let num_s = if t.starts_with("@e") || t.starts_with("@E") {
+        t[2u64..t.len()].trim()
+    } else if t.starts_with("#") {
+        t[1u64..t.len()].trim()
+    } else {
+        t
+    }
+    if num_s.is_empty() {
+        return .None
+    }
+    try {
+        let id = std.num.parse_i64(num_s)?
+        if id >= 1i64 && id <= 9999i64 { .Some(id) } else { .None }
+    } catch {
+        _ => .None,
+    }
+}
+
+pub fn normalize_web_url_or_search(raw: str) -> str {
+    let s = unquote(raw).trim()
+    if s.is_empty() {
+        return ""
+    }
+    let low = std.text.ascii_lower_str(s)
+    if low.starts_with("http://") || low.starts_with("https://") || low.starts_with("file://")
+        || low.starts_with("javascript:") || low.starts_with("data:") || low.starts_with("vbscript:") {
+        return s
+    }
+    if !s.contains(" ") && s.contains(".") && !s.starts_with(".") && !s.ends_with(".") {
+        return "https://$s"
+    }
+    "https://duckduckgo.com/?q=${s.replace(" ", "+")}"
 }
 
 fn parse_scroll_dir(token: str) -> Option<ScrollDir> {
@@ -435,6 +485,65 @@ pub fn parse_line(raw: str) -> Option<Cmd> fails { ParseError } {
             return .Some(Cmd.WindowAction { action: act })
         }
         fail ParseError { line: body, reason: "window needs maximize|minimize|restore|left|right|center" }
+    }
+    if verb == "web" {
+        let sub = split_verb(rest)
+        let sub_v = sub.0
+        let sub_r = sub.1
+        if sub_v == "goto" || sub_v == "open" || sub_v == "nav" || sub_v == "navigate" {
+            let u = normalize_web_url_or_search(sub_r)
+            if u.is_empty() {
+                fail ParseError { line: body, reason: "web goto needs a URL or search query" }
+            }
+            return .Some(Cmd.WebGoto { url: u })
+        }
+        if sub_v == "fetch" {
+            let u = unquote(sub_r).trim()
+            if u.is_empty() {
+                fail ParseError { line: body, reason: "web fetch needs a URL" }
+            }
+            return .Some(Cmd.WebFetch { url: u })
+        }
+        if sub_v == "click" {
+            match parse_web_ref_id(sub_r) {
+                .Some(id) => return .Some(Cmd.WebClick { ref_id: id }),
+                .None => fail ParseError { line: body, reason: "web click needs @eN (or N / #N)" },
+            }
+        }
+        if sub_v == "fill" || sub_v == "select" {
+            let fp = split_verb(sub_r)
+            match parse_web_ref_id(fp.0) {
+                .Some(id) => {
+                    if fp.1.is_empty() {
+                        fail ParseError { line: body, reason: "web fill needs @eN \"value\"" }
+                    }
+                    return .Some(Cmd.WebFill { ref_id: id, value: unquote(fp.1) })
+                },
+                .None => fail ParseError { line: body, reason: "web fill needs @eN \"value\"" },
+            }
+        }
+        if sub_v == "find" {
+            let q = unquote(sub_r).trim()
+            if q.is_empty() {
+                fail ParseError { line: body, reason: "web find needs a query string" }
+            }
+            return .Some(Cmd.WebFind { query: q })
+        }
+        if sub_v == "read" {
+            let m = std.text.ascii_lower_str(unquote(sub_r).trim())
+            return .Some(Cmd.WebRead { mode: m })
+        }
+        if sub_v == "tabs" {
+            return .Some(Cmd.WebTab { action: "list" })
+        }
+        if sub_v == "tab" {
+            let act = unquote(sub_r).trim()
+            if act.is_empty() {
+                return .Some(Cmd.WebTab { action: "list" })
+            }
+            return .Some(Cmd.WebTab { action: act })
+        }
+        fail ParseError { line: body, reason: "web needs goto|click|fill|select|find|read|tabs|tab|fetch" }
     }
     if verb == "observe" || verb == "reobserve" || verb == "inspect" {
         return .Some(Cmd.Observe { reason: unquote(rest) })

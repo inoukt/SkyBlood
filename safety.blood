@@ -150,6 +150,16 @@ pub fn is_risky_control_label(label: str) -> bool {
         || has_safe_word(low, "vider")
 }
 
+fn is_dangerous_web_scheme(low: str) -> bool {
+    low.starts_with("javascript:") || low.starts_with("data:") || low.starts_with("vbscript:")
+}
+
+fn is_sensitive_web_url(low: str) -> bool {
+    low.contains("paypal") || low.contains("stripe") || low.contains("bank") || low.contains("banque")
+        || low.contains("login") || low.contains("signin") || low.contains("sign-in")
+        || low.contains("checkout") || low.contains("billing") || low.contains("accounts.google")
+}
+
 pub fn evaluate_cmd_with_label(cmd: Cmd, resolved_elem_label: str) -> Verdict {
     let base = evaluate_cmd(cmd)
     if base.risk == Risk.Safe {
@@ -157,6 +167,11 @@ pub fn evaluate_cmd_with_label(cmd: Cmd, resolved_elem_label: str) -> Verdict {
             Cmd.ClickElement { .. } => {
                 if !resolved_elem_label.is_empty() && is_risky_control_label(resolved_elem_label) {
                     return Verdict { risk: Risk.Confirm, reason: "control \"$resolved_elem_label\" suggests irreversible action" }
+                }
+            },
+            Cmd.WebClick { .. } => {
+                if !resolved_elem_label.is_empty() && is_risky_control_label(resolved_elem_label) {
+                    return Verdict { risk: Risk.Confirm, reason: "web control \"$resolved_elem_label\" suggests irreversible action" }
                 }
             },
             _ => {},
@@ -222,6 +237,42 @@ pub fn evaluate_cmd(cmd: Cmd) -> Verdict {
         Cmd.RightClick { .. } => Verdict { risk: Risk.Safe, reason: "context menu" },
         Cmd.FocusWindow { .. } => Verdict { risk: Risk.Safe, reason: "focuses existing window" },
         Cmd.WindowAction { .. } => Verdict { risk: Risk.Safe, reason: "positions active window" },
+        Cmd.WebGoto { url } => {
+            let low = std.text.ascii_lower_str(url.trim())
+            if is_dangerous_web_scheme(low) {
+                return Verdict { risk: Risk.Deny, reason: "dangerous web URI scheme blocked" }
+            }
+            if is_sensitive_web_url(low) {
+                return Verdict { risk: Risk.Confirm, reason: "navigates to sensitive account or payment URL" }
+            }
+            Verdict { risk: Risk.Safe, reason: "navigates web page" }
+        },
+        Cmd.WebFetch { url } => {
+            let low = std.text.ascii_lower_str(url.trim())
+            if is_dangerous_web_scheme(low) || low.starts_with("file://") {
+                return Verdict { risk: Risk.Deny, reason: "web fetch blocks local file and script URI schemes" }
+            }
+            if is_sensitive_web_url(low) {
+                return Verdict { risk: Risk.Confirm, reason: "fetches sensitive account or payment URL" }
+            }
+            Verdict { risk: Risk.Safe, reason: "read-only HTTP fetch" }
+        },
+        Cmd.WebClick { .. } => Verdict { risk: Risk.Safe, reason: "clicks indexed web element" },
+        Cmd.WebFill { value, .. } => {
+            let low = std.text.ascii_lower_str(value)
+            match contains_any_hard_deny(low) {
+                .Some(why) => return Verdict { risk: Risk.Deny, reason: why },
+                .None => {},
+            }
+            match contains_sensitive_text(low) {
+                .Some(why) => return Verdict { risk: Risk.Confirm, reason: why },
+                .None => {},
+            }
+            Verdict { risk: Risk.Safe, reason: "fills web form element" }
+        },
+        Cmd.WebFind { .. } => Verdict { risk: Risk.Safe, reason: "read-only web search" },
+        Cmd.WebRead { .. } => Verdict { risk: Risk.Safe, reason: "read-only web content extract" },
+        Cmd.WebTab { .. } => Verdict { risk: Risk.Safe, reason: "lists or switches web tabs" },
         Cmd.Observe { .. } => Verdict { risk: Risk.Safe, reason: "re-reads live UI tree" },
         Cmd.AskHuman { .. } => Verdict { risk: Risk.Safe, reason: "pauses for human credentials or verification" },
         Cmd.AskChoice { .. } => Verdict { risk: Risk.Safe, reason: "asks user a 10s timed choice with safe auto-default" },

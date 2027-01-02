@@ -417,6 +417,30 @@
       "expect_not_contains": ["ERROR:"],
       "max_tokens": 60000,
       "max_wall_ms": 45000
+    },
+    {
+      "id": "t2_ghost_cdp_smoke_html",
+      "tier": "tier2",
+      "profile": "core",
+      "app_class": "browser",
+      "situation": "ghost_cdp_dom_interact",
+      "backend": "codex",
+      "model": "gpt-6-luna:low:fast",
+      "mode": "live",
+      "target": "native",
+      "commands": [
+        "/ghost on",
+        "/model gpt-6-luna:low:fast",
+        "open file:///i:/skyblood/tests/fixtures/smoke.html in the browser, add a note saying CDP_LIVE_OK_99, and tell me the updated status",
+        "/web snap",
+        "/stats",
+        "/ghost off",
+        "/quit"
+      ],
+      "expect_contains": ["CDP_LIVE_OK_99", "STATUS: ADDED CDP_LIVE_OK_99"],
+      "expect_not_contains": ["ERROR:", "computer-use access"],
+      "max_tokens": 70000,
+      "max_wall_ms": 120000
     }
   ]
 }

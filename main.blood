@@ -15,6 +15,7 @@ fn format_help_text() -> str {
     h.push("  skyblood watch <until text|change|idle> [then <action>]\n")
     h.push("  skyblood windows\n")
     h.push("  skyblood inspect\n")
+    h.push("  skyblood web fetch <url> | snap\n")
     h.push("  skyblood ocr\n")
     h.push("  skyblood ghost-demo\n")
     h.push("  skyblood hints [audit|prune [--dry-run]]\n")
@@ -39,6 +40,7 @@ fn format_help_text() -> str {
     h.push("  /capture [path.bmp]       save downscaled desktop screenshot\n")
     h.push("  /windows                  list visible open windows (state + size)\n")
     h.push("  /inspect                  dump live UI Automation text tree (no screenshot)\n")
+    h.push("  /web fetch|goto|snap|tabs|read  direct 0-token Web Engine shortcuts\n")
     h.push("  /hints [audit]            show or audit cached per-app automation hints\n")
     h.push("  /workflows [clear [app]]  list or reset promoted 0-token local workflows\n")
     h.push("  /stats                    show session performance & local turn savings\n")
@@ -606,6 +608,24 @@ fn run_gui(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, use
                     gui_append_log("Open windows:\n${win_list_windows()}\n")
                 } else if req == "/inspect" {
                     gui_append_log("${win_ui_snapshot()}\n")
+                } else if req == "/web" || req.starts_with("/web ") {
+                    let sub = if req.len() > 5u64 { req[5u64..req.len()].trim() } else { "snap" }
+                    let out = if sub == "snap" {
+                        win_web_snapshot()
+                    } else if sub == "tabs" {
+                        win_web_tabs("list")
+                    } else if sub == "read" {
+                        win_web_read("")
+                    } else if sub.starts_with("read ") {
+                        win_web_read(sub[5u64..sub.len()].trim())
+                    } else if sub.starts_with("fetch ") {
+                        win_web_fetch(unquote(sub[6u64..sub.len()].trim()))
+                    } else if sub.starts_with("goto ") {
+                        win_web_goto(normalize_web_url_or_search(sub[5u64..sub.len()].trim()))
+                    } else {
+                        "Usage: /web fetch <url> | goto <url> | snap | tabs | read [table]"
+                    }
+                    gui_append_log("$out\n\n")
                 } else if req == "/ocr" {
                     gui_append_log("${win_ocr_active()}\n\n")
                 } else if req == "/clear" {
@@ -743,6 +763,24 @@ fn run_chat(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, us
             print_out("Open windows:\n${win_list_windows()}")
         } else if line == "/inspect" {
             print_out("${win_ui_snapshot()}\n")
+        } else if line == "/web" || line.starts_with("/web ") {
+            let sub = if line.len() > 5u64 { line[5u64..line.len()].trim() } else { "snap" }
+            let out = if sub == "snap" {
+                win_web_snapshot()
+            } else if sub == "tabs" {
+                win_web_tabs("list")
+            } else if sub == "read" {
+                win_web_read("")
+            } else if sub.starts_with("read ") {
+                win_web_read(sub[5u64..sub.len()].trim())
+            } else if sub.starts_with("fetch ") {
+                win_web_fetch(unquote(sub[6u64..sub.len()].trim()))
+            } else if sub.starts_with("goto ") {
+                win_web_goto(normalize_web_url_or_search(sub[5u64..sub.len()].trim()))
+            } else {
+                "Usage: /web fetch <url> | goto <url> | snap | tabs | read [table]"
+            }
+            print_out("$out\n")
         } else if line == "/hints" {
             let st = load_hints()
             print_out(format_memory_map(st))
@@ -1046,6 +1084,20 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
         let res = run_capture(p)
         print_out("${res.1}\n")
         return if res.0 { 0u8 } else { 1u8 }
+    }
+    if cmd == "web" {
+        if args.len() >= 2u64 && args[1u64] == "snap" {
+            let out = win_web_snapshot()
+            print_out("$out\n")
+            return if out.is_empty() || out.starts_with("ERR:") { 1u8 } else { 0u8 }
+        }
+        if args.len() >= 3u64 && args[1u64] == "fetch" {
+            let out = win_web_fetch(args[2u64])
+            print_out("$out\n")
+            return if out.is_empty() || out.starts_with("ERR:") { 1u8 } else { 0u8 }
+        }
+        print_out("Usage: skyblood web fetch <url> | skyblood web snap\n")
+        return 2u8
     }
     if cmd == "audio-stats" {
         if args.len() < 2u64 {

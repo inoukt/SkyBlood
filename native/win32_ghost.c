@@ -611,7 +611,8 @@ static int find_ghost_browser_exe(wchar_t *out, size_t cap) {
 
 static int looks_like_url_or_web(const wchar_t *s) {
     if (!s || !s[0]) return 0;
-    if (_wcsnicmp(s, L"http://", 7) == 0 || _wcsnicmp(s, L"https://", 8) == 0 || _wcsnicmp(s, L"www.", 4) == 0) return 1;
+    if (_wcsnicmp(s, L"http://", 7) == 0 || _wcsnicmp(s, L"https://", 8) == 0 ||
+        _wcsnicmp(s, L"file://", 7) == 0 || _wcsnicmp(s, L"www.", 4) == 0) return 1;
     if (wcsstr(s, L".com") || wcsstr(s, L".app") || wcsstr(s, L".io") || wcsstr(s, L".org") || wcsstr(s, L".net") || wcsstr(s, L".dev") || wcsstr(s, L".video")) {
         if (!wcsstr(s, L".exe") && !wcsstr(s, L".cmd") && !wcsstr(s, L".bat") && !wcsstr(s, L"\\")) return 1;
     }
@@ -637,7 +638,8 @@ static int resolve_ghost_app_cmd(const wchar_t *name, wchar_t *out, size_t cap) 
     } else if (_wcsnicmp(name, L"browser ", 8) == 0) {
         url = name + 8;
     } else if (looks_like_url_or_web(name)) {
-        if (_wcsnicmp(name, L"http://", 7) == 0 || _wcsnicmp(name, L"https://", 8) == 0) {
+        if (_wcsnicmp(name, L"http://", 7) == 0 || _wcsnicmp(name, L"https://", 8) == 0 ||
+            _wcsnicmp(name, L"file://", 7) == 0) {
             url = name;
         } else {
             swprintf_s(url_buf, 512, L"https://%s", name);
@@ -658,7 +660,7 @@ static int resolve_ghost_app_cmd(const wchar_t *name, wchar_t *out, size_t cap) 
             wcscpy_s(exe_dir, MAX_PATH, L".");
         }
         swprintf_s(out, cap,
-            L"\"%s\" --user-data-dir=\"%s\\.ghost-browser\" --no-first-run --no-default-browser-check --disable-session-crashed-bubble --hide-crash-restore-bubble --window-size=1280,820 --new-window \"%s\"",
+            L"\"%s\" --user-data-dir=\"%s\\.ghost-browser\" --remote-debugging-port=9229 --remote-allow-origins=* --no-first-run --no-default-browser-check --disable-session-crashed-bubble --hide-crash-restore-bubble --window-size=1280,820 --new-window \"%s\"",
             browser, exe_dir, url);
         return 2; /* 2 = browser launch */
     }

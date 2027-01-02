@@ -379,6 +379,44 @@ fn is_generic_tab_title(low_name: str) -> bool {
         || low_name == "history"
 }
 
+pub fn extract_domain_key(url: str) -> str {
+    let low = std.text.ascii_lower_str(url.trim())
+    if low.is_empty() {
+        return ""
+    }
+    if low.starts_with("file://") {
+        return "local-html"
+    }
+    let rest = if low.starts_with("https://") {
+        low[8u64..low.len()].clone()
+    } else if low.starts_with("http://") {
+        low[7u64..low.len()].clone()
+    } else {
+        low
+    }
+    let cut = rest.len()
+    let i = 0u64
+    let bytes = std.bytes.of_str(rest)
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 47u8 || b == 63u8 || b == 35u8 { // '/', '?', '#'
+            cut = i
+            break
+        }
+        i = i + 1u64
+    }
+    let host = rest[0u64..cut].trim()
+    if host.starts_with("www.") {
+        host = host[4u64..host.len()].trim()
+    }
+    let p_colon: Option<u64> = try { .Some(host.find(":")?) } catch { _ => .None }
+    match p_colon {
+        .Some(ci) => host = host[0u64..ci].trim(),
+        .None => {},
+    }
+    host
+}
+
 pub fn extract_app_key(window_title: str) -> str {
     let t = window_title.trim()
     if t.is_empty() {
@@ -2585,6 +2623,8 @@ pub fn verify_plan(cmds: [Cmd], snapshot: str) -> VerifyReport {
             Cmd.OpenApp { .. } => break,
             Cmd.FocusWindow { .. } => break,
             Cmd.WindowAction { .. } => break,
+            Cmd.WebGoto { .. } => break,
+            Cmd.WebTab { .. } => break,
             Cmd.ClickElement { id, .. } => {
                 if has_controls && (id < 1i64 || id.to_u64() > snap.control_names_lower.len()) {
                     issues.push("click #$id is out of range (live Controls has 1..${snap.control_names_lower.len()})")
