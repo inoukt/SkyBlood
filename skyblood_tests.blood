@@ -1200,3 +1200,11 @@ test "parameterized 0-tok web workflow promotion, replay, and safety rejection" 
     assert find_ready_local_workflow(w_store.clone(), "local-html", "", "open smoke.html and add note rm -rf /").is_none()
     assert find_ready_local_workflow(w_store.clone(), "local-html", "", "open smoke.html and add note my password is 123").is_none()
 }
+
+test "click @eN parses as WebClick while click #N stays ClickElement" {
+    assert parse_line("click @e15")? is .Some(Cmd.WebClick { ref_id: 15i64 })
+    assert parse_line("click @E7")? is .Some(Cmd.WebClick { ref_id: 7i64 })
+    assert parse_line("double-click @e12")? is .Some(Cmd.WebClick { ref_id: 12i64 })
+    assert parse_line("right-click @e3")? is .Some(Cmd.WebClick { ref_id: 3i64 })
+    assert parse_line("click #15")? is .Some(Cmd.ClickElement { id: 15i64, button: 0i64, count: 1i64 })
+}

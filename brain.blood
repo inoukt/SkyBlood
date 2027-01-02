@@ -71,6 +71,7 @@ pub struct Session {
     pub last_plan_sig: str = "",
     pub last_choice_note: str = "",
     pub last_web_receipt: str = "",
+    pub web_snap_active: bool = false,
     pub vision_retry_used: bool = false,
     pub persist_art_round: u64 = 0u64,
     pub last_vision_hash: u64,
@@ -345,6 +346,7 @@ priv fn build_hop_prompt(mut s: Session, request: str, include_windows: bool, in
                 ""
             }
             let use_cdp_snap = cdp_ready && !web_snap_raw.is_empty() && is_browser_win
+            s.web_snap_active = use_cdp_snap
             let web_engine_block = if use_cdp_snap {
                 "\nWEB ENGINE (LIVE — output plain-text SkyBlood DSL lines directly and SkyBlood executes them; do NOT claim tools are missing, do NOT re-emit web goto for the current URL, and do NOT put observe before web fill/click — emit web fill @eN / web click @eN directly!):\n  web click @eN | web fill @eN \"val\" | web find \"query\" | web read [table] | web goto \"new-url\" | web tab \"action\"\n"
             } else if is_web_ctx {
@@ -378,6 +380,7 @@ priv fn build_hop_prompt(mut s: Session, request: str, include_windows: bool, in
             ("Context:\n$ctx\nRequest: $request\nCommands:", snap)
         },
         ExecTarget.Sim => {
+            s.web_snap_active = false
             let ctx = "App:${s.desktop.active_app} Mode:${mode_str(s.mode)}(sim) Cursor:(${s.desktop.cursor_x},${s.desktop.cursor_y}) ScrollY:${s.desktop.scroll_y}$recent_block"
             ("Context:\n$ctx\nRequest: $request\nCommands:", "")
         },
@@ -861,6 +864,21 @@ priv fn execute_cmds_batch(
         let remember_lesson: Option<str> = match cmd {
             Cmd.Remember { lesson } => .Some(lesson.clone()),
             _ => .None,
+        }
+        let cmd = if s.web_snap_active && s.target == ExecTarget.Native {
+            match cmd {
+                Cmd.ClickElement { id, .. } => {
+                    if id > 0i64 {
+                        emit_gui(opts, "  * [WEB-ROUTE] click #$id -> web click @e$id\n")
+                        Cmd.WebClick { ref_id: id }
+                    } else {
+                        cmd
+                    }
+                },
+                _ => cmd,
+            }
+        } else {
+            cmd
         }
         let formatted = format_cmd(cmd)
         let elem_label = match cmd {
@@ -1722,6 +1740,7 @@ pub fn run_turn_with(mut s: Session, request: str, opts: ExecOpts) -> TurnRecord
     let started = std.perf.now_ns()
     s.turn_started_ns = started
     s.first_command_ms = 0u64
+    s.web_snap_active = false
     let rec = run_turn_inner(mut s, request, opts)
     let kind = resolve_backend(s.backend)
     finish_metrics(mut s, kind, rec, (std.perf.now_ns() - started) / 1_000_000u64)

@@ -297,6 +297,12 @@ pub fn parse_line(raw: str) -> Option<Cmd> fails { ParseError } {
         if rest.is_empty() {
             fail ParseError { line: body, reason: "click needs #id, x y, or \"label\"" }
         }
+        if rest.starts_with("@e") || rest.starts_with("@E") {
+            match parse_web_ref_id(rest) {
+                .Some(id) => return .Some(Cmd.WebClick { ref_id: id }),
+                .None => {},
+            }
+        }
         match parse_elem_id(rest) {
             .Some(id) => return .Some(Cmd.ClickElement { id: id, button: 0i64, count: 1i64 }),
             .None => {},
@@ -307,6 +313,12 @@ pub fn parse_line(raw: str) -> Option<Cmd> fails { ParseError } {
         }
     }
     if verb == "double-click" || verb == "doubleclick" || verb == "dblclick" {
+        if rest.starts_with("@e") || rest.starts_with("@E") {
+            match parse_web_ref_id(rest) {
+                .Some(id) => return .Some(Cmd.WebClick { ref_id: id }),
+                .None => {},
+            }
+        }
         match parse_elem_id(rest) {
             .Some(id) => return .Some(Cmd.ClickElement { id: id, button: 0i64, count: 2i64 }),
             .None => {},
@@ -317,6 +329,12 @@ pub fn parse_line(raw: str) -> Option<Cmd> fails { ParseError } {
         }
     }
     if verb == "right-click" || verb == "rightclick" {
+        if rest.starts_with("@e") || rest.starts_with("@E") {
+            match parse_web_ref_id(rest) {
+                .Some(id) => return .Some(Cmd.WebClick { ref_id: id }),
+                .None => {},
+            }
+        }
         match parse_elem_id(rest) {
             .Some(id) => return .Some(Cmd.ClickElement { id: id, button: 1i64, count: 1i64 }),
             .None => {},
