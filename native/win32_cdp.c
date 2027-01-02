@@ -1055,11 +1055,16 @@ static void parse_page_state(const char *json, SbPageState *st) {
 }
 
 static int format_action_receipt(char *out, size_t cap, const char *verb, int32_t ref_id,
-                                 const char *label, const SbPageState *pre, const SbPageState *post) {
-    char changes[384];
+                                 const char *label, const SbPageState *pre, const SbPageState *post,
+                                 const char *el_diff) {
+    char changes[512];
     size_t cp = 0;
     changes[0] = '\0';
 
+    if (el_diff && el_diff[0]) {
+        int w = snprintf(changes + cp, sizeof(changes) - cp, "%s", el_diff);
+        if (w > 0 && cp + (size_t)w < sizeof(changes)) cp += (size_t)w;
+    }
     if (post->url[0] && strcmp(pre->url, post->url) != 0) {
         int w = snprintf(changes + cp, sizeof(changes) - cp, "%surl=\"%s\"", cp ? ", " : "", post->url);
         if (w > 0 && cp + (size_t)w < sizeof(changes)) cp += (size_t)w;
@@ -1118,7 +1123,9 @@ static const char *const k_js_snapshot =
     "    const st = getComputedStyle(el);"
     "    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0 || parseFloat(st.fontSize) === 0) return false;"
     "    const r = el.getBoundingClientRect();"
-    "    return r.width > 1 && r.height > 1;"
+    "    if (r.width <= 1 || r.height <= 1) return false;"
+    "    if (r.right <= 2 || r.bottom <= 2 || r.left >= window.innerWidth - 2) return false;"
+    "    return true;"
     "  };"
     "  const region = (el) => {"
     "    if (el.closest('dialog,[role=dialog],[aria-modal=true]')) return 'modal';"
@@ -1138,25 +1145,40 @@ static const char *const k_js_snapshot =
     "  for (const el of nodes) {"
     "    if (refs.length >= 70) break;"
     "    if (!isVis(el)) continue;"
+    "    const tag = el.tagName.toLowerCase();"
+    "    if (tag === 'input' && (el.type || '').toLowerCase() === 'hidden') continue;"
+    "    let lbl = (el.getAttribute('aria-label') || el.placeholder || el.innerText || el.title || el.value || el.name || el.id || '').replace(/\\s+/g,' ').trim();"
+    "    if (!lbl && tag !== 'input' && tag !== 'select' && tag !== 'textarea') continue;"
+    "    if (lbl.length > 60) lbl = lbl.slice(0,57) + '...';"
     "    let ref = el.getAttribute('data-sb-ref');"
     "    if (!ref) { ref = String(nextRef++); el.setAttribute('data-sb-ref', ref); }"
-    "    const tag = el.tagName.toLowerCase();"
     "    const role = el.getAttribute('role') || (tag === 'a' ? 'link' : tag === 'input' ? (el.type || 'text') : tag);"
     "    const reg = region(el);"
-    "    let lbl = (el.getAttribute('aria-label') || el.placeholder || el.innerText || el.value || el.name || el.id || '').replace(/\\s+/g,' ').trim();"
-    "    if (lbl.length > 60) lbl = lbl.slice(0,57) + '...';"
     "    let val = '';"
     "    if (tag === 'input' || tag === 'textarea' || tag === 'select') {"
     "      if ((el.type || '').toLowerCase() === 'password') val = ' val=\"***SENSITIVE***\"';"
     "      else if (el.value) val = ' val=\"' + String(el.value).replace(/\\s+/g,' ').slice(0,40) + '\"';"
     "    }"
-    "    refs.push('@e' + ref + ' [' + reg + '] ' + role + ' \"' + lbl + '\"' + val);"
+    "    const stp = [];"
+    "    const ap = el.getAttribute('aria-pressed'); if (ap === 'true' || ap === 'false') stp.push('pressed=' + ap);"
+    "    const ae = el.getAttribute('aria-expanded'); if (ae === 'true' || ae === 'false') stp.push('expanded=' + ae);"
+    "    const ac = el.getAttribute('aria-checked'); if (ac === 'true' || ac === 'false' || ac === 'mixed') stp.push('checked=' + ac);"
+    "    const stStr = stp.length ? (' ' + stp.join(' ')) : '';"
+    "    refs.push('@e' + ref + ' [' + reg + '] ' + role + ' \"' + lbl + '\"' + val + stStr);"
     "  }"
     "  const caps = [];"
-    "  const cv = document.querySelector('canvas');"
-    "  if (cv && isVis(cv)) {"
+    "  const seenCv = new Set();"
+    "  let cvCount = 0;"
+    "  for (const cv of document.querySelectorAll('canvas')) {"
+    "    if (cvCount >= 3) break;"
+    "    if (!isVis(cv)) continue;"
     "    const r = cv.getBoundingClientRect();"
-    "    caps.push('Canvas: rect=(' + Math.round(r.left) + ',' + Math.round(r.top) + ')-(' + Math.round(r.right) + ',' + Math.round(r.bottom) + ') dpr=' + (window.devicePixelRatio || 1));"
+    "    if (r.left < -100 || r.right <= 0 || r.bottom <= 0) continue;"
+    "    const rk = '(' + Math.round(r.left) + ',' + Math.round(r.top) + ')-(' + Math.round(r.right) + ',' + Math.round(r.bottom) + ')';"
+    "    if (seenCv.has(rk)) continue;"
+    "    seenCv.add(rk);"
+    "    caps.push('Canvas: rect=' + rk + ' dpr=' + (window.devicePixelRatio || 1));"
+    "    cvCount++;"
     "  }"
     "  const ph = [];"
     "  if (document.querySelector('table')) ph.push('table');"
@@ -1299,15 +1321,21 @@ uint64_t sb_web_click(int32_t ref_id, uint8_t *out_buf, uint64_t out_cap) {
     (void)cdp_ws_eval(ws, k_js_state_sig_pre, pre_json, sizeof(pre_json));
     parse_page_state(pre_json, &pre_st);
 
-    char js[640];
+    char js[1024];
     snprintf(js, sizeof(js),
              "(() => {"
              "  const el = document.querySelector('[data-sb-ref=\"%d\"]');"
              "  if (!el) return 'ERR: ref not found';"
              "  el.scrollIntoView({block:'center', inline:'center'});"
              "  const r = el.getBoundingClientRect();"
-             "  const lbl = (el.getAttribute('aria-label') || el.placeholder || el.innerText || el.value || el.name || el.id || '').replace(/\\s+/g,' ').trim().slice(0,48);"
-             "  return Math.round(r.left + r.width/2) + ',' + Math.round(r.top + r.height/2) + '|' + lbl;"
+             "  const lbl = (el.getAttribute('aria-label') || el.placeholder || el.innerText || el.title || el.value || el.name || el.id || '').replace(/\\s+/g,' ').trim().slice(0,60);"
+             "  const st = {cx: Math.round(r.left + r.width/2), cy: Math.round(r.top + r.height/2), lbl: lbl, "
+             "    pressed: el.getAttribute('aria-pressed') || '', expanded: el.getAttribute('aria-expanded') || '', "
+             "    checked: el.getAttribute('aria-checked') || '', cls: String(el.className || '').slice(0,60), "
+             "    rect: Math.round(r.left)+','+Math.round(r.top)+','+Math.round(r.width)+'x'+Math.round(r.height), "
+             "    theater: document.querySelector('[theater],[fullscreen]') ? 1 : 0};"
+             "  window.__sbPreEl = st;"
+             "  return st.cx + ',' + st.cy + '|' + lbl;"
              "})()",
              (int)ref_id);
 
@@ -1329,6 +1357,31 @@ uint64_t sb_web_click(int32_t ref_id, uint8_t *out_buf, uint64_t out_cap) {
     }
     Sleep(180);
 
+    char diff_js[1024];
+    snprintf(diff_js, sizeof(diff_js),
+             "(() => {"
+             "  const pre = window.__sbPreEl;"
+             "  window.__sbPreEl = null;"
+             "  const el = document.querySelector('[data-sb-ref=\"%d\"]');"
+             "  const th = document.querySelector('[theater],[fullscreen]') ? 1 : 0;"
+             "  if (!pre) return '';"
+             "  if (!el) return (th !== pre.theater) ? 'layout/state updated' : '';"
+             "  const r = el.getBoundingClientRect();"
+             "  const lbl = (el.getAttribute('aria-label') || el.placeholder || el.innerText || el.title || el.value || el.name || el.id || '').replace(/\\s+/g,' ').trim().slice(0,60);"
+             "  const p = el.getAttribute('aria-pressed') || '';"
+             "  const e = el.getAttribute('aria-expanded') || '';"
+             "  const cls = String(el.className || '').slice(0,60);"
+             "  const rect = Math.round(r.left)+','+Math.round(r.top)+','+Math.round(r.width)+'x'+Math.round(r.height);"
+             "  if (lbl !== pre.lbl) return 'button now \"' + lbl + '\"';"
+             "  if (p !== pre.pressed) return 'pressed=' + p;"
+             "  if (e !== pre.expanded) return 'expanded=' + e;"
+             "  if (rect !== pre.rect || cls !== pre.cls || th !== pre.theater) return 'layout/state updated';"
+             "  return '';"
+             "})()",
+             (int)ref_id);
+    char el_diff[256] = {0};
+    (void)cdp_ws_eval(ws, diff_js, el_diff, sizeof(el_diff));
+
     char post_json[1536] = {0};
     (void)cdp_ws_eval(ws, k_js_state_sig_post, post_json, sizeof(post_json));
     parse_page_state(post_json, &post_st);
@@ -1336,7 +1389,7 @@ uint64_t sb_web_click(int32_t ref_id, uint8_t *out_buf, uint64_t out_cap) {
     size_t snap_cap = (out_cap > 0 && out_cap < 131072) ? (size_t)out_cap : 32768;
     char *snap = (char *)malloc(snap_cap + 64);
     if (!snap) return write_out(out_buf, out_cap, "ERR: out of memory");
-    int hdr = format_action_receipt(snap, snap_cap, "Clicked", ref_id, lbl, &pre_st, &post_st);
+    int hdr = format_action_receipt(snap, snap_cap, "Clicked", ref_id, lbl, &pre_st, &post_st, el_diff);
     if (hdr < 0) hdr = 0;
     if ((size_t)hdr < snap_cap) {
         (void)cdp_ws_eval(ws, k_js_snapshot, snap + hdr, snap_cap - (size_t)hdr);
@@ -1437,7 +1490,7 @@ uint64_t sb_web_fill(int32_t ref_id, const uint8_t *val_ptr, uint64_t val_len, u
     size_t snap_cap = (out_cap > 0 && out_cap < 131072) ? (size_t)out_cap : 32768;
     char *snap = (char *)malloc(snap_cap + 64);
     if (!snap) return write_out(out_buf, out_cap, "ERR: out of memory");
-    int hdr = format_action_receipt(snap, snap_cap, "Filled", ref_id, lbl, &pre_st, &post_st);
+    int hdr = format_action_receipt(snap, snap_cap, "Filled", ref_id, lbl, &pre_st, &post_st, "");
     if (hdr < 0) hdr = 0;
     if ((size_t)hdr < snap_cap) {
         (void)cdp_ws_eval(ws, k_js_snapshot, snap + hdr, snap_cap - (size_t)hdr);

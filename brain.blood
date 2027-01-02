@@ -262,6 +262,7 @@ priv fn build_hop_prompt(mut s: Session, request: str, include_windows: bool, in
                 || active_low.contains("browser")
                 || active_low.contains("ghost browser")
                 || snap.contains("Runtime: web/")
+                || (win_ext_connected() && !win_ghost_active())
             let is_web_ctx = req_low.contains("site")
                 || req_low.contains("website")
                 || req_low.contains("web")
@@ -345,9 +346,9 @@ priv fn build_hop_prompt(mut s: Session, request: str, include_windows: bool, in
             }
             let use_cdp_snap = cdp_ready && !web_snap_raw.is_empty() && is_browser_win
             let web_engine_block = if use_cdp_snap {
-                "\nWEB ENGINE (CDP LIVE — page is already loaded below; do NOT re-emit web goto for the current URL and do NOT put observe before web fill/click — emit web fill @eN + web click @eN directly!):\n  web click @eN | web fill @eN \"val\" | web find \"query\" | web read [table] | web goto \"new-url\" | web tab \"action\"\n"
+                "\nWEB ENGINE (LIVE — output plain-text SkyBlood DSL lines directly and SkyBlood executes them; do NOT claim tools are missing, do NOT re-emit web goto for the current URL, and do NOT put observe before web fill/click — emit web fill @eN / web click @eN directly!):\n  web click @eN | web fill @eN \"val\" | web find \"query\" | web read [table] | web goto \"new-url\" | web tab \"action\"\n"
             } else if is_web_ctx {
-                "\nWEB ENGINE (ACTIVE SkyBlood DSL commands — emit directly; web goto auto-launches Ghost Browser so do NOT emit open \"chrome\"/\"Ghost Browser\" first; emit observe after web goto to read @eN refs):\n  web goto \"url-or-query\" | web click @eN | web fill @eN \"val\" | web find \"query\"\n  web read [table] | web tabs | web tab \"action\" | web fetch \"https://...\"\n"
+                "\nWEB ENGINE (ACTIVE — output plain-text SkyBlood DSL lines directly and SkyBlood executes them; web goto auto-launches Ghost Browser so do NOT emit open \"chrome\"/\"Ghost Browser\" first; emit observe after web goto to read @eN refs):\n  web goto \"url-or-query\" | web click @eN | web fill @eN \"val\" | web find \"query\"\n  web read [table] | web tabs | web tab \"action\" | web fetch \"https://...\"\n"
             } else {
                 ""
             }
@@ -465,7 +466,19 @@ priv fn log_run_jsonl(
     if path.trim().is_empty() {
         return
     }
-    let app_key = extract_app_key(rec.target_window)
+    let app_key_raw = extract_app_key(rec.target_window)
+    let prefer_web_dom = (win_ext_connected() && !win_ghost_active()) || (app_key_raw.is_empty() && win_web_cdp_ready())
+    let app_key = if prefer_web_dom {
+        let ws_log = win_web_snapshot()
+        let dom = if !ws_log.is_empty() && !ws_log.starts_with("ERR:") {
+            extract_domain_key(extract_url_from_web_snap(ws_log))
+        } else {
+            ""
+        }
+        if !dom.is_empty() { dom } else { app_key_raw }
+    } else {
+        app_key_raw
+    }
     let code = classify_failure_code(rec.error, rec.notes.view_of(), hr_used, goal_retry)
     let ok = rec.error.is_empty()
     let ghost = win_ghost_active()
@@ -3356,7 +3369,7 @@ priv fn run_turn_inner(
     }
     let tw_final = if s.target == ExecTarget.Native { win_active_window() } else { s.desktop.active_app.clone() }
     let tw_learn = tw_final.clone()
-    if s.target == ExecTarget.Native && win_web_cdp_ready() {
+    if s.target == ExecTarget.Native && ((win_ext_connected() && !win_ghost_active()) || win_web_cdp_ready()) {
         let ws_end = win_web_snapshot()
         if !ws_end.is_empty() && !ws_end.starts_with("ERR:") {
             let wdom_end = extract_domain_key(extract_url_from_web_snap(ws_end))

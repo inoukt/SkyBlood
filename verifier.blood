@@ -2226,7 +2226,7 @@ pub fn check_goal_sufficiency(
     // 3. Compound action request (e.g. "open X and compute/search/draw/click...") with zero real actions
     let is_compound = low.contains(" and ") || low.contains(" then ") || low.contains(" et ") || low.contains(" puis ")
     let is_readonly_query = (low.contains("describe") || low.contains("tell me") || low.contains("what ") || low.contains("what's") || low.contains("look at") || low.contains("summarize") || low.contains("explain"))
-        && !low.contains("click ") && !low.contains("type ") && !low.contains("write ") && !low.contains("draw ") && !low.contains("press ") && !low.contains("search ")
+        && !low.contains("click ") && !low.contains("type ") && !low.contains("write ") && !low.contains("draw ") && !low.contains("press ") && !low.contains("search ") && !low.contains("toggle ") && !low.contains("play ") && !low.contains("pause ") && !low.contains("mute ") && !low.contains("fill ") && !low.contains("select ") && !low.contains("submit ")
     if is_compound && !is_readonly_query && total_ok_actions == 0u64 {
         return "Only opened/focused the window without completing the requested action on \"$active_win\" — execute the remaining task now."
     }

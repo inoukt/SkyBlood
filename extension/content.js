@@ -1,8 +1,10 @@
 "use strict";
 
-if (!window.__sbExtLoaded) {
-  window.__sbExtLoaded = true;
-  window.__sbErrs = [];
+if (window.__sbExtVer !== 2) {
+  window.__sbExtVer = 2;
+  if (!Array.isArray(window.__sbErrs)) {
+    window.__sbErrs = [];
+  }
 
   const pushErr = (msg) => {
     const text = String(msg || "").replace(/\s+/g, " ").trim().slice(0, 200);
@@ -13,14 +15,17 @@ if (!window.__sbExtLoaded) {
     }
   };
 
-  window.addEventListener("error", (ev) => {
-    pushErr(ev && ev.message ? ev.message : "Script error");
-  });
+  if (!window.__sbExtListeners) {
+    window.__sbExtListeners = true;
+    window.addEventListener("error", (ev) => {
+      pushErr(ev && ev.message ? ev.message : "Script error");
+    });
 
-  window.addEventListener("unhandledrejection", (ev) => {
-    const r = ev && ev.reason;
-    pushErr(r && r.message ? r.message : String(r || "Unhandled rejection"));
-  });
+    window.addEventListener("unhandledrejection", (ev) => {
+      const r = ev && ev.reason;
+      pushErr(r && r.message ? r.message : String(r || "Unhandled rejection"));
+    });
+  }
 
   const BLOCKED_URL_PATTERNS = [
     "paypal.",
@@ -89,7 +94,9 @@ if (!window.__sbExtLoaded) {
     if (parseFloat(style.opacity) === 0) return false;
     if (parseFloat(style.fontSize) === 0) return false;
     const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    if (rect.right <= 2 || rect.bottom <= 2 || rect.left >= window.innerWidth - 2) return false;
+    return true;
   }
 
   function getRegion(el) {
@@ -196,7 +203,7 @@ if (!window.__sbExtLoaded) {
     };
   }
 
-  function formatReceipt(action, before, after) {
+  function formatReceipt(action, before, after, elDiff) {
     const lines = [`Action: ${action}`];
     if (before.url !== after.url) {
       lines.push(`URL: ${before.url} -> ${after.url}`);
@@ -210,6 +217,9 @@ if (!window.__sbExtLoaded) {
     const delta = after.bodyLen - before.bodyLen;
     if (delta !== 0) {
       lines.push(`BodyDelta: ${delta > 0 ? "+" : ""}${delta} chars`);
+    }
+    if (elDiff) {
+      lines.push(`Changed: ${elDiff}`);
     }
     return `Receipt: ${lines.join(" | ")}`;
   }
@@ -250,12 +260,18 @@ if (!window.__sbExtLoaded) {
       lines.push("Warning: password field detected (manual entry required; values masked)");
     }
 
+    const seenCanvasRects = new Set();
     const canvases = Array.from(document.querySelectorAll("canvas")).filter(isVisible);
-    for (const c of canvases.slice(0, 3)) {
+    let canvasCount = 0;
+    for (const c of canvases) {
+      if (canvasCount >= 3) break;
       const r = c.getBoundingClientRect();
-      lines.push(
-        `Canvas: rect=(${Math.round(r.left)},${Math.round(r.top)})-(${Math.round(r.right)},${Math.round(r.bottom)}) dpr=${window.devicePixelRatio || 1}`
-      );
+      if (r.left < -100 || r.right <= 0 || r.bottom <= 0) continue;
+      const rectKey = `(${Math.round(r.left)},${Math.round(r.top)})-(${Math.round(r.right)},${Math.round(r.bottom)})`;
+      if (seenCanvasRects.has(rectKey)) continue;
+      seenCanvasRects.add(rectKey);
+      lines.push(`Canvas: rect=${rectKey} dpr=${window.devicePixelRatio || 1}`);
+      canvasCount += 1;
     }
 
     const pageHas = [];
@@ -279,16 +295,28 @@ if (!window.__sbExtLoaded) {
     for (const el of candidates) {
       if (refNum >= 70) break;
       if (!isVisible(el)) continue;
-      if (el.tagName.toLowerCase() === "input" && (el.getAttribute("type") || "").toLowerCase() === "hidden") {
+      const tag = el.tagName.toLowerCase();
+      if (tag === "input" && (el.getAttribute("type") || "").toLowerCase() === "hidden") {
+        continue;
+      }
+      const label = getLabel(el);
+      if (!label && tag !== "input" && tag !== "select" && tag !== "textarea") {
         continue;
       }
       refNum += 1;
       el.setAttribute("data-sb-ref", String(refNum));
       const region = getRegion(el);
       const roleTag = getRoleTag(el);
-      const label = getLabel(el);
       const regionPart = region ? ` [${region}]` : "";
-      lines.push(`@e${refNum}${regionPart} <${roleTag}> "${label}"`);
+      const stateParts = [];
+      const pressed = el.getAttribute("aria-pressed");
+      if (pressed === "true" || pressed === "false") stateParts.push(`pressed=${pressed}`);
+      const expanded = el.getAttribute("aria-expanded");
+      if (expanded === "true" || expanded === "false") stateParts.push(`expanded=${expanded}`);
+      const checked = el.getAttribute("aria-checked");
+      if (checked === "true" || checked === "false" || checked === "mixed") stateParts.push(`checked=${checked}`);
+      const statePart = stateParts.length ? ` ${stateParts.join(" ")}` : "";
+      lines.push(`@e${refNum}${regionPart} <${roleTag}> "${label}"${statePart}`);
     }
 
     const pageText = extractVisibleText(1200, false);
@@ -307,7 +335,22 @@ if (!window.__sbExtLoaded) {
     if (!el) return `ERR: @e${ref} not found`;
     if (!isVisible(el)) return `ERR: @e${ref} is not visible`;
 
+    const captureEl = (target) => {
+      if (!target) return null;
+      const r = target.getBoundingClientRect();
+      return {
+        label: getLabel(target),
+        pressed: target.getAttribute("aria-pressed"),
+        expanded: target.getAttribute("aria-expanded"),
+        checked: target.getAttribute("aria-checked"),
+        cls: String(target.className || "").slice(0, 60),
+        rect: `${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.width)}x${Math.round(r.height)}`
+      };
+    };
+
     const before = captureState();
+    const preEl = captureEl(el);
+    const preTheater = document.querySelector("[theater],[fullscreen]") ? 1 : 0;
     try {
       el.scrollIntoView({ block: "center", inline: "center" });
     } catch (_) {
@@ -327,9 +370,26 @@ if (!window.__sbExtLoaded) {
       }
     }
 
-    await sleep(160);
+    await sleep(180);
     const after = captureState();
-    const out = [formatReceipt(`click @e${ref}`, before, after)];
+    const postTarget = findByRef(ref) || (el.isConnected ? el : null);
+    const postEl = captureEl(postTarget);
+    const postTheater = document.querySelector("[theater],[fullscreen]") ? 1 : 0;
+    let elDiff = "";
+    if (preEl && postEl) {
+      if (postEl.label !== preEl.label) {
+        elDiff = `button now "${postEl.label}"`;
+      } else if (postEl.pressed !== preEl.pressed) {
+        elDiff = `pressed=${postEl.pressed}`;
+      } else if (postEl.expanded !== preEl.expanded) {
+        elDiff = `expanded=${postEl.expanded}`;
+      } else if (postEl.rect !== preEl.rect || postEl.cls !== preEl.cls || postTheater !== preTheater) {
+        elDiff = "layout/state updated";
+      }
+    } else if (preTheater !== postTheater) {
+      elDiff = "layout/state updated";
+    }
+    const out = [formatReceipt(`click @e${ref}`, before, after, elDiff)];
     const errs = formatErrors();
     if (errs) out.push(errs);
     out.push(buildSnapshot());
