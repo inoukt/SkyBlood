@@ -748,14 +748,26 @@ uint64_t sb_ext_call(const char *method, int32_t ref_id, const char *arg,
  * ============================================================================ */
 
 typedef struct {
-    volatile LONG stop;
-    HANDLE        hPipe;
-    HANDLE        hStdout;
+    CRITICAL_SECTION nm_cs;
+    CRITICAL_SECTION nm_write_cs;
+    volatile LONG    stop_flag;
+    HANDLE           hPipe;
+    HANDLE           hStdout;
+    uint8_t         *last_hello;
+    uint32_t         last_hello_len;
 } NmRelayCtx;
 
-static HANDLE nm_connect_pipe(int max_tries) {
-    for (int i = 0; i < max_tries; i++) {
-        HANDLE h = CreateFileW(
+static int nm_is_hello_frame(const char *json) {
+    char msg_type[32];
+    if (!json) return 0;
+    if (!ext_json_get_string(json, "type", msg_type, sizeof(msg_type))) return 0;
+    return strcmp(msg_type, "hello") == 0;
+}
+
+static DWORD WINAPI nm_pipe_loop_thread(LPVOID param) {
+    NmRelayCtx *ctx = (NmRelayCtx *)param;
+    while (InterlockedCompareExchange(&ctx->stop_flag, 0, 0) == 0) {
+        HANDLE p = CreateFileW(
             EXT_PIPE_NAME,
             GENERIC_READ | GENERIC_WRITE,
             0,
@@ -763,32 +775,60 @@ static HANDLE nm_connect_pipe(int max_tries) {
             OPEN_EXISTING,
             FILE_FLAG_OVERLAPPED,
             NULL);
-        if (h != INVALID_HANDLE_VALUE) {
-            DWORD mode = PIPE_READMODE_BYTE;
-            SetNamedPipeHandleState(h, &mode, NULL, NULL);
-            return h;
+        if (p == INVALID_HANDLE_VALUE) {
+            Sleep(250);
+            continue;
         }
-        DWORD err = GetLastError();
-        if (i + 1 < max_tries) {
-            if (err == ERROR_PIPE_BUSY) {
-                WaitNamedPipeW(EXT_PIPE_NAME, 300);
-            } else {
-                Sleep(300);
+
+        DWORD mode = PIPE_READMODE_BYTE;
+        SetNamedPipeHandleState(p, &mode, NULL, NULL);
+
+        uint8_t *hello_copy = NULL;
+        uint32_t hello_len = 0;
+        int replay_ok = 1;
+
+        EnterCriticalSection(&ctx->nm_write_cs);
+        EnterCriticalSection(&ctx->nm_cs);
+        ctx->hPipe = p;
+        if (ctx->last_hello && ctx->last_hello_len > 0) {
+            hello_copy = (uint8_t *)malloc((size_t)ctx->last_hello_len + 1u);
+            if (hello_copy) {
+                memcpy(hello_copy, ctx->last_hello, ctx->last_hello_len);
+                hello_copy[ctx->last_hello_len] = '\0';
+                hello_len = ctx->last_hello_len;
             }
         }
-    }
-    return INVALID_HANDLE_VALUE;
-}
+        LeaveCriticalSection(&ctx->nm_cs);
 
-static DWORD WINAPI nm_pipe_to_stdout_thread(LPVOID param) {
-    NmRelayCtx *ctx = (NmRelayCtx *)param;
-    while (!InterlockedCompareExchange(&ctx->stop, 0, 0)) {
-        uint8_t *msg = NULL;
-        uint32_t mlen = 0;
-        if (!ext_pipe_read_frame(ctx->hPipe, &msg, &mlen)) break;
-        int ok = ext_write_frame(ctx->hStdout, msg, mlen);
-        free(msg);
-        if (!ok) break;
+        if (hello_copy && hello_len > 0) {
+            replay_ok = ext_pipe_write_frame(p, hello_copy, hello_len);
+        }
+        LeaveCriticalSection(&ctx->nm_write_cs);
+        free(hello_copy);
+
+        if (replay_ok) {
+            while (InterlockedCompareExchange(&ctx->stop_flag, 0, 0) == 0) {
+                uint8_t *msg = NULL;
+                uint32_t mlen = 0;
+                if (!ext_pipe_read_frame(p, &msg, &mlen)) break;
+                int ok = ext_write_frame(ctx->hStdout, msg, mlen);
+                free(msg);
+                if (!ok) break;
+            }
+        }
+
+        EnterCriticalSection(&ctx->nm_write_cs);
+        EnterCriticalSection(&ctx->nm_cs);
+        if (ctx->hPipe == p) {
+            ctx->hPipe = INVALID_HANDLE_VALUE;
+        }
+        LeaveCriticalSection(&ctx->nm_cs);
+        LeaveCriticalSection(&ctx->nm_write_cs);
+        CloseHandle(p);
+
+        if (InterlockedCompareExchange(&ctx->stop_flag, 0, 0) == 0) {
+            Sleep(150);
+        }
     }
     return 0;
 }
@@ -806,12 +846,16 @@ int32_t sb_ext_run_nm_host(void) {
 
     NmRelayCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
-    ctx.hPipe = nm_connect_pipe(5);
+    InitializeCriticalSection(&ctx.nm_cs);
+    InitializeCriticalSection(&ctx.nm_write_cs);
+    ctx.hPipe = INVALID_HANDLE_VALUE;
     ctx.hStdout = hStdout;
 
-    HANDLE relay_th = NULL;
-    if (ctx.hPipe != INVALID_HANDLE_VALUE) {
-        relay_th = CreateThread(NULL, 0, nm_pipe_to_stdout_thread, &ctx, 0, NULL);
+    HANDLE relay_th = CreateThread(NULL, 0, nm_pipe_loop_thread, &ctx, 0, NULL);
+    if (!relay_th) {
+        DeleteCriticalSection(&ctx.nm_write_cs);
+        DeleteCriticalSection(&ctx.nm_cs);
+        return 1;
     }
 
     for (;;) {
@@ -821,47 +865,54 @@ int32_t sb_ext_run_nm_host(void) {
             break; /* clean EOF on stdin */
         }
 
-        if (ctx.hPipe == INVALID_HANDLE_VALUE) {
-            ctx.hPipe = nm_connect_pipe(1);
-            if (ctx.hPipe != INVALID_HANDLE_VALUE) {
-                if (relay_th) {
-                    WaitForSingleObject(relay_th, 500);
-                    CloseHandle(relay_th);
-                    relay_th = NULL;
-                }
-                InterlockedExchange(&ctx.stop, 0);
-                relay_th = CreateThread(NULL, 0, nm_pipe_to_stdout_thread, &ctx, 0, NULL);
+        if (nm_is_hello_frame((const char *)msg)) {
+            uint8_t *copy = (uint8_t *)malloc((size_t)mlen + 1u);
+            if (copy) {
+                memcpy(copy, msg, mlen);
+                copy[mlen] = '\0';
+                EnterCriticalSection(&ctx.nm_cs);
+                free(ctx.last_hello);
+                ctx.last_hello = copy;
+                ctx.last_hello_len = mlen;
+                LeaveCriticalSection(&ctx.nm_cs);
             }
         }
 
-        if (ctx.hPipe != INVALID_HANDLE_VALUE) {
-            if (!ext_pipe_write_frame(ctx.hPipe, msg, mlen)) {
-                InterlockedExchange(&ctx.stop, 1);
-                CancelIoEx(ctx.hPipe, NULL);
-                HANDLE old = ctx.hPipe;
-                ctx.hPipe = INVALID_HANDLE_VALUE;
-                CloseHandle(old);
-            }
+        EnterCriticalSection(&ctx.nm_write_cs);
+        EnterCriticalSection(&ctx.nm_cs);
+        HANDLE p = ctx.hPipe;
+        LeaveCriticalSection(&ctx.nm_cs);
+        if (p != INVALID_HANDLE_VALUE) {
+            (void)ext_pipe_write_frame(p, msg, mlen);
         }
+        LeaveCriticalSection(&ctx.nm_write_cs);
         free(msg);
     }
 
-    InterlockedExchange(&ctx.stop, 1);
-    if (ctx.hPipe != INVALID_HANDLE_VALUE) {
-        CancelIoEx(ctx.hPipe, NULL);
-        if (relay_th) {
-            WaitForSingleObject(relay_th, 1000);
-            CloseHandle(relay_th);
-            relay_th = NULL;
-        }
-        HANDLE old = ctx.hPipe;
-        ctx.hPipe = INVALID_HANDLE_VALUE;
-        CloseHandle(old);
+    InterlockedExchange(&ctx.stop_flag, 1);
+    EnterCriticalSection(&ctx.nm_cs);
+    HANDLE p = ctx.hPipe;
+    if (p != INVALID_HANDLE_VALUE) {
+        CancelIoEx(p, NULL);
     }
-    if (relay_th) {
-        WaitForSingleObject(relay_th, 1000);
-        CloseHandle(relay_th);
+    LeaveCriticalSection(&ctx.nm_cs);
+
+    WaitForSingleObject(relay_th, 2000);
+    CloseHandle(relay_th);
+
+    EnterCriticalSection(&ctx.nm_cs);
+    HANDLE leftover = ctx.hPipe;
+    ctx.hPipe = INVALID_HANDLE_VALUE;
+    free(ctx.last_hello);
+    ctx.last_hello = NULL;
+    ctx.last_hello_len = 0;
+    LeaveCriticalSection(&ctx.nm_cs);
+    if (leftover != INVALID_HANDLE_VALUE) {
+        CloseHandle(leftover);
     }
+
+    DeleteCriticalSection(&ctx.nm_write_cs);
+    DeleteCriticalSection(&ctx.nm_cs);
     return 0;
 }
 
