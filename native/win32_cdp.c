@@ -33,8 +33,10 @@
 #define CDP_TIMEOUT_MS 4000
 #define FETCH_MAX_RAW (256u * 1024u)
 
-extern int32_t sb_win_open_app(const uint8_t *name_ptr, uint64_t name_len);
-extern int32_t sb_win_ghost_active(void);
+extern int32_t  sb_win_open_app(const uint8_t *name_ptr, uint64_t name_len);
+extern int32_t  sb_win_ghost_active(void);
+extern int32_t  sb_ext_connected(void);
+extern uint64_t sb_ext_call(const char *method, int32_t ref_id, const char *arg, uint8_t *out_buf, uint64_t out_cap);
 
 static int g_wsa_ready = 0;
 
@@ -941,6 +943,7 @@ static int cdp_pick_page_ws(char *ws_path_out, size_t ws_cap, char *url_out, siz
  * ============================================================================ */
 
 int32_t sb_web_cdp_ready(void) {
+    if (!sb_win_ghost_active() && sb_ext_connected()) return 1;
     char ws[256];
     return cdp_pick_page_ws(ws, sizeof(ws), NULL, 0, NULL, 0, NULL, 0) ? 1 : 0;
 }
@@ -1181,6 +1184,9 @@ static const char *const k_js_snapshot =
     "})()";
 
 uint64_t sb_web_snapshot(uint8_t *out_buf, uint64_t out_cap) {
+    if (!sb_win_ghost_active() && sb_ext_connected()) {
+        return sb_ext_call("snapshot", 0, "", out_buf, out_cap);
+    }
     char ws[256];
     if (!cdp_pick_page_ws(ws, sizeof(ws), NULL, 0, NULL, 0, NULL, 0)) {
         return write_out(out_buf, out_cap, "ERR: CDP not ready on 127.0.0.1:9229");
@@ -1204,6 +1210,9 @@ uint64_t sb_web_goto(const uint8_t *url_ptr, uint64_t url_len, uint8_t *out_buf,
     }
     if (is_sensitive_url(url)) {
         return write_out(out_buf, out_cap, "ERR: sensitive URL blocked — use ask-human");
+    }
+    if (!sb_win_ghost_active() && sb_ext_connected()) {
+        return sb_ext_call("goto", 0, url, out_buf, out_cap);
     }
 
     char ws[256];
@@ -1277,6 +1286,9 @@ static int cdp_dispatch_mouse(const char *ws, const char *type, int x, int y, in
 
 uint64_t sb_web_click(int32_t ref_id, uint8_t *out_buf, uint64_t out_cap) {
     if (ref_id <= 0) return write_out(out_buf, out_cap, "ERR: invalid ref_id");
+    if (!sb_win_ghost_active() && sb_ext_connected()) {
+        return sb_ext_call("click", ref_id, "", out_buf, out_cap);
+    }
     char ws[256];
     if (!cdp_pick_page_ws(ws, sizeof(ws), NULL, 0, NULL, 0, NULL, 0)) {
         return write_out(out_buf, out_cap, "ERR: CDP not ready on 127.0.0.1:9229");
@@ -1336,6 +1348,17 @@ uint64_t sb_web_click(int32_t ref_id, uint8_t *out_buf, uint64_t out_cap) {
 
 uint64_t sb_web_fill(int32_t ref_id, const uint8_t *val_ptr, uint64_t val_len, uint8_t *out_buf, uint64_t out_cap) {
     if (ref_id <= 0) return write_out(out_buf, out_cap, "ERR: invalid ref_id");
+    if (!sb_win_ghost_active() && sb_ext_connected()) {
+        char ext_val[2048];
+        ext_val[0] = '\0';
+        if (val_ptr && val_len > 0) {
+            size_t n = (size_t)val_len;
+            if (n >= sizeof(ext_val)) n = sizeof(ext_val) - 1;
+            memcpy(ext_val, val_ptr, n);
+            ext_val[n] = '\0';
+        }
+        return sb_ext_call("fill", ref_id, ext_val, out_buf, out_cap);
+    }
     char ws[256];
     if (!cdp_pick_page_ws(ws, sizeof(ws), NULL, 0, NULL, 0, NULL, 0)) {
         return write_out(out_buf, out_cap, "ERR: CDP not ready on 127.0.0.1:9229");
@@ -1429,6 +1452,9 @@ uint64_t sb_web_find(const uint8_t *q_ptr, uint64_t q_len, uint8_t *out_buf, uin
     if (!copy_input_str(q_ptr, q_len, query, sizeof(query))) {
         return write_out(out_buf, out_cap, "ERR: empty search query");
     }
+    if (!sb_win_ghost_active() && sb_ext_connected()) {
+        return sb_ext_call("find", 0, query, out_buf, out_cap);
+    }
     char ws[256];
     if (!cdp_pick_page_ws(ws, sizeof(ws), NULL, 0, NULL, 0, NULL, 0)) {
         return write_out(out_buf, out_cap, "ERR: CDP not ready on 127.0.0.1:9229");
@@ -1495,6 +1521,9 @@ uint64_t sb_web_find(const uint8_t *q_ptr, uint64_t q_len, uint8_t *out_buf, uin
 uint64_t sb_web_read(const uint8_t *mode_ptr, uint64_t mode_len, uint8_t *out_buf, uint64_t out_cap) {
     char mode[64];
     copy_input_str(mode_ptr, mode_len, mode, sizeof(mode));
+    if (!sb_win_ghost_active() && sb_ext_connected()) {
+        return sb_ext_call("read", 0, mode, out_buf, out_cap);
+    }
 
     char ws[256];
     if (!cdp_pick_page_ws(ws, sizeof(ws), NULL, 0, NULL, 0, NULL, 0)) {
@@ -1558,6 +1587,9 @@ uint64_t sb_web_read(const uint8_t *mode_ptr, uint64_t mode_len, uint8_t *out_bu
 uint64_t sb_web_tabs(const uint8_t *act_ptr, uint64_t act_len, uint8_t *out_buf, uint64_t out_cap) {
     char act[1024];
     copy_input_str(act_ptr, act_len, act, sizeof(act));
+    if (!sb_win_ghost_active() && sb_ext_connected()) {
+        return sb_ext_call("tabs", 0, act, out_buf, out_cap);
+    }
 
     /* new <url> */
     if (_strnicmp(act, "new ", 4) == 0 || _stricmp(act, "new") == 0) {

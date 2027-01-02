@@ -102,6 +102,11 @@ pub extern service Win32Bridge {
     fn web_find_raw(q: [u8], mut out_buf: [u8]) -> u64 = "sb_web_find"
     fn web_read_raw(mode: [u8], mut out_buf: [u8]) -> u64 = "sb_web_read"
     fn web_tabs_raw(act: [u8], mut out_buf: [u8]) -> u64 = "sb_web_tabs"
+    fn ext_start_server() -> i32 = "sb_ext_start_server"
+    fn ext_connected() -> i32 = "sb_ext_connected"
+    fn ext_run_nm_host() -> i32 = "sb_ext_run_nm_host"
+    fn ext_install_raw(id: [u8], mut out_buf: [u8]) -> u64 = "sb_ext_install"
+    fn ext_status_raw(mut out_buf: [u8]) -> u64 = "sb_ext_status"
     fn gui_close() = "sb_gui_close"
 }
 
@@ -581,6 +586,47 @@ pub fn win_web_tabs(act: str) -> str needs { Win32Bridge } {
     let b = std.bytes.of_str(act)
     let buf: Vec<u8> = Vec.filled(8192u64, 0u8)
     let n = Win32Bridge.web_tabs_raw(b.view_of(), mut buf.items.slice_mut(0u64, 8192u64))
+    if n == 0u64 {
+        return ""
+    }
+    let slice = buf.view_of()[0u64..n]
+    try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        _ => "",
+    }
+}
+
+pub fn win_ext_start_server() -> bool needs { Win32Bridge } {
+    Win32Bridge.ext_start_server() != 0i32
+}
+
+pub fn win_ext_connected() -> bool needs { Win32Bridge } {
+    Win32Bridge.ext_connected() != 0i32
+}
+
+pub fn win_ext_run_nm_host() -> i32 needs { Win32Bridge } {
+    Win32Bridge.ext_run_nm_host()
+}
+
+pub fn win_ext_install(ext_id: str) -> str needs { Win32Bridge } {
+    let b = std.bytes.of_str(ext_id)
+    let buf: Vec<u8> = Vec.filled(2048u64, 0u8)
+    let n = Win32Bridge.ext_install_raw(b.view_of(), mut buf.items.slice_mut(0u64, 2048u64))
+    if n == 0u64 {
+        return ""
+    }
+    let slice = buf.view_of()[0u64..n]
+    try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        _ => "",
+    }
+}
+
+pub fn win_ext_status() -> str needs { Win32Bridge } {
+    let buf: Vec<u8> = Vec.filled(2048u64, 0u8)
+    let n = Win32Bridge.ext_status_raw(mut buf.items.slice_mut(0u64, 2048u64))
     if n == 0u64 {
         return ""
     }

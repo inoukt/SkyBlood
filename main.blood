@@ -16,6 +16,8 @@ fn format_help_text() -> str {
     h.push("  skyblood windows\n")
     h.push("  skyblood inspect\n")
     h.push("  skyblood web fetch <url> | snap\n")
+    h.push("  skyblood ext-install <id>\n")
+    h.push("  skyblood ext-status\n")
     h.push("  skyblood ocr\n")
     h.push("  skyblood ghost-demo\n")
     h.push("  skyblood hints [audit|prune [--dry-run]]\n")
@@ -40,7 +42,7 @@ fn format_help_text() -> str {
     h.push("  /capture [path.bmp]       save downscaled desktop screenshot\n")
     h.push("  /windows                  list visible open windows (state + size)\n")
     h.push("  /inspect                  dump live UI Automation text tree (no screenshot)\n")
-    h.push("  /web fetch|goto|snap|tabs|read  direct 0-token Web Engine shortcuts\n")
+    h.push("  /web fetch|goto|snap|tabs|read|ext  direct 0-token Web Engine shortcuts\n")
     h.push("  /hints [audit]            show or audit cached per-app automation hints\n")
     h.push("  /workflows [clear [app]]  list or reset promoted 0-token local workflows\n")
     h.push("  /stats                    show session performance & local turn savings\n")
@@ -100,7 +102,10 @@ fn format_doctor() -> str needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
     out.push("  [READY  ] Native Win32 (screen ${sz.0}x${sz.1}, active=\"$win\")\n")
     out.push("  [READY  ] Window Lock: $lk_msg\n")
     out.push("  [$seed_tag] seed-hints.json $seed_msg (cached hints: ${st.hints.len()})\n")
+    let ext_st = win_ext_status()
+    let ext_line = if ext_st.is_empty() { "inactive" } else { ext_st.replace("\n", " | ") }
     out.push("  [$wr_tag] Folder writable: $dir\n")
+    out.push("  [READY  ] Ext bridge: $ext_line\n")
     out.push("\nDefault auto backend: ${backend_name(auto_pick)}\n")
     if !has_any_ai_backend() {
         out.push("Tip: No AI CLI installed yet — run `skyblood setup` (or restart GUI) to install agy, codex, or claude.\n")
@@ -427,6 +432,7 @@ fn format_gui_status(s: Session) -> str needs { std.sys.Env, std.sys.Fs, Win32Br
 }
 
 fn run_gui(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, use_saved: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, Win32Bridge } {
+    let _ = win_ext_start_server()
     let s = new_session(backend, mode)
     let loaded_prefs = load_prefs()
     if use_saved {
@@ -612,6 +618,8 @@ fn run_gui(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, use
                     let sub = if req.len() > 5u64 { req[5u64..req.len()].trim() } else { "snap" }
                     let out = if sub == "snap" {
                         win_web_snapshot()
+                    } else if sub == "ext" {
+                        win_ext_status()
                     } else if sub == "tabs" {
                         win_web_tabs("list")
                     } else if sub == "read" {
@@ -623,7 +631,7 @@ fn run_gui(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, use
                     } else if sub.starts_with("goto ") {
                         win_web_goto(normalize_web_url_or_search(sub[5u64..sub.len()].trim()))
                     } else {
-                        "Usage: /web fetch <url> | goto <url> | snap | tabs | read [table]"
+                        "Usage: /web fetch <url> | goto <url> | snap | tabs | read [table] | ext"
                     }
                     gui_append_log("$out\n\n")
                 } else if req == "/ocr" {
@@ -718,6 +726,7 @@ fn run_gui(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, use
 }
 
 fn run_chat(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, use_saved: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, Win32Bridge } {
+    let _ = win_ext_start_server()
     let s = new_session(backend, mode)
     if use_saved {
         apply_prefs_to_session(mut s, load_prefs())
@@ -767,6 +776,8 @@ fn run_chat(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, us
             let sub = if line.len() > 5u64 { line[5u64..line.len()].trim() } else { "snap" }
             let out = if sub == "snap" {
                 win_web_snapshot()
+            } else if sub == "ext" {
+                win_ext_status()
             } else if sub == "tabs" {
                 win_web_tabs("list")
             } else if sub == "read" {
@@ -778,7 +789,7 @@ fn run_chat(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, us
             } else if sub.starts_with("goto ") {
                 win_web_goto(normalize_web_url_or_search(sub[5u64..sub.len()].trim()))
             } else {
-                "Usage: /web fetch <url> | goto <url> | snap | tabs | read [table]"
+                "Usage: /web fetch <url> | goto <url> | snap | tabs | read [table] | ext"
             }
             print_out("$out\n")
         } else if line == "/hints" {
@@ -947,6 +958,10 @@ fn run_chat(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, us
 }
 
 pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, Win32Bridge } {
+    if !args.is_empty() && args[0u64].trim() == "--nm-host" {
+        let rc = win_ext_run_nm_host()
+        return if rc == 0i32 { 0u8 } else { 1u8 }
+    }
     if args.is_empty() {
         print_help()
         print_out("\n")
@@ -1085,6 +1100,20 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
         print_out("${res.1}\n")
         return if res.0 { 0u8 } else { 1u8 }
     }
+    if cmd == "ext-install" {
+        if args.len() < 2u64 {
+            print_out("Usage: skyblood ext-install <extension-id>\n")
+            return 2u8
+        }
+        let out = win_ext_install(args[1u64])
+        print_out("$out\n")
+        return if out.starts_with("ERR:") { 1u8 } else { 0u8 }
+    }
+    if cmd == "ext-status" {
+        let out = win_ext_status()
+        print_out("$out\n")
+        return 0u8
+    }
     if cmd == "web" {
         if args.len() >= 2u64 && args[1u64] == "snap" {
             let out = win_web_snapshot()
@@ -1175,6 +1204,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
         return run_gui(parsed.0, parsed.1, parsed.2, parsed.3, use_saved)
     }
     if cmd == "ask" {
+        let _ = win_ext_start_server()
         let parsed = parse_flags_and_rest(args, 1u64)
         if parsed.4.is_empty() {
             print_out("Usage: skyblood ask [--backend ...] [--model NAME] [--mode ...] [--native] <request>\n")

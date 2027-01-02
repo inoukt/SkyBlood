@@ -16,6 +16,7 @@ Package {
             "sb_midi_*",
             "sb_cli_*",
             "sb_web_*",
+            "sb_ext_*",
         ]
         windows: Link {
             c_sources: [
@@ -34,6 +35,7 @@ Package {
                 "native/win32_record.c",
                 "native/win32_ghost.c",
                 "native/win32_cdp.c",
+                "native/win32_ext.c",
             ]
             libs: [
                 "user32",
@@ -49,6 +51,7 @@ Package {
                 "winmm",
                 "windowscodecs",
                 "winhttp",
+                "advapi32",
             ]
         }
     }

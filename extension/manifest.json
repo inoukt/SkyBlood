@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "SkyBlood Companion Bridge",
+  "version": "0.6.1",
+  "description": "Opt-in single-tab companion bridge connecting the current browser tab to SkyBlood via Native Messaging.",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "nativeMessaging",
+    "tabs"
+  ],
+  "action": {
+    "default_title": "Click to Attach/Detach SkyBlood on THIS tab"
+  },
+  "background": {
+    "service_worker": "background.js"
+  }
+}

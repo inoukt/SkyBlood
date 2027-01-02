@@ -145,7 +145,7 @@ foreach ($sc in $selected) {
     }
 }
 
-$passCount = ($results | Where-Object { $_.passed }).Count
+$passCount = @($results | Where-Object { $_.passed }).Count
 $failCount = $results.Count - $passCount
 $sumTok = ($results | Measure-Object -Property tokens -Sum).Sum
 Write-Host ""
