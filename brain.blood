@@ -347,8 +347,13 @@ priv fn build_hop_prompt(mut s: Session, request: str, include_windows: bool, in
             }
             let use_cdp_snap = cdp_ready && !web_snap_raw.is_empty() && is_browser_win
             s.web_snap_active = use_cdp_snap
+            let upload_hint = if web_snap_raw.contains("file-upload") {
+                "  web upload @eN \"C:\\path\\file.png\" (file input present on page)\n"
+            } else {
+                ""
+            }
             let web_engine_block = if use_cdp_snap {
-                "\nWEB ENGINE (LIVE — output plain-text SkyBlood DSL lines directly and SkyBlood executes them; do NOT claim tools are missing, do NOT re-emit web goto for the current URL, and do NOT put observe before web fill/click — emit web fill @eN / web click @eN directly!):\n  web click @eN | web fill @eN \"val\" | web find \"query\" | web read [table] | web goto \"new-url\" | web tab \"action\"\n"
+                "\nWEB ENGINE (LIVE — output plain-text SkyBlood DSL lines directly and SkyBlood executes them; do NOT claim tools are missing, do NOT re-emit web goto for the current URL, and do NOT put observe before web fill/click — emit web fill @eN / web click @eN directly!):\n  web click @eN | web fill @eN \"val\" | web find \"query\" | web read [table] | web goto \"new-url\" | web tab \"action\"\n$upload_hint"
             } else if is_web_ctx {
                 "\nWEB ENGINE (ACTIVE — output plain-text SkyBlood DSL lines directly and SkyBlood executes them; web goto auto-launches Ghost Browser so do NOT emit open \"chrome\"/\"Ghost Browser\" first; emit observe after web goto to read @eN refs):\n  web goto \"url-or-query\" | web click @eN | web fill @eN \"val\" | web find \"query\"\n  web read [table] | web tabs | web tab \"action\" | web fetch \"https://...\"\n"
             } else {

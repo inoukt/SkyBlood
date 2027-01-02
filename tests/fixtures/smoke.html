@@ -30,6 +30,7 @@
     <thead><tr><th>#</th><th>Text</th></tr></thead>
     <tbody><tr><td>1</td><td>SEED_ROW_OK</td></tr></tbody>
   </table>
+  <input id="fileInput" type="file" onchange="onFilePick(this)" />
   <canvas id="pad" width="420" height="180"></canvas>
   <script>
     let count = 1;
@@ -46,6 +47,11 @@
     function toggleModal() {
       const m = document.getElementById('modal');
       m.style.display = (m.style.display === 'block') ? 'none' : 'block';
+    }
+    function onFilePick(el) {
+      if (el && el.files && el.files.length > 0) {
+        document.getElementById('status').textContent = 'STATUS: UPLOADED ' + el.files[0].name;
+      }
     }
   </script>
 </body>

@@ -146,6 +146,9 @@ fn exec_sim_cmd(mut d: DesktopState, cmd: Cmd) -> ExecStatus {
         Cmd.WebFill { value, .. } => {
             d.typed_log.push(value.clone())
         },
+        Cmd.WebUpload { path, .. } => {
+            d.typed_log.push(path.clone())
+        },
         Cmd.WebFind { .. } => {},
         Cmd.WebRead { .. } => {},
         Cmd.WebTab { .. } => {},
@@ -177,6 +180,10 @@ fn exec_web_native(mut d: DesktopState, cmd: Cmd) -> (ExecStatus, str) needs { W
             d.typed_log.push(value.clone())
             win_web_fill(ref_id, value)
         },
+        Cmd.WebUpload { ref_id, path } => {
+            d.typed_log.push(path.clone())
+            win_web_upload(ref_id, path)
+        },
         Cmd.WebFind { query } => win_web_find(query),
         Cmd.WebRead { mode } => win_web_read(mode),
         Cmd.WebTab { action } => win_web_tabs(action),
@@ -196,6 +203,7 @@ fn is_web_cmd(cmd: Cmd) -> bool {
         Cmd.WebGoto { .. } => true,
         Cmd.WebClick { .. } => true,
         Cmd.WebFill { .. } => true,
+        Cmd.WebUpload { .. } => true,
         Cmd.WebFind { .. } => true,
         Cmd.WebRead { .. } => true,
         Cmd.WebTab { .. } => true,
@@ -337,6 +345,7 @@ fn exec_native_cmd(mut d: DesktopState, cmd: Cmd) -> ExecStatus needs { Win32Bri
         Cmd.WebGoto { .. } => -1i32,
         Cmd.WebClick { .. } => -1i32,
         Cmd.WebFill { .. } => -1i32,
+        Cmd.WebUpload { .. } => -1i32,
         Cmd.WebFind { .. } => -1i32,
         Cmd.WebRead { .. } => -1i32,
         Cmd.WebTab { .. } => -1i32,

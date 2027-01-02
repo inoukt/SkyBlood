@@ -99,6 +99,7 @@ pub extern service Win32Bridge {
     fn web_snapshot_raw(mut out_buf: [u8]) -> u64 = "sb_web_snapshot"
     fn web_click_raw(ref_id: i32, mut out_buf: [u8]) -> u64 = "sb_web_click"
     fn web_fill_raw(ref_id: i32, val: [u8], mut out_buf: [u8]) -> u64 = "sb_web_fill"
+    fn web_upload_raw(ref_id: i32, path: [u8], mut out_buf: [u8]) -> u64 = "sb_web_upload"
     fn web_find_raw(q: [u8], mut out_buf: [u8]) -> u64 = "sb_web_find"
     fn web_read_raw(mode: [u8], mut out_buf: [u8]) -> u64 = "sb_web_read"
     fn web_tabs_raw(act: [u8], mut out_buf: [u8]) -> u64 = "sb_web_tabs"
@@ -541,6 +542,22 @@ pub fn win_web_fill(ref_id: i64, val: str) -> str needs { Win32Bridge } {
     let b = std.bytes.of_str(val)
     let buf: Vec<u8> = Vec.filled(12288u64, 0u8)
     let n = Win32Bridge.web_fill_raw(id, b.view_of(), mut buf.items.slice_mut(0u64, 12288u64))
+    if n == 0u64 {
+        return ""
+    }
+    let slice = buf.view_of()[0u64..n]
+    try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        _ => "",
+    }
+}
+
+pub fn win_web_upload(ref_id: i64, path: str) -> str needs { Win32Bridge } {
+    let id = std.num.clamp(ref_id, 0i64, 100000i64).to_i32()
+    let b = std.bytes.of_str(path)
+    let buf: Vec<u8> = Vec.filled(12288u64, 0u8)
+    let n = Win32Bridge.web_upload_raw(id, b.view_of(), mut buf.items.slice_mut(0u64, 12288u64))
     if n == 0u64 {
         return ""
     }

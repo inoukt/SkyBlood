@@ -35,6 +35,7 @@ pub enum Cmd {
     WebGoto { url: str },
     WebClick { ref_id: i64 },
     WebFill { ref_id: i64, value: str },
+    WebUpload { ref_id: i64, path: str },
     WebFind { query: str },
     WebRead { mode: str },
     WebTab { action: str },
@@ -109,6 +110,7 @@ pub fn format_cmd(cmd: Cmd) -> str {
         Cmd.WebGoto { url } => "web goto \"$url\"",
         Cmd.WebClick { ref_id } => "web click @e$ref_id",
         Cmd.WebFill { ref_id, value } => "web fill @e$ref_id \"$value\"",
+        Cmd.WebUpload { ref_id, path } => "web upload @e$ref_id \"$path\"",
         Cmd.WebFind { query } => "web find \"$query\"",
         Cmd.WebRead { mode } => if mode.is_empty() { "web read" } else { "web read $mode" },
         Cmd.WebTab { action } => if action.is_empty() { "web tabs" } else { "web tab \"$action\"" },
@@ -540,6 +542,19 @@ pub fn parse_line(raw: str) -> Option<Cmd> fails { ParseError } {
                 .None => fail ParseError { line: body, reason: "web fill needs @eN \"value\"" },
             }
         }
+        if sub_v == "upload" {
+            let fp = split_verb(sub_r)
+            match parse_web_ref_id(fp.0) {
+                .Some(id) => {
+                    let p = unquote(fp.1).trim()
+                    if p.is_empty() {
+                        fail ParseError { line: body, reason: "web upload needs @eN \"<path>\"" }
+                    }
+                    return .Some(Cmd.WebUpload { ref_id: id, path: p })
+                },
+                .None => fail ParseError { line: body, reason: "web upload needs @eN \"<path>\"" },
+            }
+        }
         if sub_v == "find" {
             let q = unquote(sub_r).trim()
             if q.is_empty() {
@@ -561,7 +576,7 @@ pub fn parse_line(raw: str) -> Option<Cmd> fails { ParseError } {
             }
             return .Some(Cmd.WebTab { action: act })
         }
-        fail ParseError { line: body, reason: "web needs goto|click|fill|select|find|read|tabs|tab|fetch" }
+        fail ParseError { line: body, reason: "web needs goto|click|fill|select|upload|find|read|tabs|tab|fetch" }
     }
     if verb == "observe" || verb == "reobserve" || verb == "inspect" {
         return .Some(Cmd.Observe { reason: unquote(rest) })

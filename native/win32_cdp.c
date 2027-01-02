@@ -826,24 +826,26 @@ static int cdp_ws_open(const char *ws_path, SOCKET *sock_out) {
     return 1;
 }
 
-static int cdp_ws_cmd(const char *ws_path, int cmd_id, const char *json_cmd, char *resp_out, size_t resp_cap) {
-    SOCKET s = INVALID_SOCKET;
-    if (!cdp_ws_open(ws_path, &s)) return 0;
+static int cdp_ws_send_recv(SOCKET s, int cmd_id, const char *json_cmd, char *resp_out, size_t resp_cap) {
     if (!ws_send_frame(s, 0x1, (const uint8_t *)json_cmd, strlen(json_cmd))) {
-        closesocket(s);
         return 0;
     }
     char id_pat[48];
     snprintf(id_pat, sizeof(id_pat), "\"id\":%d", cmd_id);
-    int ok = 0;
     for (int tries = 0; tries < 24; tries++) {
         size_t mlen = 0;
         if (!ws_recv_text_message(s, resp_out, resp_cap, &mlen)) break;
         if (strstr(resp_out, id_pat) != NULL) {
-            ok = 1;
-            break;
+            return 1;
         }
     }
+    return 0;
+}
+
+static int cdp_ws_cmd(const char *ws_path, int cmd_id, const char *json_cmd, char *resp_out, size_t resp_cap) {
+    SOCKET s = INVALID_SOCKET;
+    if (!cdp_ws_open(ws_path, &s)) return 0;
+    int ok = cdp_ws_send_recv(s, cmd_id, json_cmd, resp_out, resp_cap);
     closesocket(s);
     return ok;
 }
@@ -1491,6 +1493,190 @@ uint64_t sb_web_fill(int32_t ref_id, const uint8_t *val_ptr, uint64_t val_len, u
     char *snap = (char *)malloc(snap_cap + 64);
     if (!snap) return write_out(out_buf, out_cap, "ERR: out of memory");
     int hdr = format_action_receipt(snap, snap_cap, "Filled", ref_id, lbl, &pre_st, &post_st, "");
+    if (hdr < 0) hdr = 0;
+    if ((size_t)hdr < snap_cap) {
+        (void)cdp_ws_eval(ws, k_js_snapshot, snap + hdr, snap_cap - (size_t)hdr);
+    }
+    uint64_t n = write_out_len(out_buf, out_cap, snap, strlen(snap));
+    free(snap);
+    return n;
+}
+
+static int is_sensitive_upload_path(const char *path) {
+    if (!path || !path[0]) return 1;
+    char norm[1024];
+    size_t i = 0;
+    for (; path[i] && i + 1 < sizeof(norm); i++) {
+        char c = path[i];
+        if (c == '/') c = '\\';
+        norm[i] = (char)tolower((unsigned char)c);
+    }
+    norm[i] = '\0';
+    static const char *const k_blocked[] = {
+        ".env", ".pem", ".key", ".p12", ".pfx", ".kdbx",
+        "id_rsa", "id_ed25519", "credentials", "secrets",
+        "wallet.dat", "login data", "cookies",
+        "\\.ssh\\", "\\.aws\\", "\\.gnupg\\",
+        "\\chrome\\user data", "\\edge\\user data"
+    };
+    for (size_t k = 0; k < sizeof(k_blocked) / sizeof(k_blocked[0]); k++) {
+        if (strstr(norm, k_blocked[k]) != NULL) return 1;
+    }
+    return 0;
+}
+
+uint64_t sb_web_upload(int32_t ref_id, const uint8_t *path_ptr, uint64_t path_len, uint8_t *out_buf, uint64_t out_cap) {
+    if (!sb_win_ghost_active() && sb_ext_connected()) {
+        return write_out(out_buf, out_cap, "ERR: web upload requires Ghost CDP (MV3 content scripts cannot read arbitrary disk paths)");
+    }
+    if (ref_id <= 0) {
+        return write_out(out_buf, out_cap, "ERR: invalid ref_id");
+    }
+    char raw_path[600];
+    if (!copy_input_str(path_ptr, path_len, raw_path, sizeof(raw_path))) {
+        return write_out(out_buf, out_cap, "ERR: empty file path");
+    }
+    /* Strip surrounding matching quotes if caller passed them */
+    size_t rlen = strlen(raw_path);
+    if (rlen >= 2 && ((raw_path[0] == '"' && raw_path[rlen - 1] == '"') ||
+                      (raw_path[0] == '\'' && raw_path[rlen - 1] == '\''))) {
+        memmove(raw_path, raw_path + 1, rlen - 2);
+        raw_path[rlen - 2] = '\0';
+        rlen -= 2;
+    }
+    if (rlen == 0 || rlen > 512) {
+        return write_out(out_buf, out_cap, "ERR: invalid file path length");
+    }
+    if (is_sensitive_upload_path(raw_path)) {
+        return write_out(out_buf, out_cap, "ERR: sensitive file upload blocked");
+    }
+
+    wchar_t wraw[600];
+    if (MultiByteToWideChar(CP_UTF8, 0, raw_path, -1, wraw, 600) <= 0) {
+        return write_out(out_buf, out_cap, "ERR: invalid UTF-8 file path");
+    }
+    wchar_t wabs[1024];
+    DWORD flen = GetFullPathNameW(wraw, 1024, wabs, NULL);
+    if (flen == 0 || flen >= 1024) {
+        return write_out(out_buf, out_cap, "ERR: could not resolve file path");
+    }
+    DWORD attr = GetFileAttributesW(wabs);
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return write_out(out_buf, out_cap, "ERR: file not found");
+    }
+
+    char abs_path[1024];
+    if (WideCharToMultiByte(CP_UTF8, 0, wabs, -1, abs_path, sizeof(abs_path), NULL, NULL) <= 0) {
+        return write_out(out_buf, out_cap, "ERR: file path conversion failed");
+    }
+    if (is_sensitive_upload_path(abs_path)) {
+        return write_out(out_buf, out_cap, "ERR: sensitive file upload blocked");
+    }
+
+    const char *base = strrchr(abs_path, '\\');
+    const char *base2 = strrchr(abs_path, '/');
+    if (base2 && (!base || base2 > base)) base = base2;
+    base = base ? (base + 1) : abs_path;
+
+    char ws[256];
+    if (!cdp_pick_page_ws(ws, sizeof(ws), NULL, 0, NULL, 0, NULL, 0)) {
+        return write_out(out_buf, out_cap, "ERR: CDP not ready on 127.0.0.1:9229");
+    }
+
+    /* Keep DOM.getDocument, DOM.querySelector, and DOM.setFileInputFiles on ONE WebSocket
+     * because CDP nodeIds are scoped to the open session. */
+    SOCKET s = INVALID_SOCKET;
+    if (!cdp_ws_open(ws, &s)) {
+        return write_out(out_buf, out_cap, "ERR: CDP WebSocket connect failed");
+    }
+
+    /* Step 1: verify element exists and is <input type="file"> */
+    char check_js[384];
+    snprintf(check_js, sizeof(check_js),
+             "(() => {"
+             "  const el = document.querySelector('[data-sb-ref=\"%d\"]');"
+             "  if (!el) return 'NOT_FOUND';"
+             "  if (el.tagName.toLowerCase() !== 'input' || (el.type || '').toLowerCase() !== 'file') return 'NOT_FILE';"
+             "  return 'OK';"
+             "})()",
+             (int)ref_id);
+
+    char cmd_buf[3072];
+    char resp_buf[8192];
+    size_t pos = (size_t)snprintf(cmd_buf, sizeof(cmd_buf),
+                                  "{\"id\":1,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"");
+    json_escape_append(cmd_buf, sizeof(cmd_buf), &pos, check_js);
+    pos += (size_t)snprintf(cmd_buf + pos, sizeof(cmd_buf) - pos, "\",\"returnByValue\":true}}");
+
+    char check_val[64] = {0};
+    if (!cdp_ws_send_recv(s, 1, cmd_buf, resp_buf, sizeof(resp_buf))) {
+        closesocket(s);
+        return write_out(out_buf, out_cap, "ERR: CDP file input check failed");
+    }
+    json_get_string_field(resp_buf, NULL, "value", check_val, sizeof(check_val));
+    if (strcmp(check_val, "NOT_FOUND") == 0) {
+        closesocket(s);
+        char msg[96];
+        snprintf(msg, sizeof(msg), "ERR: @e%d not found", (int)ref_id);
+        return write_out(out_buf, out_cap, msg);
+    }
+    if (strcmp(check_val, "NOT_FILE") == 0) {
+        closesocket(s);
+        char msg[96];
+        snprintf(msg, sizeof(msg), "ERR: @e%d is not a file input", (int)ref_id);
+        return write_out(out_buf, out_cap, msg);
+    }
+
+    /* Step 2: DOM.getDocument */
+    if (!cdp_ws_send_recv(s, 2, "{\"id\":2,\"method\":\"DOM.getDocument\",\"params\":{\"depth\":0}}",
+                          resp_buf, sizeof(resp_buf))) {
+        closesocket(s);
+        return write_out(out_buf, out_cap, "ERR: CDP DOM.getDocument failed");
+    }
+    long root_id = 0;
+    const char *root_obj = strstr(resp_buf, "\"root\"");
+    if (!root_obj || !json_get_int_field(root_obj, NULL, "nodeId", &root_id) || root_id <= 0) {
+        closesocket(s);
+        return write_out(out_buf, out_cap, "ERR: CDP DOM root nodeId missing");
+    }
+
+    /* Step 3: DOM.querySelector */
+    snprintf(cmd_buf, sizeof(cmd_buf),
+             "{\"id\":3,\"method\":\"DOM.querySelector\",\"params\":{\"nodeId\":%ld,\"selector\":\"[data-sb-ref=\\\"%d\\\"]\"}}",
+             root_id, (int)ref_id);
+    if (!cdp_ws_send_recv(s, 3, cmd_buf, resp_buf, sizeof(resp_buf))) {
+        closesocket(s);
+        return write_out(out_buf, out_cap, "ERR: CDP DOM.querySelector failed");
+    }
+    long el_node_id = 0;
+    if (!json_get_int_field(resp_buf, NULL, "nodeId", &el_node_id) || el_node_id <= 0) {
+        closesocket(s);
+        char msg[96];
+        snprintf(msg, sizeof(msg), "ERR: @e%d not found", (int)ref_id);
+        return write_out(out_buf, out_cap, msg);
+    }
+
+    /* Step 4: DOM.setFileInputFiles */
+    pos = (size_t)snprintf(cmd_buf, sizeof(cmd_buf),
+                           "{\"id\":4,\"method\":\"DOM.setFileInputFiles\",\"params\":{\"nodeId\":%ld,\"files\":[\"",
+                           el_node_id);
+    json_escape_append(cmd_buf, sizeof(cmd_buf), &pos, abs_path);
+    pos += (size_t)snprintf(cmd_buf + pos, sizeof(cmd_buf) - pos, "\"]}}");
+
+    if (!cdp_ws_send_recv(s, 4, cmd_buf, resp_buf, sizeof(resp_buf)) ||
+        strstr(resp_buf, "\"error\"") != NULL) {
+        closesocket(s);
+        return write_out(out_buf, out_cap, "ERR: CDP DOM.setFileInputFiles failed");
+    }
+    closesocket(s);
+
+    /* Step 5: settle for onchange handlers and return receipt + fresh snapshot */
+    Sleep(150);
+
+    size_t snap_cap = (out_cap > 0 && out_cap < 131072) ? (size_t)out_cap : 32768;
+    char *snap = (char *)malloc(snap_cap + 64);
+    if (!snap) return write_out(out_buf, out_cap, "ERR: out of memory");
+    int hdr = snprintf(snap, snap_cap, "Receipt: Uploaded \"%s\" -> @e%d\n", base, (int)ref_id);
     if (hdr < 0) hdr = 0;
     if ((size_t)hdr < snap_cap) {
         (void)cdp_ws_eval(ws, k_js_snapshot, snap + hdr, snap_cap - (size_t)hdr);

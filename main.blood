@@ -630,8 +630,17 @@ fn run_gui(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, use
                         win_web_fetch(unquote(sub[6u64..sub.len()].trim()))
                     } else if sub.starts_with("goto ") {
                         win_web_goto(normalize_web_url_or_search(sub[5u64..sub.len()].trim()))
+                    } else if sub.starts_with("upload ") {
+                        try {
+                            match parse_line("web $sub")? {
+                                .Some(Cmd.WebUpload { ref_id, path }) => win_web_upload(ref_id, path),
+                                _ => "Usage: /web upload @eN <path>",
+                            }
+                        } catch {
+                            _ => "Usage: /web upload @eN <path>",
+                        }
                     } else {
-                        "Usage: /web fetch <url> | goto <url> | snap | tabs | read [table] | ext"
+                        "Usage: /web fetch <url> | goto <url> | snap | tabs | read [table] | upload @eN <path> | ext"
                     }
                     gui_append_log("$out\n\n")
                 } else if req == "/ocr" {
@@ -788,8 +797,17 @@ fn run_chat(backend: BackendKind, mode: Mode, model: str, target: ExecTarget, us
                 win_web_fetch(unquote(sub[6u64..sub.len()].trim()))
             } else if sub.starts_with("goto ") {
                 win_web_goto(normalize_web_url_or_search(sub[5u64..sub.len()].trim()))
+            } else if sub.starts_with("upload ") {
+                try {
+                    match parse_line("web $sub")? {
+                        .Some(Cmd.WebUpload { ref_id, path }) => win_web_upload(ref_id, path),
+                        _ => "Usage: /web upload @eN <path>",
+                    }
+                } catch {
+                    _ => "Usage: /web upload @eN <path>",
+                }
             } else {
-                "Usage: /web fetch <url> | goto <url> | snap | tabs | read [table] | ext"
+                "Usage: /web fetch <url> | goto <url> | snap | tabs | read [table] | upload @eN <path> | ext"
             }
             print_out("$out\n")
         } else if line == "/hints" {

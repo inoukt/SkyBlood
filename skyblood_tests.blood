@@ -1208,3 +1208,23 @@ test "click @eN parses as WebClick while click #N stays ClickElement" {
     assert parse_line("right-click @e3")? is .Some(Cmd.WebClick { ref_id: 3i64 })
     assert parse_line("click #15")? is .Some(Cmd.ClickElement { id: 15i64, button: 0i64, count: 1i64 })
 }
+
+test "web upload parsing, formatting, and sensitive path safety gating" {
+    let c_up = parse_line("web upload @e4 \"D:\\test.txt\"")?
+    assert c_up is .Some(Cmd.WebUpload { ref_id: 4i64, path: "D:\\test.txt" })
+    assert format_cmd(Cmd.WebUpload { ref_id: 4i64, path: "D:\\test.txt" }) == "web upload @e4 \"D:\\test.txt\""
+    assert parse_line("web upload #2 D:\\photo.png")? is .Some(Cmd.WebUpload { ref_id: 2i64, path: "D:\\photo.png" })
+    assert parse_line("web upload 3 \"D:\\doc.pdf\"")? is .Some(Cmd.WebUpload { ref_id: 3i64, path: "D:\\doc.pdf" })
+
+    // Normal uploads (including C:\Users\...) require Confirm, not Deny.
+    assert evaluate_cmd(Cmd.WebUpload { ref_id: 4i64, path: "D:\\test.txt" }).risk == Risk.Confirm
+    assert evaluate_cmd(Cmd.WebUpload { ref_id: 4i64, path: "C:\\Users\\inouk\\Pictures\\photo.png" }).risk == Risk.Confirm
+
+    // Sensitive files and credential dirs are hard-denied.
+    assert evaluate_cmd(Cmd.WebUpload { ref_id: 4i64, path: "D:\\proj\\.env" }).risk == Risk.Deny
+    assert evaluate_cmd(Cmd.WebUpload { ref_id: 4i64, path: "C:\\Users\\inouk\\.ssh\\id_rsa" }).risk == Risk.Deny
+    assert evaluate_cmd(Cmd.WebUpload { ref_id: 4i64, path: "D:\\keys\\server.pem" }).risk == Risk.Deny
+    assert evaluate_cmd(Cmd.WebUpload { ref_id: 4i64, path: "D:\\app\\credentials.json" }).risk == Risk.Deny
+    assert evaluate_cmd(Cmd.WebUpload { ref_id: 4i64, path: "D:\\app\\secrets.yaml" }).risk == Risk.Deny
+    assert evaluate_cmd(Cmd.WebUpload { ref_id: 4i64, path: "C:\\Users\\inouk\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Login Data" }).risk == Risk.Deny
+}

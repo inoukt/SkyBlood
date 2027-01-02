@@ -160,6 +160,33 @@ fn is_sensitive_web_url(low: str) -> bool {
         || low.contains("checkout") || low.contains("billing") || low.contains("accounts.google")
 }
 
+pub fn is_sensitive_upload_path(path: str) -> bool {
+    let norm = std.text.ascii_lower_str(path.trim()).replace("/", "\\")
+    norm.contains(".env")
+        || norm.contains(".pem")
+        || norm.contains(".key")
+        || norm.contains(".p12")
+        || norm.contains(".pfx")
+        || norm.contains(".kdbx")
+        || norm.contains("id_rsa")
+        || norm.contains("id_ed25519")
+        || norm.contains("credentials")
+        || norm.contains("secrets")
+        || norm.contains("password")
+        || norm.contains("passwd")
+        || norm.contains("wallet.dat")
+        || norm.contains("seed")
+        || norm.contains("login data")
+        || norm.contains("cookies")
+        || norm.contains("\\.ssh\\")
+        || norm.contains("\\.aws\\")
+        || norm.contains("\\.gnupg\\")
+        || norm.contains("\\chrome\\user data")
+        || norm.contains("\\edge\\user data")
+        || norm.contains("ntds")
+        || norm.contains("\\sam")
+}
+
 pub fn evaluate_cmd_with_label(cmd: Cmd, resolved_elem_label: str) -> Verdict {
     let base = evaluate_cmd(cmd)
     if base.risk == Risk.Safe {
@@ -269,6 +296,12 @@ pub fn evaluate_cmd(cmd: Cmd) -> Verdict {
                 .None => {},
             }
             Verdict { risk: Risk.Safe, reason: "fills web form element" }
+        },
+        Cmd.WebUpload { path, .. } => {
+            if is_sensitive_upload_path(path) {
+                return Verdict { risk: Risk.Deny, reason: "sensitive file upload blocked" }
+            }
+            Verdict { risk: Risk.Confirm, reason: "uploads local file to webpage" }
         },
         Cmd.WebFind { .. } => Verdict { risk: Risk.Safe, reason: "read-only web search" },
         Cmd.WebRead { .. } => Verdict { risk: Risk.Safe, reason: "read-only web content extract" },
