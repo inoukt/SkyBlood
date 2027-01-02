@@ -474,6 +474,15 @@ pub fn research_app(mut s: Session, app_name: str) -> (bool, str) needs { std.sy
     let tip = ""
     let saved_skills = 0u64
     let saved_pitfalls = 0u64
+    let verified_skills = 0u64
+    let active_snap_low = {
+        let aw = win_active_window()
+        if !aw.is_empty() && std.text.ascii_lower_str(aw).contains(low_tgt) {
+            std.text.ascii_lower_str(win_ui_snapshot())
+        } else {
+            ""
+        }
+    }
     let summary = ""
     for raw_l in reply.raw_text.lines() {
         let l = raw_l.trim()
@@ -485,7 +494,13 @@ pub fn research_app(mut s: Session, app_name: str) -> (bool, str) needs { std.sy
             let v = sanitize_learned_hint(target, l[6u64..l.len()].trim())
             if !v.is_empty() && record_app_memory(target, v, false) {
                 saved_skills = saved_skills + 1u64
-                summary.push("  + skill: $v\n")
+                let tag = if !active_snap_low.is_empty() && v.contains("\"") {
+                    verified_skills = verified_skills + 1u64
+                    " [live-checked]"
+                } else {
+                    ""
+                }
+                summary.push("  + skill$tag: $v\n")
             }
         } else if low.starts_with("pitfall:") {
             let v = sanitize_learned_hint(target, l[8u64..l.len()].trim())
@@ -504,8 +519,8 @@ pub fn research_app(mut s: Session, app_name: str) -> (bool, str) needs { std.sy
     if !tip.is_empty() {
         add_or_update_hint(target, tip)
     }
-    log_debug("AUTO-LEARN ($target, ${reply.elapsed_ms}ms, +$saved_skills skills, +$saved_pitfalls pitfalls)", "$tip\n$summary")
-    let out = "Learned \"$target\" (${reply.elapsed_ms}ms · ${format_tok_num(reply.total_tokens)} tok · +$saved_skills skills, +$saved_pitfalls pitfalls):\n  tip: $tip\n$summary"
+    log_debug("AUTO-LEARN ($target, ${reply.elapsed_ms}ms, +$saved_skills skills, +$saved_pitfalls pitfalls, verified=$verified_skills)", "$tip\n$summary")
+    let out = "Learned \"$target\" (${reply.elapsed_ms}ms · ${format_tok_num(reply.total_tokens)} tok · +$saved_skills skills ($verified_skills live-checked), +$saved_pitfalls pitfalls):\n  tip: $tip\n$summary"
     (true, out.trim())
 }
 

@@ -1224,6 +1224,108 @@ fn str_vecs_equal(a: [str], b: [str]) -> bool {
     true
 }
 
+fn is_safe_slot_value(slot: str) -> bool {
+    let t = slot.trim()
+    if t.is_empty() || t.len() > 80u64 {
+        return false
+    }
+    if t.contains("\"") || t.contains("\n") || t.contains("\r") || t.contains("\\") {
+        return false
+    }
+    if contains_sensitive_data(t) {
+        return false
+    }
+    evaluate_cmd(Cmd.TypeText { text: t }).risk == Risk.Safe
+}
+
+// Match a normalized request against a `{text}` workflow template while preserving
+// the original casing of the user's slot text and enforcing safety checks.
+pub fn match_workflow_template(template_key: str, req_key: str, raw_request: str) -> Option<str> {
+    let marker = "{text}"
+    let pos_opt: Option<u64> = try { .Some(template_key.find(marker)?) } catch { NotFound => .None }
+    let mpos = match pos_opt { .Some(p) => p, .None => return .None }
+    let prefix = template_key[0u64..mpos]
+    let suffix = template_key[(mpos + marker.len())..template_key.len()]
+    if !req_key.starts_with(prefix) || !req_key.ends_with(suffix) {
+        return .None
+    }
+    if req_key.len() <= prefix.len() + suffix.len() {
+        return .None
+    }
+    let norm_slot = req_key[prefix.len()..(req_key.len() - suffix.len())].trim()
+    if !is_safe_slot_value(norm_slot) {
+        return .None
+    }
+    // Preserve original casing by locating the normalized slot in the raw request (case-insensitive).
+    let raw_t = raw_request.trim()
+    let raw_low = std.text.ascii_lower_str(raw_t)
+    let raw_pos: Option<u64> = try { .Some(raw_low.find(norm_slot)?) } catch { NotFound => .None }
+    let slot = match raw_pos {
+        .Some(rp) => {
+            if rp + norm_slot.len() <= raw_t.len() {
+                raw_t[rp..(rp + norm_slot.len())].trim()
+            } else {
+                norm_slot
+            }
+        },
+        .None => norm_slot,
+    }
+    if !is_safe_slot_value(slot) {
+        return .None
+    }
+    .Some(slot)
+}
+
+// Generalize a single safe `type "<literal>"` workflow into a reusable `{text}` template
+// when the literal appears at the end of the normalized request.
+pub fn parameterize_workflow(req_key: str, wf_cmds: [str]) -> Option<(str, Vec<str>)> {
+    let type_idx = 0u64
+    let type_count = 0u64
+    let type_lit = ""
+    let i = 0u64
+    while i < wf_cmds.len() {
+        let parsed = parse_plan(wf_cmds[i])
+        if parsed.cmds.len() != 1u64 {
+            return .None
+        }
+        match parsed.cmds[0u64] {
+            Cmd.TypeText { text } => {
+                type_count = type_count + 1u64
+                type_idx = i
+                type_lit = text.clone()
+            },
+            _ => {},
+        }
+        i = i + 1u64
+    }
+    if type_count != 1u64 {
+        return .None
+    }
+    let lit_low = std.text.ascii_lower_str(type_lit.trim())
+    if lit_low.len() < 2u64 || !is_safe_slot_value(lit_low) {
+        return .None
+    }
+    if !req_key.ends_with(lit_low) || req_key.len() <= lit_low.len() {
+        return .None
+    }
+    let prefix = req_key[0u64..(req_key.len() - lit_low.len())]
+    if !prefix.ends_with(" ") {
+        return .None
+    }
+    let tmpl_key = "${prefix}{text}"
+    let tmpl_cmds: Vec<str> = Vec.new()
+    let j = 0u64
+    while j < wf_cmds.len() {
+        if j == type_idx {
+            tmpl_cmds.push("type \"{text}\"")
+        } else {
+            tmpl_cmds.push(wf_cmds[j].clone())
+        }
+        j = j + 1u64
+    }
+    .Some((tmpl_key, tmpl_cmds))
+}
+
 // Record a clean run for a request/app pair in memory. Promotes to a verified local workflow
 // once 3 consecutive clean runs execute the exact same safe command sequence.
 pub fn record_local_workflow_in_store(mut store: HintStore, window_title: str, request: str, cmd_texts: [str]) -> bool {
@@ -1241,6 +1343,13 @@ pub fn record_local_workflow_in_store(mut store: HintStore, window_title: str, r
     if wf_cmds.is_empty() {
         return false
     }
+    match parameterize_workflow(req_key, wf_cmds.view_of()) {
+        .Some(tmpl) => {
+            req_key = tmpl.0
+            wf_cmds = tmpl.1
+        },
+        .None => {},
+    }
     let low_m = std.text.ascii_lower_str(app_key)
     let updated: Vec<AppHint> = Vec.new()
     let found_app = false
@@ -1251,7 +1360,8 @@ pub fn record_local_workflow_in_store(mut store: HintStore, window_title: str, r
             let wfs: Vec<LocalWorkflow> = Vec.new()
             let found_wf = false
             for wf in h.workflows {
-                if wf.request_key == req_key {
+                let tmpl_match = match_workflow_template(wf.request_key, req_key, request).is_some()
+                if wf.request_key == req_key || tmpl_match {
                     found_wf = true
                     if str_vecs_equal(wf.commands.view_of(), wf_cmds.view_of()) {
                         let next_runs = wf.clean_runs + 1u64
@@ -1357,8 +1467,13 @@ pub fn has_promoted_workflow_for(store: HintStore, window_title: str, request: s
     for h in store.hints {
         if std.text.ascii_lower_str(h.app_match) == low_m {
             for wf in h.workflows {
-                if wf.promoted && wf.clean_runs >= 3u64 && wf.request_key == req_key && !wf.commands.is_empty() {
-                    return true
+                if wf.promoted && wf.clean_runs >= 3u64 && !wf.commands.is_empty() {
+                    if wf.request_key == req_key {
+                        return true
+                    }
+                    if match_workflow_template(wf.request_key, req_key, request).is_some() {
+                        return true
+                    }
                 }
             }
         }
@@ -1403,8 +1518,16 @@ pub fn find_ready_local_workflow(store: HintStore, window_title: str, live_snap:
             continue
         }
         for wf in h.workflows {
-            if !wf.promoted || wf.clean_runs < 3u64 || wf.request_key != req_key || wf.commands.is_empty() {
+            if !wf.promoted || wf.clean_runs < 3u64 || wf.commands.is_empty() {
                 continue
+            }
+            let slot_opt: Option<str> = if wf.request_key == req_key {
+                .None
+            } else {
+                match match_workflow_template(wf.request_key, req_key, request) {
+                    .Some(sv) => .Some(sv),
+                    .None => continue,
+                }
             }
             if !wf.required_labels.is_empty() {
                 if live_snap.trim().is_empty() {
@@ -1422,10 +1545,14 @@ pub fn find_ready_local_workflow(store: HintStore, window_title: str, live_snap:
             }
             let out: Vec<Cmd> = Vec.new()
             for c_txt in wf.commands {
-                if contains_sensitive_data(c_txt) {
+                let final_txt = match slot_opt {
+                    .Some(sv) => c_txt.replace("{text}", sv),
+                    .None => c_txt.clone(),
+                }
+                if contains_sensitive_data(final_txt) {
                     return .None
                 }
-                let parsed = parse_plan(c_txt)
+                let parsed = parse_plan(final_txt)
                 if parsed.cmds.len() != 1u64 {
                     return .None
                 }
@@ -1457,7 +1584,8 @@ pub fn demote_local_workflow(window_title: str, request: str) needs { std.sys.En
         if std.text.ascii_lower_str(h.app_match) == low_m {
             let wfs: Vec<LocalWorkflow> = Vec.new()
             for wf in h.workflows {
-                if wf.request_key == req_key {
+                let tmpl_match = match_workflow_template(wf.request_key, req_key, request).is_some()
+                if wf.request_key == req_key || tmpl_match {
                     changed = true
                     wfs.push(LocalWorkflow {
                         request_key: wf.request_key.clone(),

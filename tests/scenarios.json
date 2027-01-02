@@ -138,6 +138,32 @@
       "max_wall_ms": 10000
     },
     {
+      "id": "t2_notepad_param_wf_replay",
+      "tier": "tier2",
+      "profile": "core",
+      "app_class": "editor",
+      "situation": "parameterized_0tok_replay",
+      "backend": "codex",
+      "model": "gpt-6-luna:low:fast",
+      "mode": "live",
+      "target": "native",
+      "seed_hints": "{\"hints\":[{\"app_match\":\"Notepad\",\"tip\":\"standard UI\",\"skills\":[],\"pitfalls\":[],\"ok_runs\":3,\"fix_runs\":0,\"last_tokens\":9600,\"total_tokens\":28800,\"tok_runs\":3,\"workflows\":[{\"request_key\":\"open notepad and type {text}\",\"commands\":[\"open \\\"notepad\\\"\",\"wait 150\",\"click \\\"edit\\\"\",\"type \\\"{text}\\\"\"],\"required_labels\":[],\"clean_runs\":3,\"promoted\":true}]}]}",
+      "commands": [
+        "/ghost on",
+        "/workflows",
+        "please open notepad and type DYNAMIC_SLOT_55",
+        "/ocr",
+        "/stats",
+        "/ghost off",
+        "/quit"
+      ],
+      "expect_contains": ["READY 0-tok", "local-workflow", "DYNAMIC", "1 local turns"],
+      "expect_not_contains": ["ERROR:", "demoted"],
+      "expect_wf_hit": true,
+      "max_tokens": 0,
+      "max_wall_ms": 10000
+    },
+    {
       "id": "t2_notepad_vision_describe",
       "tier": "tier2",
       "profile": "core",
