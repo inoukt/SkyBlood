@@ -2,14 +2,12 @@
 
 Optional real-browser companion extension for SkyBlood. It stays completely inert until you click the toolbar icon on **one specific tab**.
 
-## 3-Step Install (Chrome / Edge / Brave)
+## 2-Step Install (Chrome / Edge / Brave)
 
-1. Open `chrome://extensions` (or `edge://extensions`), enable **Developer mode**, click **Load unpacked**, and select `i:\skyblood\extension`.
-2. Copy the shown **Extension ID** and register the Native Messaging host (writes to `HKCU` only — no admin required):
-   ```powershell
-   skyblood ext-install <EXTENSION_ID>
-   ```
-3. Click the **SkyBlood Companion Bridge** toolbar icon on any single tab to toggle **ON** (attached) or **OFF** (detached).
+1. Open `chrome://extensions` (or `edge://extensions` / `brave://extensions`), enable **Developer mode**, click **Load unpacked**, and select `i:\skyblood\extension`.
+   - The extension uses a deterministic key (`ebmmahhblepcpbjhcldiaghkmajkplbd`), and SkyBlood **automatically registers** the Native Messaging host in `HKCU` on startup (no admin rights and no manual `ext-install` step required).
+   - *(Optional manual fallback if you ever fork or repack the extension with a different ID: `skyblood ext-install <EXTENSION_ID>`.)*
+2. Click the **SkyBlood Companion Bridge** toolbar icon on any single tab to toggle **ON** (attached) or **OFF** (detached).
 
 ## Privacy & Safety
 

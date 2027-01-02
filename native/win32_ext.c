@@ -27,6 +27,11 @@
 #define EXT_CALL_TIMEOUT_MS 5000u
 #define EXT_REG_CHROME      L"Software\\Google\\Chrome\\NativeMessagingHosts\\com.skyblood.bridge"
 #define EXT_REG_EDGE        L"Software\\Microsoft\\Edge\\NativeMessagingHosts\\com.skyblood.bridge"
+#define EXT_REG_BRAVE       L"Software\\BraveSoftware\\Brave-Browser\\NativeMessagingHosts\\com.skyblood.bridge"
+#define EXT_MAX_IDS         16
+#define EXT_MAX_PREFS_BYTES (8u * 1024u * 1024u)
+
+static const char k_default_ext_id[] = "ebmmahhblepcpbjhcldiaghkmajkplbd";
 
 /* ============================================================================
  * Synchronization & Shared State
@@ -38,6 +43,7 @@ static CRITICAL_SECTION g_write_cs;
 static CRITICAL_SECTION g_call_cs;
 static HANDLE           g_resp_event         = NULL;
 
+static volatile LONG    g_auto_reg_done      = 0;
 static volatile LONG    g_server_started     = 0;
 static volatile LONG    g_server_listening   = 0;
 static volatile LONG    g_ext_pipe_connected = 0;
@@ -588,8 +594,11 @@ static DWORD WINAPI ext_server_thread(LPVOID param) {
     return 0;
 }
 
+static void ext_auto_register_once(void);
+
 int32_t sb_ext_start_server(void) {
     ext_ensure_sync();
+    ext_auto_register_once();
     if (InterlockedCompareExchange(&g_server_started, 1, 0) != 0) {
         return 1;
     }
@@ -857,7 +866,7 @@ int32_t sb_ext_run_nm_host(void) {
 }
 
 /* ============================================================================
- * Zero-Admin HKCU Chrome & Edge Installer
+ * Zero-Admin HKCU Chrome, Edge & Brave Installer (Automatic + Manual)
  * ============================================================================ */
 
 static int ext_validate_id(const char *id, size_t len) {
@@ -869,12 +878,169 @@ static int ext_validate_id(const char *id, size_t len) {
     return 1;
 }
 
+static int ext_is_chrome_id_32(const char *s) {
+    for (int i = 0; i < 32; i++) {
+        if (s[i] < 'a' || s[i] > 'p') return 0;
+    }
+    return 1;
+}
+
+static void ext_id_list_add(char ids[][80], int *count, const char *id, size_t len) {
+    if (!ids || !count || !id || *count >= EXT_MAX_IDS) return;
+    if (len == 0 || len >= 80 || !ext_validate_id(id, len)) return;
+    for (int i = 0; i < *count; i++) {
+        if (strlen(ids[i]) == len && memcmp(ids[i], id, len) == 0) {
+            return;
+        }
+    }
+    memcpy(ids[*count], id, len);
+    ids[*count][len] = '\0';
+    (*count)++;
+}
+
 static int ext_write_file_bytes(const wchar_t *path, const char *data, size_t len) {
     HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return 0;
     int ok = ext_write_all(h, data, (uint32_t)len);
     CloseHandle(h);
     return ok;
+}
+
+static int ext_read_file_bounded(const wchar_t *path, size_t max_bytes,
+                                 char **out_buf, size_t *out_len) {
+    if (out_buf) *out_buf = NULL;
+    if (out_len) *out_len = 0;
+    HANDLE h = CreateFileW(path, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    LARGE_INTEGER fsz;
+    if (!GetFileSizeEx(h, &fsz) || fsz.QuadPart <= 0 || (uint64_t)fsz.QuadPart > (uint64_t)max_bytes) {
+        CloseHandle(h);
+        return 0;
+    }
+    size_t sz = (size_t)fsz.QuadPart;
+    char *buf = (char *)malloc(sz + 1u);
+    if (!buf) {
+        CloseHandle(h);
+        return 0;
+    }
+    int ok = ext_read_exact(h, buf, (uint32_t)sz);
+    CloseHandle(h);
+    if (!ok) {
+        free(buf);
+        return 0;
+    }
+    buf[sz] = '\0';
+    if (out_buf) *out_buf = buf;
+    else free(buf);
+    if (out_len) *out_len = sz;
+    return 1;
+}
+
+static int ext_file_equals_bytes(const wchar_t *path, const char *data, size_t len) {
+    char *existing = NULL;
+    size_t elen = 0;
+    if (!ext_read_file_bounded(path, len + 16u, &existing, &elen)) return 0;
+    int same = (elen == len && memcmp(existing, data, len) == 0);
+    free(existing);
+    return same;
+}
+
+static void ext_collect_ids_from_manifest(const wchar_t *manifest_path,
+                                            char ids[][80], int *count) {
+    char *buf = NULL;
+    size_t len = 0;
+    if (!ext_read_file_bounded(manifest_path, 65536u, &buf, &len)) return;
+    static const char prefix[] = "chrome-extension://";
+    const size_t plen = sizeof(prefix) - 1u;
+    const char *p = buf;
+    while (p && *p) {
+        const char *hit = strstr(p, prefix);
+        if (!hit) break;
+        const char *id_start = hit + plen;
+        const char *q = id_start;
+        while (*q && *q != '/' && *q != '"' && *q != ' ' && *q != '\r' && *q != '\n') {
+            q++;
+        }
+        ext_id_list_add(ids, count, id_start, (size_t)(q - id_start));
+        p = q;
+    }
+    free(buf);
+}
+
+static void ext_scan_prefs_file(const wchar_t *prefs_path,
+                                char ids[][80], int *count) {
+    char *buf = NULL;
+    size_t len = 0;
+    if (!ext_read_file_bounded(prefs_path, EXT_MAX_PREFS_BYTES, &buf, &len)) return;
+    static const char needle[] = "SkyBlood Companion Bridge";
+    const char *p = buf;
+    while (p && *p) {
+        const char *hit = strstr(p, needle);
+        if (!hit) break;
+        /* Search backward up to 4096 bytes for the enclosing "<32-char a-p>": { key */
+        size_t offset = (size_t)(hit - buf);
+        size_t start = (offset > 4096u) ? (offset - 4096u) : 0u;
+        const char *found_id = NULL;
+        for (size_t i = offset; i > start + 35u; i--) {
+            if (buf[i] != '"') continue;
+            if (i < 33u || buf[i - 33u] != '"') continue;
+            const char *cand = buf + (i - 32u);
+            if (!ext_is_chrome_id_32(cand)) continue;
+            size_t j = i + 1u;
+            while (j < offset && (buf[j] == ' ' || buf[j] == '\t')) j++;
+            if (j < offset && buf[j] == ':') {
+                j++;
+                while (j < offset && (buf[j] == ' ' || buf[j] == '\t')) j++;
+                if (j < offset && buf[j] == '{') {
+                    found_id = cand;
+                    break;
+                }
+            }
+        }
+        if (found_id) {
+            ext_id_list_add(ids, count, found_id, 32u);
+        }
+        p = hit + (sizeof(needle) - 1u);
+    }
+    free(buf);
+}
+
+static void ext_scan_browser_profiles(char ids[][80], int *count) {
+    wchar_t local_app[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return;
+
+    static const wchar_t *const k_roots[] = {
+        L"Google\\Chrome\\User Data",
+        L"Microsoft\\Edge\\User Data",
+        L"BraveSoftware\\Brave-Browser\\User Data"
+    };
+    static const wchar_t *const k_profiles[] = {
+        L"Default",
+        L"Profile 1",
+        L"Profile 2",
+        L"Profile 3",
+        L"Profile 4",
+        L"Profile 5"
+    };
+    static const wchar_t *const k_files[] = {
+        L"Preferences",
+        L"Secure Preferences"
+    };
+
+    wchar_t path[MAX_PATH];
+    for (size_t r = 0; r < sizeof(k_roots) / sizeof(k_roots[0]); r++) {
+        for (size_t pr = 0; pr < sizeof(k_profiles) / sizeof(k_profiles[0]); pr++) {
+            for (size_t f = 0; f < sizeof(k_files) / sizeof(k_files[0]); f++) {
+                if (swprintf_s(path, MAX_PATH, L"%ls\\%ls\\%ls\\%ls",
+                               local_app, k_roots[r], k_profiles[pr], k_files[f]) > 0) {
+                    ext_scan_prefs_file(path, ids, count);
+                }
+            }
+        }
+    }
 }
 
 static int ext_reg_set_default_sz(const wchar_t *subkey, const wchar_t *value) {
@@ -906,6 +1072,178 @@ static int ext_reg_read_default_sz(const wchar_t *subkey, char *out, size_t out_
     return 1;
 }
 
+static int ext_reg_matches_w(const wchar_t *subkey, const wchar_t *expected) {
+    HKEY hk = NULL;
+    LONG rc = RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_QUERY_VALUE, &hk);
+    if (rc != ERROR_SUCCESS || !hk) return 0;
+    wchar_t wval[MAX_PATH];
+    DWORD type = 0;
+    DWORD cb = sizeof(wval);
+    rc = RegQueryValueExW(hk, NULL, NULL, &type, (LPBYTE)wval, &cb);
+    RegCloseKey(hk);
+    if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) return 0;
+    wval[MAX_PATH - 1] = L'\0';
+    return (_wcsicmp(wval, expected) == 0);
+}
+
+static int ext_build_manifest_json(const char *cmd_utf8, char ids[][80], int id_count,
+                                   char *buf, size_t cap) {
+    char cmd_escaped[MAX_PATH * 4];
+    size_t epos = 0;
+    ext_json_escape_append(cmd_escaped, sizeof(cmd_escaped), &epos, cmd_utf8);
+
+    size_t pos = 0;
+    int w = snprintf(buf, cap,
+                     "{\r\n"
+                     "  \"name\": \"com.skyblood.bridge\",\r\n"
+                     "  \"description\": \"SkyBlood Optional Real-Browser Companion Bridge\",\r\n"
+                     "  \"path\": \"%s\",\r\n"
+                     "  \"type\": \"stdio\",\r\n"
+                     "  \"allowed_origins\": [",
+                     cmd_escaped);
+    if (w <= 0 || (size_t)w >= cap) return -1;
+    pos = (size_t)w;
+
+    for (int i = 0; i < id_count; i++) {
+        w = snprintf(buf + pos, cap - pos, "%s\"chrome-extension://%s/\"",
+                     (i > 0) ? ", " : "", ids[i]);
+        if (w <= 0 || pos + (size_t)w >= cap) return -1;
+        pos += (size_t)w;
+    }
+
+    w = snprintf(buf + pos, cap - pos, "]\r\n}\r\n");
+    if (w <= 0 || pos + (size_t)w >= cap) return -1;
+    pos += (size_t)w;
+    return (int)pos;
+}
+
+static int ext_sync_registration(const char *extra_id, int force_write,
+                                 char *err_buf, size_t err_cap,
+                                 char *summary_buf, size_t summary_cap) {
+    wchar_t wexe[MAX_PATH];
+    DWORD elen = GetModuleFileNameW(NULL, wexe, MAX_PATH);
+    if (elen == 0 || elen >= MAX_PATH) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "ERR: GetModuleFileNameW failed");
+        return 0;
+    }
+
+    wchar_t wdir[MAX_PATH];
+    wcscpy_s(wdir, MAX_PATH, wexe);
+    wchar_t *sep = wcsrchr(wdir, L'\\');
+    wchar_t *sep2 = wcsrchr(wdir, L'/');
+    if (sep2 && (!sep || sep2 > sep)) sep = sep2;
+    if (!sep) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "ERR: could not resolve executable directory");
+        return 0;
+    }
+    *sep = L'\0';
+
+    wchar_t wcmd[MAX_PATH];
+    wchar_t wmanifest[MAX_PATH];
+    if (swprintf_s(wcmd, MAX_PATH, L"%ls\\skyblood-nm-host.cmd", wdir) <= 0 ||
+        swprintf_s(wmanifest, MAX_PATH, L"%ls\\com.skyblood.bridge.json", wdir) <= 0) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "ERR: path too long");
+        return 0;
+    }
+
+    char ids[EXT_MAX_IDS][80];
+    int id_count = 0;
+    if (extra_id && extra_id[0]) {
+        ext_id_list_add(ids, &id_count, extra_id, strlen(extra_id));
+    }
+    ext_id_list_add(ids, &id_count, k_default_ext_id, strlen(k_default_ext_id));
+    ext_collect_ids_from_manifest(wmanifest, ids, &id_count);
+    ext_scan_browser_profiles(ids, &id_count);
+
+    char exe_utf8[MAX_PATH * 3];
+    char cmd_utf8[MAX_PATH * 3];
+    char manifest_utf8[MAX_PATH * 3];
+    WideCharToMultiByte(CP_UTF8, 0, wexe, -1, exe_utf8, sizeof(exe_utf8), NULL, NULL);
+    WideCharToMultiByte(CP_UTF8, 0, wcmd, -1, cmd_utf8, sizeof(cmd_utf8), NULL, NULL);
+    WideCharToMultiByte(CP_UTF8, 0, wmanifest, -1, manifest_utf8, sizeof(manifest_utf8), NULL, NULL);
+
+    char cmd_body[MAX_PATH * 3 + 64];
+    int clen = snprintf(cmd_body, sizeof(cmd_body), "@echo off\r\n\"%s\" --nm-host\r\n", exe_utf8);
+    if (clen <= 0) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "ERR: failed to format launcher");
+        return 0;
+    }
+
+    char manifest_body[MAX_PATH * 4 + EXT_MAX_IDS * 100 + 256];
+    int mlen = ext_build_manifest_json(cmd_utf8, ids, id_count, manifest_body, sizeof(manifest_body));
+    if (mlen <= 0) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "ERR: failed to format manifest");
+        return 0;
+    }
+
+    if (force_write || !ext_file_equals_bytes(wcmd, cmd_body, (size_t)clen)) {
+        if (!ext_write_file_bytes(wcmd, cmd_body, (size_t)clen)) {
+            if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "ERR: failed to write skyblood-nm-host.cmd");
+            return 0;
+        }
+    }
+    if (force_write || !ext_file_equals_bytes(wmanifest, manifest_body, (size_t)mlen)) {
+        if (!ext_write_file_bytes(wmanifest, manifest_body, (size_t)mlen)) {
+            if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "ERR: failed to write com.skyblood.bridge.json");
+            return 0;
+        }
+    }
+
+    int chrome_ok = ext_reg_matches_w(EXT_REG_CHROME, wmanifest);
+    int edge_ok   = ext_reg_matches_w(EXT_REG_EDGE, wmanifest);
+    int brave_ok  = ext_reg_matches_w(EXT_REG_BRAVE, wmanifest);
+
+    if (force_write || !chrome_ok) chrome_ok = ext_reg_set_default_sz(EXT_REG_CHROME, wmanifest);
+    if (force_write || !edge_ok)   edge_ok   = ext_reg_set_default_sz(EXT_REG_EDGE, wmanifest);
+    if (force_write || !brave_ok)  brave_ok  = ext_reg_set_default_sz(EXT_REG_BRAVE, wmanifest);
+
+    if (!chrome_ok && !edge_ok && !brave_ok) {
+        if (err_buf && err_cap > 0) {
+            snprintf(err_buf, err_cap, "ERR: failed to register HKCU NativeMessagingHosts keys");
+        }
+        return 0;
+    }
+
+    if (summary_buf && summary_cap > 0) {
+        char id_list[EXT_MAX_IDS * 82];
+        size_t lpos = 0;
+        id_list[0] = '\0';
+        for (int i = 0; i < id_count && lpos + 84 < sizeof(id_list); i++) {
+            int lw = snprintf(id_list + lpos, sizeof(id_list) - lpos, "%s%s",
+                              (i > 0) ? ", " : "", ids[i]);
+            if (lw > 0) lpos += (size_t)lw;
+        }
+        snprintf(summary_buf, summary_cap,
+                 "Installed SkyBlood Native Messaging Host:\n"
+                 "  Allowed IDs:  %d (%s)\n"
+                 "  Launcher:     %s\n"
+                 "  Manifest:     %s\n"
+                 "  HKCU Chrome:  %s\n"
+                 "  HKCU Edge:    %s\n"
+                 "  HKCU Brave:   %s",
+                 id_count,
+                 id_list,
+                 cmd_utf8,
+                 manifest_utf8,
+                 chrome_ok ? "OK" : "FAILED",
+                 edge_ok ? "OK" : "FAILED",
+                 brave_ok ? "OK" : "FAILED");
+    }
+    return 1;
+}
+
+static void ext_auto_register_once(void) {
+    if (InterlockedCompareExchange(&g_auto_reg_done, 1, 0) != 0) {
+        return;
+    }
+    wchar_t no_auto[16];
+    DWORD n = GetEnvironmentVariableW(L"SKYBLOOD_NO_AUTO_EXT", no_auto, 16);
+    if (n == 1 && no_auto[0] == L'1') {
+        return;
+    }
+    (void)ext_sync_registration(NULL, 0, NULL, 0, NULL, 0);
+}
+
 uint64_t sb_ext_install(const uint8_t *id_ptr, uint64_t id_len,
                         uint8_t *out_buf, uint64_t out_cap) {
     char ext_id[128];
@@ -927,79 +1265,13 @@ uint64_t sb_ext_install(const uint8_t *id_ptr, uint64_t id_len,
                              "ERR: invalid extension ID (only a-z, A-Z, 0-9, _, - allowed; 8..64 chars)");
     }
 
-    wchar_t wexe[MAX_PATH];
-    DWORD elen = GetModuleFileNameW(NULL, wexe, MAX_PATH);
-    if (elen == 0 || elen >= MAX_PATH) {
-        return ext_write_out(out_buf, out_cap, "ERR: GetModuleFileNameW failed");
+    char err[256];
+    char summary[4096];
+    err[0] = '\0';
+    summary[0] = '\0';
+    if (!ext_sync_registration(ext_id, 1, err, sizeof(err), summary, sizeof(summary))) {
+        return ext_write_out(out_buf, out_cap, err[0] ? err : "ERR: registration failed");
     }
-
-    wchar_t wdir[MAX_PATH];
-    wcscpy_s(wdir, MAX_PATH, wexe);
-    wchar_t *sep = wcsrchr(wdir, L'\\');
-    wchar_t *sep2 = wcsrchr(wdir, L'/');
-    if (sep2 && (!sep || sep2 > sep)) sep = sep2;
-    if (!sep) {
-        return ext_write_out(out_buf, out_cap, "ERR: could not resolve executable directory");
-    }
-    *sep = L'\0';
-
-    wchar_t wcmd[MAX_PATH];
-    wchar_t wmanifest[MAX_PATH];
-    if (swprintf_s(wcmd, MAX_PATH, L"%ls\\skyblood-nm-host.cmd", wdir) <= 0 ||
-        swprintf_s(wmanifest, MAX_PATH, L"%ls\\com.skyblood.bridge.json", wdir) <= 0) {
-        return ext_write_out(out_buf, out_cap, "ERR: path too long");
-    }
-
-    char exe_utf8[MAX_PATH * 3];
-    char cmd_utf8[MAX_PATH * 3];
-    char manifest_utf8[MAX_PATH * 3];
-    WideCharToMultiByte(CP_UTF8, 0, wexe, -1, exe_utf8, sizeof(exe_utf8), NULL, NULL);
-    WideCharToMultiByte(CP_UTF8, 0, wcmd, -1, cmd_utf8, sizeof(cmd_utf8), NULL, NULL);
-    WideCharToMultiByte(CP_UTF8, 0, wmanifest, -1, manifest_utf8, sizeof(manifest_utf8), NULL, NULL);
-
-    char cmd_body[MAX_PATH * 3 + 64];
-    int clen = snprintf(cmd_body, sizeof(cmd_body), "@echo off\r\n\"%s\" --nm-host\r\n", exe_utf8);
-    if (clen <= 0 || !ext_write_file_bytes(wcmd, cmd_body, (size_t)clen)) {
-        return ext_write_out(out_buf, out_cap, "ERR: failed to write skyblood-nm-host.cmd");
-    }
-
-    char cmd_escaped[MAX_PATH * 4];
-    size_t epos = 0;
-    ext_json_escape_append(cmd_escaped, sizeof(cmd_escaped), &epos, cmd_utf8);
-
-    char manifest_body[MAX_PATH * 4 + 512];
-    int mlen = snprintf(manifest_body, sizeof(manifest_body),
-                        "{\r\n"
-                        "  \"name\": \"com.skyblood.bridge\",\r\n"
-                        "  \"description\": \"SkyBlood Optional Real-Browser Companion Bridge\",\r\n"
-                        "  \"path\": \"%s\",\r\n"
-                        "  \"type\": \"stdio\",\r\n"
-                        "  \"allowed_origins\": [\"chrome-extension://%s/\"]\r\n"
-                        "}\r\n",
-                        cmd_escaped, ext_id);
-    if (mlen <= 0 || !ext_write_file_bytes(wmanifest, manifest_body, (size_t)mlen)) {
-        return ext_write_out(out_buf, out_cap, "ERR: failed to write com.skyblood.bridge.json");
-    }
-
-    int chrome_ok = ext_reg_set_default_sz(EXT_REG_CHROME, wmanifest);
-    int edge_ok   = ext_reg_set_default_sz(EXT_REG_EDGE, wmanifest);
-    if (!chrome_ok && !edge_ok) {
-        return ext_write_out(out_buf, out_cap, "ERR: failed to register HKCU NativeMessagingHosts keys");
-    }
-
-    char summary[2048];
-    snprintf(summary, sizeof(summary),
-             "Installed SkyBlood Native Messaging Host:\n"
-             "  Extension ID: %s\n"
-             "  Launcher:     %s\n"
-             "  Manifest:     %s\n"
-             "  HKCU Chrome:  %s\n"
-             "  HKCU Edge:    %s",
-             ext_id,
-             cmd_utf8,
-             manifest_utf8,
-             chrome_ok ? "OK" : "FAILED",
-             edge_ok ? "OK" : "FAILED");
     return ext_write_out(out_buf, out_cap, summary);
 }
 
@@ -1028,8 +1300,20 @@ uint64_t sb_ext_status(uint8_t *out_buf, uint64_t out_cap) {
 
     char chrome_path[MAX_PATH];
     char edge_path[MAX_PATH];
+    char brave_path[MAX_PATH];
     int chrome_reg = ext_reg_read_default_sz(EXT_REG_CHROME, chrome_path, sizeof(chrome_path));
     int edge_reg   = ext_reg_read_default_sz(EXT_REG_EDGE, edge_path, sizeof(edge_path));
+    int brave_reg  = ext_reg_read_default_sz(EXT_REG_BRAVE, brave_path, sizeof(brave_path));
+
+    int allowed_count = 0;
+    const char *mpath = chrome_reg ? chrome_path : (edge_reg ? edge_path : (brave_reg ? brave_path : NULL));
+    if (mpath && mpath[0]) {
+        wchar_t wmpath[MAX_PATH];
+        if (MultiByteToWideChar(CP_UTF8, 0, mpath, -1, wmpath, MAX_PATH) > 0) {
+            char ids[EXT_MAX_IDS][80];
+            ext_collect_ids_from_manifest(wmpath, ids, &allowed_count);
+        }
+    }
 
     const char *shown_url = url;
     if (ext_is_sensitive_url(url)) {
@@ -1042,17 +1326,23 @@ uint64_t sb_ext_status(uint8_t *out_buf, uint64_t out_cap) {
                      "  Pipe:        \\\\.\\pipe\\skyblood-ext-v1 (%s)\n"
                      "  Connected:   %s\n"
                      "  Attached:    %s\n"
+                     "  Allowed IDs: %d\n"
                      "  HKCU Chrome: %s%s%s\n"
-                     "  HKCU Edge:   %s%s%s",
+                     "  HKCU Edge:   %s%s%s\n"
+                     "  HKCU Brave:  %s%s%s",
                      listening ? "listening" : "starting",
                      connected ? "yes" : "no",
                      attached ? "yes" : "no",
+                     allowed_count,
                      chrome_reg ? "installed" : "not installed",
                      chrome_reg ? " -> " : "",
                      chrome_reg ? chrome_path : "",
                      edge_reg ? "installed" : "not installed",
                      edge_reg ? " -> " : "",
-                     edge_reg ? edge_path : "");
+                     edge_reg ? edge_path : "",
+                     brave_reg ? "installed" : "not installed",
+                     brave_reg ? " -> " : "",
+                     brave_reg ? brave_path : "");
 
     if (attached && w > 0 && (size_t)w < sizeof(out)) {
         snprintf(out + w, sizeof(out) - (size_t)w,

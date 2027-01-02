@@ -14,6 +14,7 @@ $ErrorActionPreference = "Stop"
 $env:TMP = "D:\DevTools\blood\tmp"
 $env:TEMP = "D:\DevTools\blood\tmp"
 $env:SKYBLOOD_NO_FALLBACK = "1"
+$env:SKYBLOOD_NO_AUTO_EXT = "1"
 if (-not (Test-Path $env:TMP)) { New-Item -ItemType Directory -Path $env:TMP | Out-Null }
 
 if (-not (Test-Path $Exe)) {

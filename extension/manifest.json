@@ -2,6 +2,7 @@
   "manifest_version": 3,
   "name": "SkyBlood Companion Bridge",
   "version": "0.6.1",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApAbfTgj+iyoT0tS1vpfCmNxxWNSpEY9B6DLF3aYouNfa6jFB/4b3m/Fwd0CYASPCgomyfwfox3C84v+Lhk0NjLAvrWbpj+PQNgaIk1nAzPU2lYwTtYV54UFKj0Gr/4SbpGaIx1hmApO/jR+QWff4bUybhFpWGA287bC+IduUxE3ZDtxGdE+U2oGC10y4LTiQbZ9NYmqyxxS7+UwGhVY+Isb8pCYugrMEOZ+9gVj6kpe6UF0HM7jk6ZH11pTTXfpZe+uSDzOV9dMRD8PpYEBvRdPT2OspapYNflG7HGAji2DsWw7P3QQjtevbo91fwuEHCzxpI4iskcGa4gDzpBlbqQIDAQAB",
   "description": "Opt-in single-tab companion bridge connecting the current browser tab to SkyBlood via Native Messaging.",
   "permissions": [
     "activeTab",
