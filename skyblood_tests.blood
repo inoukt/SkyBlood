@@ -1036,6 +1036,7 @@ test "polite workflow normalization, memory map display, and single-count local_
 
     let empty_notes: Vec<str> = Vec.new()
     assert classify_failure_code("Codex exit 1: model is not supported", empty_notes.view_of(), false, false) == "CLI_BAD_MODEL"
+    assert classify_failure_code("claude error: Your organization does not have access to Claude. Please login again.", empty_notes.view_of(), false, false) == "CLI_AUTH"
     assert classify_failure_code("Codex app-server turn timed out", empty_notes.view_of(), false, false) == "CLI_TIMEOUT"
     assert classify_failure_code("", empty_notes.view_of(), false, true) == "GOAL_RETRY"
     assert classify_failure_code("", empty_notes.view_of(), false, false) == "OK"

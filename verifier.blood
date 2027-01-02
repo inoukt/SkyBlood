@@ -1673,6 +1673,9 @@ pub fn classify_failure_code(error: str, notes: [str], had_hr: bool, had_goal_re
         if low_e.contains("not supported") || low_e.contains("unknown model") {
             return "CLI_BAD_MODEL"
         }
+        if low_e.contains("does not have access") || low_e.contains("please login") || low_e.contains("not authenticated") || low_e.contains("unauthorized") || low_e.contains("sign in again") {
+            return "CLI_AUTH"
+        }
         if low_e.contains("timed out") || low_e.contains("timeout") {
             return "CLI_TIMEOUT"
         }

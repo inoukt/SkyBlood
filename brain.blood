@@ -2858,7 +2858,9 @@ priv fn run_turn_inner(
                 last_error = "Stream interrupted after actions ran. Check the current window before retrying. ${reply.error}"
                 break
             }
-            if !escalated_reasoning && !use_hr && s.target == ExecTarget.Native && s.mode != Mode.DryRun && !resolve_is_demo(s.backend) {
+            let err_code_now = classify_failure_code(reply.error, notes.view_of(), false, false)
+            let is_nonretryable_cli = err_code_now == "CLI_AUTH" || err_code_now == "CLI_BAD_MODEL"
+            if !is_nonretryable_cli && !escalated_reasoning && !use_hr && s.target == ExecTarget.Native && s.mode != Mode.DryRun && !resolve_is_demo(s.backend) {
                 escalated_reasoning = true
                 next_high_reasoning = true
                 hr_trigger_reason = "fast planner error (${clip_str(reply.error, 80u64)})"
