@@ -236,6 +236,31 @@ static int json_get_string_field(const char *obj, const char *end, const char *k
     return 0;
 }
 
+static int json_get_int_field(const char *obj, const char *end, const char *key, long *out) {
+    char pat[128];
+    int plen = snprintf(pat, sizeof(pat), "\"%s\"", key);
+    if (plen <= 0 || (size_t)plen >= sizeof(pat)) return 0;
+    const char *p = obj;
+    while (p && (!end || p < end)) {
+        const char *hit = strstr(p, pat);
+        if (!hit || (end && hit >= end)) return 0;
+        const char *q = hit + plen;
+        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+        if (*q != ':') {
+            p = hit + 1;
+            continue;
+        }
+        q++;
+        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+        if (*q == '-' || (*q >= '0' && *q <= '9')) {
+            if (out) *out = strtol(q, NULL, 10);
+            return 1;
+        }
+        return 0;
+    }
+    return 0;
+}
+
 static void url_encode_append(char *dst, size_t cap, size_t *pos, const char *s) {
     static const char k_hex[] = "0123456789ABCDEF";
     for (const unsigned char *p = (const unsigned char *)s; *p && *pos + 4 < cap; p++) {
@@ -920,8 +945,167 @@ int32_t sb_web_cdp_ready(void) {
     return cdp_pick_page_ws(ws, sizeof(ws), NULL, 0, NULL, 0, NULL, 0) ? 1 : 0;
 }
 
+static const char *const k_js_cookie_janitor =
+    "(() => {"
+    "  const bad = /sign\\s*in|log\\s*in|\\bpay\\b|\\bbuy\\b|checkout|delete|confirm|captcha|verify you are human/i;"
+    "  const good = ['reject all','decline','necessary only','accept cookies','accept all','got it','i agree'];"
+    "  const isVis = (el) => {"
+    "    if (!el || el.nodeType !== 1) return false;"
+    "    const st = getComputedStyle(el);"
+    "    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) return false;"
+    "    const r = el.getBoundingClientRect();"
+    "    return r.width > 20 && r.height > 20;"
+    "  };"
+    "  const cands = Array.from(document.querySelectorAll('dialog,[role=dialog],[aria-modal=true],div,section,aside,footer'));"
+    "  for (const box of cands) {"
+    "    if (!isVis(box)) continue;"
+    "    const st = getComputedStyle(box);"
+    "    const isOverlay = (box.tagName === 'DIALOG' || box.getAttribute('role') === 'dialog' || box.getAttribute('aria-modal') === 'true' || st.position === 'fixed' || st.position === 'sticky');"
+    "    if (!isOverlay) continue;"
+    "    const bt = (box.innerText || '').toLowerCase();"
+    "    if (!bt || bt.length > 2500) continue;"
+    "    if (!bt.includes('cookie') && !bt.includes('consent')) continue;"
+    "    if (box.querySelector('input[type=password]')) continue;"
+    "    if (bad.test(bt)) continue;"
+    "    const btns = Array.from(box.querySelectorAll('button,a[role=button],[role=button],input[type=button],input[type=submit]'));"
+    "    for (const want of good) {"
+    "      for (const b of btns) {"
+    "        if (!isVis(b)) continue;"
+    "        if (b.closest('form') && b.closest('form').querySelector('input[type=password]')) continue;"
+    "        const t = ((b.innerText || b.value || b.getAttribute('aria-label') || '').replace(/\\s+/g,' ').trim()).toLowerCase();"
+    "        if (!t || t.length > 40 || bad.test(t)) continue;"
+    "        if (t === want || t.includes(want)) {"
+    "          b.click();"
+    "          return 'DISMISSED';"
+    "        }"
+    "      }"
+    "    }"
+    "  }"
+    "  return 'NONE';"
+    "})()";
+
+static const char *const k_js_state_sig_pre =
+    "(() => {"
+    "  if (!window.__sbErrHook) { window.__sbErrHook = true; window.__sbErrs = []; window.addEventListener('error', e => { if (window.__sbErrs.length < 5) window.__sbErrs.push(String(e.message || 'error').slice(0, 100)); }); }"
+    "  const isVis = (el) => {"
+    "    if (!el || el.nodeType !== 1) return false;"
+    "    const st = getComputedStyle(el);"
+    "    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) return false;"
+    "    const r = el.getBoundingClientRect();"
+    "    return r.width > 1 && r.height > 1;"
+    "  };"
+    "  const pickText = (sel, lim) => {"
+    "    for (const el of document.querySelectorAll(sel)) {"
+    "      if (!isVis(el)) continue;"
+    "      const s = (el.innerText || el.textContent || '').replace(/\\s+/g,' ').trim();"
+    "      if (s) return s.slice(0, lim);"
+    "    }"
+    "    return '';"
+    "  };"
+    "  const len = document.body ? (document.body.innerText || '').length : 0;"
+    "  const status = pickText('[role=status],[role=alert],[aria-live],#status,.status,.toast,.alert', 120);"
+    "  const modal = pickText('dialog[open],[role=dialog],[aria-modal=true]', 80);"
+    "  return JSON.stringify({url: location.href || '', len: len, status: status, modal: modal, errs: ''});"
+    "})()";
+
+static const char *const k_js_state_sig_post =
+    "(() => {"
+    "  const isVis = (el) => {"
+    "    if (!el || el.nodeType !== 1) return false;"
+    "    const st = getComputedStyle(el);"
+    "    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) return false;"
+    "    const r = el.getBoundingClientRect();"
+    "    return r.width > 1 && r.height > 1;"
+    "  };"
+    "  const pickText = (sel, lim) => {"
+    "    for (const el of document.querySelectorAll(sel)) {"
+    "      if (!isVis(el)) continue;"
+    "      const s = (el.innerText || el.textContent || '').replace(/\\s+/g,' ').trim();"
+    "      if (s) return s.slice(0, lim);"
+    "    }"
+    "    return '';"
+    "  };"
+    "  const len = document.body ? (document.body.innerText || '').length : 0;"
+    "  const status = pickText('[role=status],[role=alert],[aria-live],#status,.status,.toast,.alert', 120);"
+    "  const modal = pickText('dialog[open],[role=dialog],[aria-modal=true]', 80);"
+    "  const errs = (window.__sbErrs && window.__sbErrs.length) ? window.__sbErrs.join('; ') : '';"
+    "  if (window.__sbErrs) window.__sbErrs = [];"
+    "  return JSON.stringify({url: location.href || '', len: len, status: status, modal: modal, errs: errs});"
+    "})()";
+
+typedef struct {
+    char url[512];
+    long len;
+    char status[160];
+    char modal[128];
+    char errs[512];
+} SbPageState;
+
+static void parse_page_state(const char *json, SbPageState *st) {
+    memset(st, 0, sizeof(*st));
+    if (!json || !json[0]) return;
+    json_get_string_field(json, NULL, "url", st->url, sizeof(st->url));
+    json_get_int_field(json, NULL, "len", &st->len);
+    json_get_string_field(json, NULL, "status", st->status, sizeof(st->status));
+    json_get_string_field(json, NULL, "modal", st->modal, sizeof(st->modal));
+    json_get_string_field(json, NULL, "errs", st->errs, sizeof(st->errs));
+}
+
+static int format_action_receipt(char *out, size_t cap, const char *verb, int32_t ref_id,
+                                 const char *label, const SbPageState *pre, const SbPageState *post) {
+    char changes[384];
+    size_t cp = 0;
+    changes[0] = '\0';
+
+    if (post->url[0] && strcmp(pre->url, post->url) != 0) {
+        int w = snprintf(changes + cp, sizeof(changes) - cp, "%surl=\"%s\"", cp ? ", " : "", post->url);
+        if (w > 0 && cp + (size_t)w < sizeof(changes)) cp += (size_t)w;
+    }
+    if (!pre->modal[0] && post->modal[0]) {
+        int w = snprintf(changes + cp, sizeof(changes) - cp, "%smodal opened (\"%s\")", cp ? ", " : "", post->modal);
+        if (w > 0 && cp + (size_t)w < sizeof(changes)) cp += (size_t)w;
+    } else if (pre->modal[0] && !post->modal[0]) {
+        int w = snprintf(changes + cp, sizeof(changes) - cp, "%smodal closed", cp ? ", " : "");
+        if (w > 0 && cp + (size_t)w < sizeof(changes)) cp += (size_t)w;
+    } else if (post->modal[0] && strcmp(pre->modal, post->modal) != 0) {
+        int w = snprintf(changes + cp, sizeof(changes) - cp, "%smodal=\"%s\"", cp ? ", " : "", post->modal);
+        if (w > 0 && cp + (size_t)w < sizeof(changes)) cp += (size_t)w;
+    }
+    if (post->status[0] && strcmp(pre->status, post->status) != 0) {
+        int w = snprintf(changes + cp, sizeof(changes) - cp, "%sstatus=\"%s\"", cp ? ", " : "", post->status);
+        if (w > 0 && cp + (size_t)w < sizeof(changes)) cp += (size_t)w;
+    }
+    if (cp == 0 && post->len != pre->len) {
+        long d = post->len - pre->len;
+        snprintf(changes, sizeof(changes), "body %+ld chars", d);
+        cp = strlen(changes);
+    }
+
+    int written = 0;
+    if (label && label[0]) {
+        if (cp > 0) {
+            written = snprintf(out, cap, "Receipt: %s @e%d \"%s\" | Changed: %s\n", verb, (int)ref_id, label, changes);
+        } else {
+            written = snprintf(out, cap, "Receipt: %s @e%d \"%s\" | Unchanged (DOM + URL unchanged)\n", verb, (int)ref_id, label);
+        }
+    } else {
+        if (cp > 0) {
+            written = snprintf(out, cap, "Receipt: %s @e%d | Changed: %s\n", verb, (int)ref_id, changes);
+        } else {
+            written = snprintf(out, cap, "Receipt: %s @e%d | Unchanged (DOM + URL unchanged)\n", verb, (int)ref_id);
+        }
+    }
+    if (written < 0) written = 0;
+    if ((size_t)written < cap && post->errs[0]) {
+        int ew = snprintf(out + written, cap - (size_t)written, "JsErrors: %s\n", post->errs);
+        if (ew > 0 && (size_t)(written + ew) < cap) written += ew;
+    }
+    return written;
+}
+
 static const char *const k_js_snapshot =
     "(() => {"
+    "  if (!window.__sbErrHook) { window.__sbErrHook = true; window.__sbErrs = []; window.addEventListener('error', e => { if (window.__sbErrs.length < 5) window.__sbErrs.push(String(e.message || 'error').slice(0, 100)); }); }"
     "  const href = location.href || '';"
     "  const title = document.title || '';"
     "  const sens = /paypal\\.|stripe\\.|bank|desjardins|wealthsimple|coinbase|turbotax|mychart|1password|bitwarden|accounts\\.google\\.com|\\/login|\\/signin|\\/checkout/i;"
@@ -1059,7 +1243,26 @@ uint64_t sb_web_goto(const uint8_t *url_ptr, uint64_t url_len, uint8_t *out_buf,
         }
     }
     Sleep(150);
-    return sb_web_snapshot(out_buf, out_cap);
+
+    char cookie_res[32] = {0};
+    int dismissed = 0;
+    if (cdp_ws_eval(ws, k_js_cookie_janitor, cookie_res, sizeof(cookie_res)) &&
+        strcmp(cookie_res, "DISMISSED") == 0) {
+        dismissed = 1;
+        Sleep(120);
+    }
+
+    if (!dismissed) {
+        return sb_web_snapshot(out_buf, out_cap);
+    }
+    const char *note = "AutoDismissed: cookie banner\n";
+    size_t nlen = strlen(note);
+    if (out_cap <= nlen) {
+        return write_out_len(out_buf, out_cap, note, nlen);
+    }
+    memcpy(out_buf, note, nlen);
+    uint64_t rest = sb_web_snapshot(out_buf + nlen, out_cap - (uint64_t)nlen);
+    return (uint64_t)nlen + rest;
 }
 
 static int cdp_dispatch_mouse(const char *ws, const char *type, int x, int y, int click_count) {
@@ -1079,18 +1282,24 @@ uint64_t sb_web_click(int32_t ref_id, uint8_t *out_buf, uint64_t out_cap) {
         return write_out(out_buf, out_cap, "ERR: CDP not ready on 127.0.0.1:9229");
     }
 
-    char js[512];
+    char pre_json[1024] = {0};
+    SbPageState pre_st, post_st;
+    (void)cdp_ws_eval(ws, k_js_state_sig_pre, pre_json, sizeof(pre_json));
+    parse_page_state(pre_json, &pre_st);
+
+    char js[640];
     snprintf(js, sizeof(js),
              "(() => {"
              "  const el = document.querySelector('[data-sb-ref=\"%d\"]');"
              "  if (!el) return 'ERR: ref not found';"
              "  el.scrollIntoView({block:'center', inline:'center'});"
              "  const r = el.getBoundingClientRect();"
-             "  return Math.round(r.left + r.width/2) + ',' + Math.round(r.top + r.height/2);"
+             "  const lbl = (el.getAttribute('aria-label') || el.placeholder || el.innerText || el.value || el.name || el.id || '').replace(/\\s+/g,' ').trim().slice(0,48);"
+             "  return Math.round(r.left + r.width/2) + ',' + Math.round(r.top + r.height/2) + '|' + lbl;"
              "})()",
              (int)ref_id);
 
-    char pt[128] = {0};
+    char pt[192] = {0};
     if (!cdp_ws_eval(ws, js, pt, sizeof(pt)) || strncmp(pt, "ERR:", 4) == 0) {
         return write_out(out_buf, out_cap, pt[0] ? pt : "ERR: click target lookup failed");
     }
@@ -1098,6 +1307,8 @@ uint64_t sb_web_click(int32_t ref_id, uint8_t *out_buf, uint64_t out_cap) {
     if (sscanf_s(pt, "%d,%d", &cx, &cy) != 2) {
         return write_out(out_buf, out_cap, "ERR: invalid click coordinates");
     }
+    const char *lbl = strchr(pt, '|');
+    lbl = lbl ? (lbl + 1) : "";
 
     (void)cdp_dispatch_mouse(ws, "mouseMoved", cx, cy, 0);
     if (!cdp_dispatch_mouse(ws, "mousePressed", cx, cy, 1) ||
@@ -1106,10 +1317,14 @@ uint64_t sb_web_click(int32_t ref_id, uint8_t *out_buf, uint64_t out_cap) {
     }
     Sleep(180);
 
+    char post_json[1536] = {0};
+    (void)cdp_ws_eval(ws, k_js_state_sig_post, post_json, sizeof(post_json));
+    parse_page_state(post_json, &post_st);
+
     size_t snap_cap = (out_cap > 0 && out_cap < 131072) ? (size_t)out_cap : 32768;
     char *snap = (char *)malloc(snap_cap + 64);
     if (!snap) return write_out(out_buf, out_cap, "ERR: out of memory");
-    int hdr = snprintf(snap, snap_cap, "Clicked @e%d (%d,%d)\n", (int)ref_id, cx, cy);
+    int hdr = format_action_receipt(snap, snap_cap, "Clicked", ref_id, lbl, &pre_st, &post_st);
     if (hdr < 0) hdr = 0;
     if ((size_t)hdr < snap_cap) {
         (void)cdp_ws_eval(ws, k_js_snapshot, snap + hdr, snap_cap - (size_t)hdr);
@@ -1138,6 +1353,11 @@ uint64_t sb_web_fill(int32_t ref_id, const uint8_t *val_ptr, uint64_t val_len, u
     char escaped_val[4200];
     size_t epos = 0;
     json_escape_append(escaped_val, sizeof(escaped_val), &epos, val);
+
+    char pre_json[1024] = {0};
+    SbPageState pre_st, post_st;
+    (void)cdp_ws_eval(ws, k_js_state_sig_pre, pre_json, sizeof(pre_json));
+    parse_page_state(pre_json, &pre_st);
 
     char js[6144];
     snprintf(js, sizeof(js),
@@ -1174,20 +1394,27 @@ uint64_t sb_web_fill(int32_t ref_id, const uint8_t *val_ptr, uint64_t val_len, u
              "    el.dispatchEvent(new Event('input', {bubbles:true}));"
              "    el.dispatchEvent(new Event('change', {bubbles:true}));"
              "  }"
-             "  return 'OK';"
+             "  const lbl = (el.getAttribute('aria-label') || el.placeholder || el.name || el.id || tag).replace(/\\s+/g,' ').trim().slice(0,48);"
+             "  return 'OK|' + lbl;"
              "})()",
              (int)ref_id, escaped_val);
 
-    char res[128] = {0};
+    char res[192] = {0};
     if (!cdp_ws_eval(ws, js, res, sizeof(res)) || strncmp(res, "ERR:", 4) == 0) {
         return write_out(out_buf, out_cap, res[0] ? res : "ERR: fill evaluate failed");
     }
+    const char *lbl = strchr(res, '|');
+    lbl = lbl ? (lbl + 1) : "";
     Sleep(120);
+
+    char post_json[1536] = {0};
+    (void)cdp_ws_eval(ws, k_js_state_sig_post, post_json, sizeof(post_json));
+    parse_page_state(post_json, &post_st);
 
     size_t snap_cap = (out_cap > 0 && out_cap < 131072) ? (size_t)out_cap : 32768;
     char *snap = (char *)malloc(snap_cap + 64);
     if (!snap) return write_out(out_buf, out_cap, "ERR: out of memory");
-    int hdr = snprintf(snap, snap_cap, "Filled @e%d\n", (int)ref_id);
+    int hdr = format_action_receipt(snap, snap_cap, "Filled", ref_id, lbl, &pre_st, &post_st);
     if (hdr < 0) hdr = 0;
     if ((size_t)hdr < snap_cap) {
         (void)cdp_ws_eval(ws, k_js_snapshot, snap + hdr, snap_cap - (size_t)hdr);

@@ -441,6 +441,53 @@
       "expect_not_contains": ["ERROR:", "computer-use access"],
       "max_tokens": 70000,
       "max_wall_ms": 120000
+    },
+    {
+      "id": "t2_ghost_cdp_param_wf_0tok",
+      "tier": "tier2",
+      "profile": "core",
+      "app_class": "browser",
+      "situation": "ghost_cdp_parameterized_0tok_replay",
+      "backend": "codex",
+      "mode": "live",
+      "target": "native",
+      "seed_hints": "{\"hints\":[{\"app_match\":\"local-html\",\"tip\":\"local fixture\",\"skills\":[],\"pitfalls\":[],\"ok_runs\":3,\"fix_runs\":0,\"last_tokens\":18000,\"total_tokens\":54000,\"tok_runs\":3,\"workflows\":[{\"request_key\":\"open smoke.html and add note {text}\",\"commands\":[\"web goto \\\"file:///i:/skyblood/tests/fixtures/smoke.html\\\"\",\"web fill @e1 \\\"{text}\\\"\",\"web click @e2\"],\"required_labels\":[],\"clean_runs\":3,\"promoted\":true}]}]}",
+      "commands": [
+        "/ghost on",
+        "/workflows",
+        "please open smoke.html and add note WEB_WF_ZERO_TOK_44",
+        "/web snap",
+        "/stats",
+        "/ghost off",
+        "/quit"
+      ],
+      "expect_contains": ["READY 0-tok", "local-workflow", "STATUS: ADDED WEB_WF_ZERO_TOK_44", "2 WEB_WF_ZERO_TOK_44", "1 local turns"],
+      "expect_not_contains": ["ERROR:", "demoted"],
+      "expect_wf_hit": true,
+      "max_tokens": 0,
+      "max_wall_ms": 40000
+    },
+    {
+      "id": "t2_ghost_cdp_modal_table",
+      "tier": "tier2",
+      "profile": "deep",
+      "app_class": "browser",
+      "situation": "ghost_cdp_modal_and_table_read",
+      "backend": "codex",
+      "model": "gpt-6-luna:low:fast",
+      "mode": "live",
+      "target": "native",
+      "commands": [
+        "/ghost on",
+        "/model gpt-6-luna:low:fast",
+        "open file:///i:/skyblood/tests/fixtures/smoke.html, open the modal, dismiss the modal, and read the table rows",
+        "/ghost off",
+        "/quit"
+      ],
+      "expect_contains": ["SEED_ROW_OK", "web read table"],
+      "expect_not_contains": ["ERROR:", "computer-use access"],
+      "max_tokens": 70000,
+      "max_wall_ms": 120000
     }
   ]
 }

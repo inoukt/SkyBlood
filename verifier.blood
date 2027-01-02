@@ -1165,6 +1165,40 @@ fn push_unique_str(mut list: Vec<str>, item: str) {
     list.push(item.trim())
 }
 
+fn is_safe_workflow_web_url(url: str) -> bool {
+    let t = url.trim()
+    if t.is_empty() || t.len() > 160u64 {
+        return false
+    }
+    let low = std.text.ascii_lower_str(t)
+    let scheme_ok = low.starts_with("http://") || low.starts_with("https://") || low.starts_with("file://")
+    if !scheme_ok {
+        return false
+    }
+    if low.contains("password")
+        || low.contains("passwd")
+        || low.contains("token=")
+        || low.contains("key=")
+        || low.contains("secret")
+        || low.contains("api_key")
+        || low.contains("apikey")
+        || low.contains("bearer ")
+        || has_key_prefix(low, "sk-")
+        || has_key_prefix(low, "ghp_")
+        || low.contains("aiza")
+        || low.contains("#t=")
+        || low.contains("c:\\users\\")
+        || low.contains("/users/")
+        || low.contains("/home/")
+    {
+        return false
+    }
+    if has_email_pattern(t) || has_long_hex_token(t) {
+        return false
+    }
+    evaluate_cmd(Cmd.WebGoto { url: t }).risk == Risk.Safe
+}
+
 // Extract deterministic, privacy-safe, Risk.Safe commands suitable for 0-token local replay.
 // Only labels clicked BEFORE the first UI-mutating action are added to required_labels,
 // so multi-step menu flows (e.g. click "View" -> click "Zoom In") pre-check "View" without
@@ -1185,15 +1219,19 @@ pub fn extract_local_workflow_steps(cmd_texts: [str]) -> (Vec<str>, Vec<str>) {
         {
             continue
         }
-        if contains_sensitive_data(t) {
-            return (Vec.new(), Vec.new())
-        }
         let parsed = parse_plan(t)
         if parsed.cmds.len() != 1u64 {
             return (Vec.new(), Vec.new())
         }
         let cmd = parsed.cmds[0u64].clone()
         if evaluate_cmd(cmd.clone()).risk != Risk.Safe {
+            return (Vec.new(), Vec.new())
+        }
+        let is_web_goto = match cmd {
+            Cmd.WebGoto { .. } => true,
+            _ => false,
+        }
+        if !is_web_goto && contains_sensitive_data(t) {
             return (Vec.new(), Vec.new())
         }
         let ok_cmd = match cmd {
@@ -1232,6 +1270,42 @@ pub fn extract_local_workflow_steps(cmd_texts: [str]) -> (Vec<str>, Vec<str>) {
                     true
                 }
             },
+            Cmd.WebGoto { url } => {
+                if is_safe_workflow_web_url(url) {
+                    mutated_ui = true
+                    true
+                } else {
+                    false
+                }
+            },
+            Cmd.WebClick { ref_id } => {
+                if ref_id > 0i64 && ref_id <= 200i64 {
+                    mutated_ui = true
+                    true
+                } else {
+                    false
+                }
+            },
+            Cmd.WebFill { ref_id, value } => {
+                if ref_id > 0i64 && ref_id <= 200i64
+                    && !value.is_empty() && value.len() <= 80u64
+                    && !contains_sensitive_data(value)
+                {
+                    mutated_ui = true
+                    true
+                } else {
+                    false
+                }
+            },
+            Cmd.WebFind { query } => {
+                if !query.is_empty() && query.len() <= 64u64 && !contains_sensitive_data(query) {
+                    mutated_ui = true
+                    true
+                } else {
+                    false
+                }
+            },
+            Cmd.WebRead { .. } => true,
             Cmd.Press { .. } => { mutated_ui = true; true },
             Cmd.WindowAction { .. } => { mutated_ui = true; true },
             Cmd.Scroll { .. } => { mutated_ui = true; true },
@@ -1314,12 +1388,52 @@ pub fn match_workflow_template(template_key: str, req_key: str, raw_request: str
     .Some(slot)
 }
 
-// Generalize a single safe `type "<literal>"` workflow into a reusable `{text}` template
-// when the literal appears at the end of the normalized request.
+fn is_slot_boundary_byte(b: u8) -> bool {
+    b == 32u8 || b == 44u8 || b == 46u8 || b == 59u8 || b == 58u8
+        || b == 33u8 || b == 63u8 || b == 40u8 || b == 41u8 || b == 39u8 || b == 34u8
+}
+
+fn find_standalone_slot(haystack: str, needle: str) -> Option<u64> {
+    let hb = std.bytes.of_str(haystack)
+    let nb = std.bytes.of_str(needle)
+    if nb.is_empty() || nb.len() >= hb.len() {
+        return .None
+    }
+    let i = 0u64
+    let limit = hb.len() - nb.len()
+    while i <= limit {
+        let matched = true
+        let j = 0u64
+        while j < nb.len() {
+            if hb[i + j] != nb[j] {
+                matched = false
+                break
+            }
+            j = j + 1u64
+        }
+        if matched {
+            let left_ok = i == 0u64 || is_slot_boundary_byte(hb[i - 1u64])
+            let right_idx = i + nb.len()
+            let right_ok = right_idx == hb.len() || is_slot_boundary_byte(hb[right_idx])
+            if left_ok && right_ok {
+                return .Some(i)
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+// Generalize a single safe `type "<literal>"` or `web fill @eN "<literal>"` workflow
+// into a reusable `{text}` template when the literal appears in the normalized request.
 pub fn parameterize_workflow(req_key: str, wf_cmds: [str]) -> Option<(str, Vec<str>)> {
     let type_idx = 0u64
     let type_count = 0u64
     let type_lit = ""
+    let fill_idx = 0u64
+    let fill_count = 0u64
+    let fill_ref = 0i64
+    let fill_lit = ""
     let i = 0u64
     while i < wf_cmds.len() {
         let parsed = parse_plan(wf_cmds[i])
@@ -1332,36 +1446,70 @@ pub fn parameterize_workflow(req_key: str, wf_cmds: [str]) -> Option<(str, Vec<s
                 type_idx = i
                 type_lit = text.clone()
             },
+            Cmd.WebFill { ref_id, value } => {
+                fill_count = fill_count + 1u64
+                fill_idx = i
+                fill_ref = ref_id
+                fill_lit = value.clone()
+            },
             _ => {},
         }
         i = i + 1u64
     }
-    if type_count != 1u64 {
-        return .None
-    }
-    let lit_low = std.text.ascii_lower_str(type_lit.trim())
-    if lit_low.len() < 2u64 || !is_safe_slot_value(lit_low) {
-        return .None
-    }
-    if !req_key.ends_with(lit_low) || req_key.len() <= lit_low.len() {
-        return .None
-    }
-    let prefix = req_key[0u64..(req_key.len() - lit_low.len())]
-    if !prefix.ends_with(" ") {
-        return .None
-    }
-    let tmpl_key = "${prefix}{text}"
-    let tmpl_cmds: Vec<str> = Vec.new()
-    let j = 0u64
-    while j < wf_cmds.len() {
-        if j == type_idx {
-            tmpl_cmds.push("type \"{text}\"")
-        } else {
-            tmpl_cmds.push(wf_cmds[j].clone())
+    if type_count == 1u64 && fill_count == 0u64 {
+        let lit_low = std.text.ascii_lower_str(type_lit.trim())
+        if lit_low.len() < 2u64 || !is_safe_slot_value(lit_low) {
+            return .None
         }
-        j = j + 1u64
+        if !req_key.ends_with(lit_low) || req_key.len() <= lit_low.len() {
+            return .None
+        }
+        let prefix = req_key[0u64..(req_key.len() - lit_low.len())]
+        if !prefix.ends_with(" ") {
+            return .None
+        }
+        let tmpl_key = "${prefix}{text}"
+        let tmpl_cmds: Vec<str> = Vec.new()
+        let j = 0u64
+        while j < wf_cmds.len() {
+            if j == type_idx {
+                tmpl_cmds.push("type \"{text}\"")
+            } else {
+                tmpl_cmds.push(wf_cmds[j].clone())
+            }
+            j = j + 1u64
+        }
+        return .Some((tmpl_key, tmpl_cmds))
     }
-    .Some((tmpl_key, tmpl_cmds))
+    if type_count == 0u64 && fill_count == 1u64 {
+        let lit_low = std.text.ascii_lower_str(fill_lit.trim())
+        if lit_low.len() < 2u64 || !is_safe_slot_value(lit_low) {
+            return .None
+        }
+        let pos_opt: Option<u64> = if req_key.ends_with(lit_low) && req_key.len() > lit_low.len() {
+            let p_end = req_key.len() - lit_low.len()
+            let pre_end = req_key[0u64..p_end]
+            if pre_end.ends_with(" ") { .Some(p_end) } else { find_standalone_slot(req_key, lit_low) }
+        } else {
+            find_standalone_slot(req_key, lit_low)
+        }
+        let pos = match pos_opt { .Some(p) => p, .None => return .None }
+        let prefix = req_key[0u64..pos]
+        let suffix = req_key[(pos + lit_low.len())..req_key.len()]
+        let tmpl_key = "${prefix}{text}${suffix}"
+        let tmpl_cmds: Vec<str> = Vec.new()
+        let j = 0u64
+        while j < wf_cmds.len() {
+            if j == fill_idx {
+                tmpl_cmds.push("web fill @e$fill_ref \"{text}\"")
+            } else {
+                tmpl_cmds.push(wf_cmds[j].clone())
+            }
+            j = j + 1u64
+        }
+        return .Some((tmpl_key, tmpl_cmds))
+    }
+    .None
 }
 
 // Record a clean run for a request/app pair in memory. Promotes to a verified local workflow
@@ -1587,9 +1735,6 @@ pub fn find_ready_local_workflow(store: HintStore, window_title: str, live_snap:
                     .Some(sv) => c_txt.replace("{text}", sv),
                     .None => c_txt.clone(),
                 }
-                if contains_sensitive_data(final_txt) {
-                    return .None
-                }
                 let parsed = parse_plan(final_txt)
                 if parsed.cmds.len() != 1u64 {
                     return .None
@@ -1597,6 +1742,18 @@ pub fn find_ready_local_workflow(store: HintStore, window_title: str, live_snap:
                 let cmd = parsed.cmds[0u64].clone()
                 if evaluate_cmd(cmd.clone()).risk != Risk.Safe {
                     return .None
+                }
+                match cmd {
+                    Cmd.WebGoto { url } => {
+                        if !is_safe_workflow_web_url(url) {
+                            return .None
+                        }
+                    },
+                    _ => {
+                        if contains_sensitive_data(final_txt) {
+                            return .None
+                        }
+                    },
                 }
                 out.push(move cmd)
             }

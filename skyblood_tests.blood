@@ -1134,3 +1134,69 @@ test "web engine commands, url normalization, domain key, and safety gating" {
     assert evaluate_cmd(Cmd.WebFill { ref_id: 2i64, value: "Alice" }).risk == Risk.Safe
     assert evaluate_cmd_with_label(Cmd.WebClick { ref_id: 9i64 }, "Delete Account").risk == Risk.Confirm
 }
+
+test "parameterized 0-tok web workflow promotion, replay, and safety rejection" {
+    let w_store = default_hint_store()
+    let w_a: Vec<str> = Vec.new()
+    w_a.push("web goto \"file:///i:/skyblood/tests/fixtures/smoke.html\"")
+    w_a.push("web fill @e1 \"ALPHA\"")
+    w_a.push("web click @e2")
+    let w_b: Vec<str> = Vec.new()
+    w_b.push("web goto \"file:///i:/skyblood/tests/fixtures/smoke.html\"")
+    w_b.push("web fill @e1 \"BETA\"")
+    w_b.push("web click @e2")
+    let w_c: Vec<str> = Vec.new()
+    w_c.push("web goto \"file:///i:/skyblood/tests/fixtures/smoke.html\"")
+    w_c.push("web fill @e1 \"GAMMA\"")
+    w_c.push("web click @e2")
+
+    // 3 clean runs with different payloads promote to a parameterized {text} web workflow.
+    assert record_local_workflow_in_store(mut w_store, "local-html", "open smoke.html and add note ALPHA", w_a.view_of()) == false
+    assert record_local_workflow_in_store(mut w_store, "local-html", "open smoke.html and add note BETA", w_b.view_of()) == false
+    assert record_local_workflow_in_store(mut w_store, "local-html", "open smoke.html and add note GAMMA", w_c.view_of()) == true
+    assert has_promoted_workflow_for(w_store.clone(), "local-html", "open smoke.html and add note HelloWeb_99") == true
+
+    // 4th-run replay preserves mixed-case payload and returns exact WebGoto + WebFill + WebClick.
+    match find_ready_local_workflow(w_store.clone(), "local-html", "", "open smoke.html and add note HelloWeb_99") {
+        .Some(cmds) => {
+            assert cmds.len() == 3u64
+            assert cmds[0u64] is Cmd.WebGoto { url: "file:///i:/skyblood/tests/fixtures/smoke.html" }
+            assert cmds[1u64] is Cmd.WebFill { ref_id: 1i64, value: "HelloWeb_99" }
+            assert cmds[2u64] is Cmd.WebClick { ref_id: 2i64 }
+        },
+        .None => assert false,
+    }
+
+    // Mid-sentence standalone token parameterization (e.g. "... add note cdp_test and tell status").
+    let m_store = default_hint_store()
+    assert record_local_workflow_in_store(mut m_store, "local-html", "open smoke.html and add note ALPHA and tell status", w_a.view_of()) == false
+    assert record_local_workflow_in_store(mut m_store, "local-html", "open smoke.html and add note BETA and tell status", w_b.view_of()) == false
+    assert record_local_workflow_in_store(mut m_store, "local-html", "open smoke.html and add note GAMMA and tell status", w_c.view_of()) == true
+    match find_ready_local_workflow(m_store.clone(), "local-html", "", "open smoke.html and add note MidWeb_77 and tell status") {
+        .Some(cmds) => {
+            assert cmds.len() == 3u64
+            assert cmds[1u64] is Cmd.WebFill { ref_id: 1i64, value: "MidWeb_77" }
+        },
+        .None => assert false,
+    }
+
+    // Safety rejection: sensitive URL and unsafe slots are rejected by both extractor and replayer.
+    let bad_url: Vec<str> = Vec.new()
+    bad_url.push("web goto \"https://paypal.com/pay\"")
+    assert extract_local_workflow_steps(bad_url.view_of()).0.is_empty()
+
+    let bad_tok: Vec<str> = Vec.new()
+    bad_tok.push("web goto \"https://example.com/?token=secret123\"")
+    assert extract_local_workflow_steps(bad_tok.view_of()).0.is_empty()
+
+    let bad_slot_rm: Vec<str> = Vec.new()
+    bad_slot_rm.push("web fill @e1 \"rm -rf /\"")
+    assert extract_local_workflow_steps(bad_slot_rm.view_of()).0.is_empty()
+
+    let bad_slot_pw: Vec<str> = Vec.new()
+    bad_slot_pw.push("web fill @e1 \"my password is 123\"")
+    assert extract_local_workflow_steps(bad_slot_pw.view_of()).0.is_empty()
+
+    assert find_ready_local_workflow(w_store.clone(), "local-html", "", "open smoke.html and add note rm -rf /").is_none()
+    assert find_ready_local_workflow(w_store.clone(), "local-html", "", "open smoke.html and add note my password is 123").is_none()
+}

@@ -252,14 +252,55 @@ priv fn build_hop_prompt(mut s: Session, request: str, include_windows: bool, in
                 let wins = win_list_windows()
                 if wins.is_empty() { "" } else { "Open windows:\n$wins\n" }
             }
+            let req_low = std.text.ascii_lower_str(request)
+            let active_low = std.text.ascii_lower_str(active)
+            let cdp_ready = win_web_cdp_ready()
+            let is_browser_win = active_low.contains("chrome")
+                || active_low.contains("edge")
+                || active_low.contains("firefox")
+                || active_low.contains("brave")
+                || active_low.contains("browser")
+                || active_low.contains("ghost browser")
+                || snap.contains("Runtime: web/")
+            let is_web_ctx = req_low.contains("site")
+                || req_low.contains("website")
+                || req_low.contains("web")
+                || req_low.contains("online")
+                || req_low.contains("browser")
+                || req_low.contains("http")
+                || req_low.contains("chrome")
+                || req_low.contains("edge")
+                || req_low.contains("firefox")
+                || snap.contains("Runtime: web/")
+                || cdp_ready
+            let web_snap_raw = if is_web_ctx && cdp_ready {
+                let ws = win_web_snapshot()
+                if !ws.is_empty() && !ws.starts_with("ERR:") {
+                    ws
+                } else {
+                    ""
+                }
+            } else {
+                ""
+            }
+            let web_domain = if !web_snap_raw.is_empty() {
+                extract_domain_key(extract_url_from_web_snap(web_snap_raw))
+            } else {
+                ""
+            }
+            let hints_lookup_key = if is_browser_win && !web_domain.is_empty() {
+                web_domain.clone()
+            } else {
+                active.clone()
+            }
             let hints_block = if use_delta {
                 // Warm worker already has this app's hints in context; skip repeating them!
                 ""
             } else {
                 let store = take_prepared_hints(mut s)
-                let matched = matching_hints_for_request(store, active, request, include_skills)
+                let matched = matching_hints_for_request(store, hints_lookup_key, request, include_skills)
                 if learn && matched.is_empty() && !resolve_is_demo(s.backend) {
-                    let key = extract_app_key(active)
+                    let key = extract_app_key(hints_lookup_key)
                     let tip = sanitize_learned_hint(key, learn_local_from_snapshot(active, snap))
                     if !tip.is_empty() && !key.is_empty() {
                         add_or_update_hint(key, tip)
@@ -299,37 +340,6 @@ priv fn build_hop_prompt(mut s: Session, request: str, include_windows: bool, in
             }
             let narrate_hint = if ((Win32Bridge.gui_get_ui_prefs() >> 4i32) & 3i32) == 2i32 && include_recent {
                 "\nVoice narration ON: for multi-step or non-obvious tasks, optionally start with one brief friendly say \"...\" (<=12 words) explaining your plan.\n"
-            } else {
-                ""
-            }
-            let req_low = std.text.ascii_lower_str(request)
-            let active_low = std.text.ascii_lower_str(active)
-            let cdp_ready = win_web_cdp_ready()
-            let is_browser_win = active_low.contains("chrome")
-                || active_low.contains("edge")
-                || active_low.contains("firefox")
-                || active_low.contains("brave")
-                || active_low.contains("browser")
-                || active_low.contains("ghost browser")
-                || snap.contains("Runtime: web/")
-            let is_web_ctx = req_low.contains("site")
-                || req_low.contains("website")
-                || req_low.contains("web")
-                || req_low.contains("online")
-                || req_low.contains("browser")
-                || req_low.contains("http")
-                || req_low.contains("chrome")
-                || req_low.contains("edge")
-                || req_low.contains("firefox")
-                || snap.contains("Runtime: web/")
-                || cdp_ready
-            let web_snap_raw = if is_web_ctx && cdp_ready {
-                let ws = win_web_snapshot()
-                if !ws.is_empty() && !ws.starts_with("ERR:") {
-                    ws
-                } else {
-                    ""
-                }
             } else {
                 ""
             }
@@ -745,6 +755,49 @@ priv fn split_open_prefix(cmds: [Cmd]) -> (Vec<Cmd>, bool) {
         head.push(Cmd.Wait { ms: 300i64 })
     }
     (move head, true)
+}
+
+priv fn extract_url_from_web_snap(snap: str) -> str {
+    for raw_line in snap.split("\n") {
+        let line = raw_line.trim()
+        if line.starts_with("URL:") || line.starts_with("url:") {
+            let val = line[4u64..line.len()].trim()
+            if !val.is_empty() {
+                return val
+            }
+        }
+    }
+    ""
+}
+
+priv fn is_web_request_hint(request: str) -> bool {
+    let low = std.text.ascii_lower_str(request)
+    low.contains("http://")
+        || low.contains("https://")
+        || low.contains("file://")
+        || low.contains(".com")
+        || low.contains(".html")
+        || low.contains("browser")
+        || low.contains("chrome")
+        || low.contains("website")
+}
+
+priv fn extract_web_domain_from_request(request: str) -> str {
+    let low = std.text.ascii_lower_str(request)
+    for tok in request.split(" ") {
+        let t = tok.trim()
+        let tl = std.text.ascii_lower_str(t)
+        if tl.starts_with("http://") || tl.starts_with("https://") || tl.starts_with("file://") {
+            let d = extract_domain_key(t)
+            if !d.is_empty() {
+                return d
+            }
+        }
+    }
+    if low.contains(".html") {
+        return "local-html"
+    }
+    ""
 }
 
 priv fn execute_cmds_batch(
@@ -1744,6 +1797,23 @@ priv fn run_turn_inner(
                     .None => {},
                 }
             }
+            if !has_wf {
+                let req_web_dom = extract_web_domain_from_request(request)
+                if !req_web_dom.is_empty() && has_promoted_workflow_for(wf_store.clone(), req_web_dom, request) {
+                    wf_lookup_win = req_web_dom
+                    has_wf = true
+                }
+            }
+            if !has_wf && win_web_cdp_ready() {
+                let ws_wf = win_web_snapshot()
+                if !ws_wf.is_empty() && !ws_wf.starts_with("ERR:") {
+                    let live_dom = extract_domain_key(extract_url_from_web_snap(ws_wf))
+                    if !live_dom.is_empty() && has_promoted_workflow_for(wf_store.clone(), live_dom, request) {
+                        wf_lookup_win = live_dom
+                        has_wf = true
+                    }
+                }
+            }
             if has_wf {
                 let snap_wf = win_ui_snapshot()
                 match find_ready_local_workflow(wf_store, wf_lookup_win, snap_wf, request) {
@@ -2067,9 +2137,26 @@ priv fn run_turn_inner(
                 gui_set_reasoning(true, "Planning Blueprint — mapping smartest path before acting...")
                 gui_speak_thought("Complex task detected. Planning the best path first.")
             }
-            let bp_hints = matching_hints_for_request(bp_store, bp_win, request, true)
+            let bp_is_web = is_web_request_hint(request) || win_web_cdp_ready()
+            let bp_web_dom = if bp_is_web && win_web_cdp_ready() {
+                let bp_ws = win_web_snapshot()
+                if !bp_ws.is_empty() && !bp_ws.starts_with("ERR:") {
+                    extract_domain_key(extract_url_from_web_snap(bp_ws))
+                } else {
+                    ""
+                }
+            } else {
+                ""
+            }
+            let bp_hint_win = if !bp_web_dom.is_empty() { bp_web_dom } else { bp_win.clone() }
+            let bp_hints = matching_hints_for_request(bp_store, bp_hint_win, request, true)
             let bp_hint_txt = if bp_hints.is_empty() { "(none)" } else { std.text.join(bp_hints, "\n") }
-            let bp_prompt = "Window: \"$bp_win\"\nSnapshot (clipped):\n${clip_str(bp_snap, 1600u64)}\nKnown hints:\n$bp_hint_txt\nTask: $request\nOutput ONLY a compact 3-4 line execution Blueprint (no commands, no markdown fences, max 320 chars):\n1) Best mechanism (button/modal/hotkey/helper instead of fragile drag-drop)\n2) Ordered milestones\n3) Likely popups/confirmations\n4) Top pitfall to avoid"
+            let bp_web_note = if bp_is_web {
+                "\nSkyBlood Web Engine: SkyBlood has native built-in web goto \"<url>\", web fill @eN \"<val>\", web click @eN, web find \"<q>\", web read [table], web tabs commands (and web goto auto-launches Ghost Browser — NEVER recommend Playwright, Chrome address-bar clicking, or open \"chrome\" first!).\n"
+            } else {
+                ""
+            }
+            let bp_prompt = "Window: \"$bp_win\"\nSnapshot (clipped):\n${clip_str(bp_snap, 1600u64)}\nKnown hints:\n$bp_hint_txt$bp_web_note\nTask: $request\nOutput ONLY a compact 3-4 line execution Blueprint (no commands, no markdown fences, max 320 chars):\n1) Best mechanism (button/modal/hotkey/helper instead of fragile drag-drop)\n2) Ordered milestones\n3) Likely popups/confirmations\n4) Top pitfall to avoid"
             let bp_reply = call_backend(
                 resolve_backend(s.backend),
                 bp_model,
@@ -3189,6 +3276,10 @@ priv fn run_turn_inner(
             continue
         }
         if batch_aborted || (plan_has_done && s.last_choice_note.is_empty()) || (!batch_hit_obs && !plan_has_obs && s.last_web_receipt.is_empty()) {
+            if !s.last_web_receipt.is_empty() {
+                notes.push("web: ${clip_str(s.last_web_receipt.replace("\n", " | "), 240u64)}")
+                s.last_web_receipt = ""
+            }
             // Universal duplicate-plan loop breaker for persistent mode across ALL apps!
             if opts.persist_followup && !batch_aborted && !all_steps.is_empty() {
                 let sig = ""
@@ -3264,10 +3355,20 @@ priv fn run_turn_inner(
         gui_set_reasoning(false, "")
     }
     let tw_final = if s.target == ExecTarget.Native { win_active_window() } else { s.desktop.active_app.clone() }
-    if s.target == ExecTarget.Native && s.mode != Mode.DryRun && !resolve_is_demo(s.backend) && !tw_final.is_empty() {
+    let tw_learn = tw_final.clone()
+    if s.target == ExecTarget.Native && win_web_cdp_ready() {
+        let ws_end = win_web_snapshot()
+        if !ws_end.is_empty() && !ws_end.starts_with("ERR:") {
+            let wdom_end = extract_domain_key(extract_url_from_web_snap(ws_end))
+            if !wdom_end.is_empty() {
+                tw_learn = wdom_end
+            }
+        }
+    }
+    if s.target == ExecTarget.Native && s.mode != Mode.DryRun && !resolve_is_demo(s.backend) && !tw_learn.is_empty() {
         let needed_fix = did_goal_fix || escalated_reasoning
         let turn_clean_ok = last_error.is_empty() && !turn_aborted && !needed_fix && completed_cleanly(all_steps.view_of())
-        record_app_outcome_ex(tw_final, turn_clean_ok, needed_fix, usage.total)
+        record_app_outcome_ex(tw_learn, turn_clean_ok, needed_fix, usage.total)
         if turn_clean_ok {
             let ok_cmds: Vec<str> = Vec.new()
             let recipe_cmds: Vec<str> = Vec.new()
@@ -3277,13 +3378,13 @@ priv fn run_turn_inner(
                     recipe_cmds.push(recipe_command(st))
                 }
             }
-            if record_working_keys_from_steps(tw_final, ok_cmds.view_of()) {
+            if record_working_keys_from_steps(tw_learn, ok_cmds.view_of()) {
                 notes.push("saved working hotkeys for next visit (0 tok)")
             }
-            if ok_cmds.len() <= 6u64 && record_workflow_recipe(tw_final, recipe_cmds.view_of()) {
+            if ok_cmds.len() <= 6u64 && record_workflow_recipe(tw_learn, recipe_cmds.view_of()) {
                 notes.push("saved reusable workflow recipe (0 tok)")
             }
-            if record_local_workflow_run(tw_final, request, recipe_cmds.view_of()) {
+            if record_local_workflow_run(tw_learn, request, recipe_cmds.view_of()) {
                 notes.push("promoted local workflow after 3 clean runs (0 tok replay)")
             }
         }
