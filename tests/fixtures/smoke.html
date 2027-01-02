@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>SkyBlood Fixture App</title>
+  <style>
+    body { font-family: Segoe UI, sans-serif; margin: 20px; background: #f4f6f9; color: #1a1f29; }
+    .row { display: flex; gap: 10px; align-items: center; margin-bottom: 12px; }
+    input, button { font-size: 15px; padding: 6px 10px; }
+    canvas { border: 2px solid #2d3748; background: #fff; display: block; margin-top: 12px; }
+    #modal { display: none; padding: 12px; background: #fff3cd; border: 1px solid #d39e00; margin-top: 10px; }
+    table { border-collapse: collapse; margin-top: 10px; }
+    td, th { border: 1px solid #cbd5e0; padding: 4px 10px; }
+  </style>
+</head>
+<body>
+  <h1>SkyBlood Fixture App</h1>
+  <div class="row">
+    <label for="noteInput">Note:</label>
+    <input id="noteInput" type="text" placeholder="Type note here" />
+    <button id="addBtn" onclick="addNote()">Add Note</button>
+    <button id="modalBtn" onclick="toggleModal()">Open Modal</button>
+  </div>
+  <div id="status">STATUS: READY</div>
+  <div id="modal">
+    <strong>Confirm Action</strong>
+    <button id="closeModalBtn" onclick="toggleModal()">Dismiss Modal</button>
+  </div>
+  <table id="notesTable">
+    <thead><tr><th>#</th><th>Text</th></tr></thead>
+    <tbody><tr><td>1</td><td>SEED_ROW_OK</td></tr></tbody>
+  </table>
+  <canvas id="pad" width="420" height="180"></canvas>
+  <script>
+    let count = 1;
+    function addNote() {
+      const val = document.getElementById('noteInput').value.trim();
+      if (!val) return;
+      count++;
+      const tr = document.createElement('tr');
+      tr.innerHTML = '<td>' + count + '</td><td>' + val.replace(/</g, '&lt;') + '</td>';
+      document.querySelector('#notesTable tbody').appendChild(tr);
+      document.getElementById('status').textContent = 'STATUS: ADDED ' + val;
+      document.getElementById('noteInput').value = '';
+    }
+    function toggleModal() {
+      const m = document.getElementById('modal');
+      m.style.display = (m.style.display === 'block') ? 'none' : 'block';
+    }
+  </script>
+</body>
+</html>

@@ -1006,4 +1006,40 @@ test "polite workflow normalization, memory map display, and single-count local_
         "Untitled - Notepad",
         0u64, 0u64, 0u64, 0u64, false,
     ).is_empty()
+
+    // Phase 1 hygiene: dialog filtering, junk recipe rejection, audit/prune, failure classification.
+    assert extract_app_key("Image Properties") == ""
+    assert extract_app_key("Page Setup") == ""
+    assert is_junk_recipe("Recipe: focus <win> -> clear -> type <input> -> clear -> type <input> -> clear") == true
+    assert is_junk_recipe("Recipe: open <app> -> click \"green\" -> click \"lime\"") == true
+    assert is_junk_recipe("Recipe: open <app> -> click \"edit\" -> type <input>") == false
+
+    let dirty_hints: Vec<AppHint> = Vec.new()
+    dirty_hints.push(AppHint { app_match: "Ghost Desktop (empty)", tip: "bad", skills: Vec.new(), pitfalls: Vec.new(), ok_runs: 0u64, fix_runs: 1u64, last_tokens: 0u64, total_tokens: 0u64, tok_runs: 0u64, workflows: Vec.new() })
+    dirty_hints.push(AppHint { app_match: "Image Properties", tip: "dialog", skills: Vec.new(), pitfalls: Vec.new(), ok_runs: 0u64, fix_runs: 0u64, last_tokens: 0u64, total_tokens: 0u64, tok_runs: 0u64, workflows: Vec.new() })
+    dirty_hints.push(AppHint { app_match: "PayPal", tip: "SENSITIVE FINANCIAL SITE: pause with ask-human", skills: Vec.new(), pitfalls: Vec.new(), ok_runs: 0u64, fix_runs: 0u64, last_tokens: 0u64, total_tokens: 0u64, tok_runs: 0u64, workflows: Vec.new() })
+    let paint_sk: Vec<str> = Vec.new()
+    paint_sk.push("Recipe: open <app> -> click \"green\" -> click \"lime\"")
+    paint_sk.push("Recipe: focus <win> -> clear -> type <input> -> press enter -> press esc")
+    paint_sk.push("Recipe: focus <win> -> click \"graph\" -> clear -> type <input> -> press enter")
+    paint_sk.push("Ctrl+G toggles gridlines in Paint.")
+    paint_sk.push("Ctrl+G toggles the gridlines inside Paint.")
+    dirty_hints.push(AppHint { app_match: "Paint", tip: "use canvas", skills: paint_sk, pitfalls: Vec.new(), ok_runs: 5u64, fix_runs: 0u64, last_tokens: 0u64, total_tokens: 0u64, tok_runs: 0u64, workflows: Vec.new() })
+    let dirty_store = HintStore { hints: dirty_hints }
+    let aud = audit_hints(dirty_store.clone())
+    assert aud.0 >= 4u64
+    let pruned_n = prune_hints_in_store(mut dirty_store)
+    assert pruned_n == 4u64
+    assert dirty_store.hints.len() == 2u64
+    assert dirty_store.hints[0u64].app_match == "PayPal"
+    assert dirty_store.hints[1u64].skills.len() == 3u64
+
+    let empty_notes: Vec<str> = Vec.new()
+    assert classify_failure_code("Codex exit 1: model is not supported", empty_notes.view_of(), false, false) == "CLI_BAD_MODEL"
+    assert classify_failure_code("Codex app-server turn timed out", empty_notes.view_of(), false, false) == "CLI_TIMEOUT"
+    assert classify_failure_code("", empty_notes.view_of(), false, true) == "GOAL_RETRY"
+    assert classify_failure_code("", empty_notes.view_of(), false, false) == "OK"
+    let leak_notes: Vec<str> = Vec.new()
+    leak_notes.push("computer-use access to the app was denied")
+    assert classify_failure_code("", leak_notes.view_of(), false, false) == "CLI_TOOL_LEAK"
 }

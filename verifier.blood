@@ -71,6 +71,10 @@ fn is_transient_dialog_title(low: str) -> bool {
         || low == "print"
         || low == "font"
         || low == "edit colors"
+        || low == "image properties"
+        || low == "page setup"
+        || low == "do you want to save"
+        || low == "save changes"
         || low == "enregistrer sous"
         || low == "ouvrir"
         || low == "remplacer"
@@ -585,6 +589,10 @@ fn lessons_near_duplicate(a: str, b: str) -> bool {
     if la == lb || la.contains(lb) || lb.contains(la) {
         return true
     }
+    // Distinct workflow recipes share common verbs (focus/click/press/enter); require exact match.
+    if la.starts_with("recipe:") && lb.starts_with("recipe:") {
+        return false
+    }
     let wa = lesson_words(la)
     let wb = lesson_words(lb)
     if wa.is_empty() || wb.is_empty() {
@@ -950,6 +958,61 @@ fn compact_recipe_step(raw_cmd: str) -> str {
 
 // 0-token amortized recipe distiller: saves the generic privacy-safe action skeleton
 // so future visits know the proven path on Hop 0 and skip exploratory observe hops.
+fn is_paint_swatch_only_recipe(steps: [str]) -> bool {
+    let saw_color = false
+    for st in steps {
+        let low = std.text.ascii_lower_str(st.trim())
+        if low == "open <app>" || low == "focus <win>" || low == "click \"home\"" || low == "click \"brushes\"" {
+            continue
+        }
+        if low == "click \"black\"" || low == "click \"white\"" || low == "click \"gray\"" || low == "click \"grey\""
+            || low == "click \"red\"" || low == "click \"orange\"" || low == "click \"yellow\"" || low == "click \"green\""
+            || low == "click \"lime\"" || low == "click \"blue\"" || low == "click \"purple\"" || low == "click \"pink\""
+            || low == "click \"brown\"" || low == "click \"cyan\"" || low == "click \"indigo\"" || low == "click \"maroon\""
+            || low == "click \"gold\"" || low == "click \"turquoise\""
+        {
+            saw_color = true
+            continue
+        }
+        return false
+    }
+    saw_color
+}
+
+pub fn is_junk_recipe(recipe: str) -> bool {
+    let t = recipe.trim()
+    let low = std.text.ascii_lower_str(t)
+    if !low.starts_with("recipe:") {
+        return false
+    }
+    let body = t[7u64..t.len()].trim()
+    if body.is_empty() {
+        return true
+    }
+    let steps: Vec<str> = Vec.new()
+    let clears = 0u64
+    let types = 0u64
+    for part in body.split("->") {
+        let p = part.trim()
+        if !p.is_empty() {
+            let pl = std.text.ascii_lower_str(p)
+            if pl == "clear" { clears = clears + 1u64 }
+            if pl == "type <input>" || pl == "paste <input>" { types = types + 1u64 }
+            steps.push(p)
+        }
+    }
+    if steps.len() < 2u64 {
+        return true
+    }
+    if clears >= 2u64 && clears >= types {
+        return true
+    }
+    if is_paint_swatch_only_recipe(steps.view_of()) {
+        return true
+    }
+    false
+}
+
 pub fn extract_workflow_recipe(cmd_texts: [str]) -> str {
     let steps: Vec<str> = Vec.new()
     for raw in cmd_texts {
@@ -972,6 +1035,9 @@ pub fn extract_workflow_recipe(cmd_texts: [str]) -> str {
         if i > 0u64 { out.push(" -> ") }
         out.push(steps[i])
         i = i + 1u64
+    }
+    if is_junk_recipe(out) {
+        return ""
     }
     if out.len() > 160u64 {
         return out[0u64..out.floor_char_boundary(160u64)].trim()
@@ -1470,6 +1536,180 @@ pub fn clear_local_workflows(app_filter: str) -> u64 needs { std.sys.Env, std.sy
         save_hints(HintStore { hints: move updated })
     }
     removed
+}
+
+// Deterministic failure classifier for structured SKYBLOOD_RUNLOG JSONL ledgers.
+pub fn classify_failure_code(error: str, notes: [str], had_hr: bool, had_goal_retry: bool) -> str {
+    let low_e = std.text.ascii_lower_str(error.trim())
+    if !low_e.is_empty() {
+        if low_e.contains("not supported") || low_e.contains("unknown model") {
+            return "CLI_BAD_MODEL"
+        }
+        if low_e.contains("timed out") || low_e.contains("timeout") {
+            return "CLI_TIMEOUT"
+        }
+        if low_e.contains("spawn failed") || low_e.contains("exit ") || low_e.contains("empty reply") || low_e.contains("stream interrupted") {
+            return "CLI_SPAWN"
+        }
+        if low_e.contains("local workflow failed") {
+            return "WORKFLOW_REPLAY_FAIL"
+        }
+        if low_e.contains("ghost desktop") && (low_e.contains("uwp") || low_e.contains("store")) {
+            return "UWP_GHOST_UNSUPPORTED"
+        }
+        if low_e.contains("svg") {
+            return "SVG_PARSE"
+        }
+        if low_e.contains("denied") || low_e.contains("blocked") {
+            return "SAFETY_BLOCKED"
+        }
+        return "ERROR_OTHER"
+    }
+    for n in notes {
+        let ln = std.text.ascii_lower_str(n)
+        if ln.contains("computer-use access") || ln.contains("computer use was not approved") {
+            return "CLI_TOOL_LEAK"
+        }
+        if ln.contains("no <svg>") || ln.contains("svg art mode returned") {
+            return "SVG_PARSE"
+        }
+        if ln.contains("demoted workflow") || ln.contains("local workflow replay failed") {
+            return "WORKFLOW_REPLAY_FAIL"
+        }
+    }
+    if had_goal_retry {
+        return "GOAL_RETRY"
+    }
+    if had_hr {
+        return "HR_ESCALATED"
+    }
+    "OK"
+}
+
+fn is_bad_stored_app_key(app_match: str) -> bool {
+    let t = app_match.trim()
+    if t.is_empty() {
+        return true
+    }
+    let low = std.text.ascii_lower_str(t)
+    let is_skyblood_self = low == "skyblood"
+        || low.starts_with("skyblood ")
+        || low.starts_with("skyblood\t")
+        || low.contains("computer-agent brain")
+    is_skyblood_self
+        || low.contains("antigravity")
+        || low.starts_with("ghost desktop")
+        || t.ends_with("...")
+        || is_transient_dialog_title(low)
+        || contains_sensitive_data(t)
+}
+
+pub fn audit_hints(store: HintStore) -> (u64, str) {
+    let issues = 0u64
+    let out = "Hint Memory Audit (${store.hints.len()} apps):\n"
+    for h in store.hints {
+        if is_bad_stored_app_key(h.app_match) {
+            issues = issues + 1u64
+            out.push("  [DROP-APP] \"${h.app_match}\" — dialog, transient, self, or PII key\n")
+        }
+        if is_junk_recipe(h.tip) {
+            issues = issues + 1u64
+            out.push("  [BAD-TIP] \"${h.app_match}\" — junk/thrashing recipe in tip: ${h.tip}\n")
+        }
+        let si = 0u64
+        while si < h.skills.len() {
+            let sk = h.skills[si]
+            if is_junk_recipe(sk) {
+                issues = issues + 1u64
+                out.push("  [DROP-SKILL] \"${h.app_match}\" — junk/thrashing recipe: $sk\n")
+            } else {
+                let sj = 0u64
+                while sj < si {
+                    if lessons_near_duplicate(h.skills[sj], sk) {
+                        issues = issues + 1u64
+                        out.push("  [DUP-SKILL] \"${h.app_match}\" — duplicate skill: $sk\n")
+                        break
+                    }
+                    sj = sj + 1u64
+                }
+            }
+            si = si + 1u64
+        }
+        if h.fix_runs >= 2u64 && h.fix_runs > h.ok_runs {
+            issues = issues + 1u64
+            out.push("  [STRUGGLING] \"${h.app_match}\" — ok:${h.ok_runs} fix:${h.fix_runs}\n")
+        }
+    }
+    if issues == 0u64 {
+        out.push("  (clean — 0 issues found)\n")
+    } else {
+        out.push("Total issue(s): $issues\n")
+    }
+    (issues, out)
+}
+
+pub fn prune_hints_in_store(mut store: HintStore) -> u64 {
+    let removed = 0u64
+    let kept: Vec<AppHint> = Vec.new()
+    for h in store.hints {
+        if is_bad_stored_app_key(h.app_match) {
+            removed = removed + 1u64
+            continue
+        }
+        let clean_skills: Vec<str> = Vec.new()
+        for sk in h.skills {
+            if is_junk_recipe(sk) {
+                removed = removed + 1u64
+                continue
+            }
+            let dup = false
+            for ex in clean_skills {
+                if lessons_near_duplicate(ex, sk) {
+                    dup = true
+                    break
+                }
+            }
+            if dup {
+                removed = removed + 1u64
+            } else {
+                clean_skills.push(sk.clone())
+            }
+        }
+        let next_tip = if is_junk_recipe(h.tip) {
+            removed = removed + 1u64
+            if !clean_skills.is_empty() { clean_skills[0u64].clone() } else { "" }
+        } else {
+            h.tip.clone()
+        }
+        kept.push(AppHint {
+            app_match: h.app_match.clone(),
+            tip: next_tip,
+            skills: move clean_skills,
+            pitfalls: h.pitfalls.clone(),
+            ok_runs: h.ok_runs,
+            fix_runs: h.fix_runs,
+            last_tokens: h.last_tokens,
+            total_tokens: h.total_tokens,
+            tok_runs: h.tok_runs,
+            workflows: h.workflows.clone(),
+        })
+    }
+    store = HintStore { hints: move kept }
+    removed
+}
+
+pub fn prune_hints(dry_run: bool) -> (u64, str) needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
+    let store = load_hints()
+    let audit = audit_hints(store.clone())
+    let n = prune_hints_in_store(mut store)
+    if !dry_run && n > 0u64 {
+        save_hints(store)
+        return (n, "${audit.1}Pruned $n item(s) and saved hints.\n")
+    }
+    if dry_run {
+        return (n, "${audit.1}Dry-run: would prune $n item(s).\n")
+    }
+    (0u64, "${audit.1}Nothing to prune.\n")
 }
 
 fn fmt_tok_k(tok: u64) -> str {

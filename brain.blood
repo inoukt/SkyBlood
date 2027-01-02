@@ -396,6 +396,29 @@ priv fn log_debug(section: str, body: str) needs { std.sys.Env, std.sys.Fs, Win3
     try { std.sys.write_text(path, next)? } catch { std.sys.IoError { .. } => {} }
 }
 
+priv fn log_run_jsonl(
+    rec: TurnRecord,
+    model: str,
+    hops: u64,
+    first_action_ms: u64,
+    hr_used: bool,
+    goal_retry: bool,
+    wf_hit: bool,
+) needs { std.sys.Env, std.sys.Fs, Win32Bridge } {
+    let path = try { std.os.env("SKYBLOOD_RUNLOG")? } catch { NotFound => "" }
+    if path.trim().is_empty() {
+        return
+    }
+    let app_key = extract_app_key(rec.target_window)
+    let code = classify_failure_code(rec.error, rec.notes.view_of(), hr_used, goal_retry)
+    let ok = rec.error.is_empty()
+    let ghost = win_ghost_active()
+    let scenario = try { std.os.env("SKYBLOOD_SCENARIO")? } catch { NotFound => "" }
+    let line = "{\"scenario\":${std.json.encode(scenario)},\"backend\":${std.json.encode(rec.backend_used)},\"model\":${std.json.encode(model)},\"app\":${std.json.encode(app_key)},\"ghost\":$ghost,\"ok\":$ok,\"code\":${std.json.encode(code)},\"hops\":$hops,\"hr\":$hr_used,\"goal_retry\":$goal_retry,\"wf_hit\":$wf_hit,\"tok_in\":${rec.input_tokens},\"tok_out\":${rec.output_tokens},\"tok_cached\":${rec.cached_tokens},\"tok_total\":${rec.total_tokens},\"wall_ms\":${rec.elapsed_ms},\"first_ms\":$first_action_ms,\"steps\":${rec.steps.len()},\"error\":${std.json.encode(clip_str(redact_for_log(rec.error), 180u64))}}\n"
+    let prev = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+    try { std.sys.write_text(path, "$prev$line")? } catch { std.sys.IoError { .. } => {} }
+}
+
 priv fn read_yes_no(prompt_text: str) -> bool needs { std.sys.Stdio } {
     print_out(prompt_text)
     let reader = std.io.StdinLineReader.new(std.io.Options.bounded(1024u64))
@@ -1556,6 +1579,7 @@ priv fn run_watch_spec(
         request: request.clone(), target_window: target_win, backend_used: "watch(0-tok)",
         instant: true, elapsed_ms: elapsed_ms, steps: move steps, notes: move notes, error: "",
     }
+    log_run_jsonl(rec.clone(), s.model, 0u64, 0u64, false, false, false)
     push_history(mut s, rec)
     rec
 }
@@ -1621,6 +1645,7 @@ priv fn run_turn_inner(
                 notes: Vec.new(),
                 error: "",
             }
+            log_run_jsonl(rec.clone(), s.model, 0u64, 0u64, false, false, false)
             push_history(mut s, rec)
             return rec
         },
@@ -1682,6 +1707,7 @@ priv fn run_turn_inner(
                                 notes: move wf_notes,
                                 error: "",
                             }
+                            log_run_jsonl(rec_wf.clone(), s.model, 0u64, s.first_command_ms, false, false, true)
                             push_history(mut s, rec_wf)
                             return rec_wf
                         }
@@ -1701,6 +1727,7 @@ priv fn run_turn_inner(
                                 notes: move wf_notes,
                                 error: "Local workflow failed after actions ran; workflow demoted.",
                             }
+                            log_run_jsonl(rec_wf.clone(), s.model, 0u64, s.first_command_ms, false, false, true)
                             push_history(mut s, rec_wf)
                             return rec_wf
                         }
@@ -3182,7 +3209,7 @@ priv fn run_turn_inner(
             if record_working_keys_from_steps(tw_final, ok_cmds.view_of()) {
                 notes.push("saved working hotkeys for next visit (0 tok)")
             }
-            if record_workflow_recipe(tw_final, recipe_cmds.view_of()) {
+            if ok_cmds.len() <= 6u64 && record_workflow_recipe(tw_final, recipe_cmds.view_of()) {
                 notes.push("saved reusable workflow recipe (0 tok)")
             }
             if record_local_workflow_run(tw_final, request, recipe_cmds.view_of()) {
@@ -3209,6 +3236,7 @@ priv fn run_turn_inner(
         notes: move notes,
         error: last_error,
     }
+    log_run_jsonl(rec.clone(), s.model, hop + 1u64, s.first_command_ms, escalated_reasoning, did_goal_fix, false)
     push_history(mut s, rec)
     rec
 }

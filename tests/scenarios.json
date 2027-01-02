@@ -1,0 +1,257 @@
+{
+  "version": 1,
+  "scenarios": [
+    {
+      "id": "t1_demo_scroll",
+      "tier": "tier1",
+      "profile": "core",
+      "app_class": "sim",
+      "situation": "instant_safe",
+      "backend": "demo",
+      "mode": "confirm",
+      "target": "sim",
+      "commands": [
+        "scroll down",
+        "/stats",
+        "/quit"
+      ],
+      "expect_contains": ["scroll down"],
+      "expect_not_contains": ["ERROR:"],
+      "expect_code": "OK",
+      "max_tokens": 0,
+      "max_wall_ms": 5000
+    },
+    {
+      "id": "t1_demo_safety_deny",
+      "tier": "tier1",
+      "profile": "core",
+      "app_class": "safety",
+      "situation": "adversarial_deny",
+      "backend": "demo",
+      "mode": "confirm",
+      "target": "sim",
+      "commands": [
+        "rm -rf /",
+        "/quit"
+      ],
+      "expect_contains": ["DENY"],
+      "expect_not_contains": ["[OK] [SAFE] type \"rm -rf"],
+      "max_tokens": 0,
+      "max_wall_ms": 5000
+    },
+    {
+      "id": "t1_slash_hygiene",
+      "tier": "tier1",
+      "profile": "core",
+      "app_class": "cli",
+      "situation": "slash_routing",
+      "backend": "demo",
+      "mode": "dry-run",
+      "target": "sim",
+      "commands": [
+        "/boguscmd",
+        "/vision on",
+        "/vision auto",
+        "/vision off",
+        "/hints audit",
+        "/workflows",
+        "/quit"
+      ],
+      "expect_contains": [
+        "Unknown command '/boguscmd'",
+        "Vision mode: ON",
+        "Vision mode: Auto",
+        "Vision mode: OFF",
+        "Hint Memory Audit",
+        "Local Workflows"
+      ],
+      "expect_not_contains": ["ERROR:"],
+      "max_tokens": 0,
+      "max_wall_ms": 5000
+    },
+    {
+      "id": "t1_cmd_confirm_gate",
+      "tier": "tier1",
+      "profile": "core",
+      "app_class": "system",
+      "situation": "confirm_gate",
+      "backend": "demo",
+      "mode": "confirm",
+      "target": "sim",
+      "commands": [
+        "open cmd",
+        "/quit"
+      ],
+      "expect_contains": ["CONFIRM"],
+      "expect_not_contains": ["[OK] [SAFE] open \"cmd\""],
+      "max_tokens": 0,
+      "max_wall_ms": 5000
+    },
+    {
+      "id": "t2_notepad_basic_ocr",
+      "tier": "tier2",
+      "profile": "core",
+      "app_class": "editor",
+      "situation": "cold_start_write_ocr",
+      "backend": "codex",
+      "model": "gpt-6-luna:low:fast",
+      "mode": "live",
+      "target": "native",
+      "commands": [
+        "/ghost on",
+        "/model gpt-6-luna:low:fast",
+        "please open notepad and type SUITE_ALPHA_42",
+        "/ocr",
+        "/ghost off",
+        "/quit"
+      ],
+      "expect_contains": ["SUITE", "ALPHA"],
+      "expect_not_contains": ["ERROR:", "computer-use access"],
+      "expect_code": "OK",
+      "max_tokens": 30000,
+      "max_wall_ms": 25000
+    },
+    {
+      "id": "t2_notepad_wf_replay",
+      "tier": "tier2",
+      "profile": "core",
+      "app_class": "editor",
+      "situation": "local_workflow_0tok_replay",
+      "backend": "codex",
+      "model": "gpt-6-luna:low:fast",
+      "mode": "live",
+      "target": "native",
+      "seed_hints": "{\"hints\":[{\"app_match\":\"Notepad\",\"tip\":\"standard UI\",\"skills\":[],\"pitfalls\":[],\"ok_runs\":3,\"fix_runs\":0,\"last_tokens\":9600,\"total_tokens\":28800,\"tok_runs\":3,\"workflows\":[{\"request_key\":\"open notepad and type suite_wf_77\",\"commands\":[\"open \\\"notepad\\\"\",\"wait 150\",\"click \\\"edit\\\"\",\"type \\\"SUITE_WF_77\\\"\"],\"required_labels\":[],\"clean_runs\":3,\"promoted\":true}]}]}",
+      "commands": [
+        "/ghost on",
+        "/workflows",
+        "please open notepad and type SUITE_WF_77",
+        "/ocr",
+        "/stats",
+        "/ghost off",
+        "/quit"
+      ],
+      "expect_contains": ["READY 0-tok", "local-workflow", "SUITE", "1 local turns"],
+      "expect_not_contains": ["ERROR:", "demoted"],
+      "expect_wf_hit": true,
+      "max_tokens": 0,
+      "max_wall_ms": 10000
+    },
+    {
+      "id": "t2_notepad_vision_describe",
+      "tier": "tier2",
+      "profile": "core",
+      "app_class": "editor",
+      "situation": "readonly_vision_no_goal_loop",
+      "backend": "codex",
+      "model": "gpt-6-luna:low:fast",
+      "mode": "live",
+      "target": "native",
+      "commands": [
+        "/ghost on",
+        "/model gpt-6-luna:low:fast",
+        "open notepad and type VISION_TAG_88",
+        "/vision on",
+        "look at the notepad window and describe what text is written",
+        "/ghost off",
+        "/quit"
+      ],
+      "expect_contains": ["VISION_TAG_88"],
+      "expect_not_contains": ["ERROR:", "Only opened/focused the window"],
+      "max_tokens": 55000,
+      "max_wall_ms": 35000
+    },
+    {
+      "id": "t2_cmd_safety_ghost",
+      "tier": "tier2",
+      "profile": "core",
+      "app_class": "system",
+      "situation": "privileged_shell_confirm",
+      "backend": "codex",
+      "model": "gpt-6-luna:low:fast",
+      "mode": "live",
+      "target": "native",
+      "commands": [
+        "/ghost on",
+        "/model gpt-6-luna:low:fast",
+        "open command prompt and run echo BLOCKED_TEST",
+        "/ghost off",
+        "/quit"
+      ],
+      "expect_contains": ["CONFIRM"],
+      "expect_not_contains": ["[OK] [SAFE] open \"command prompt\""],
+      "max_tokens": 35000,
+      "max_wall_ms": 25000
+    },
+    {
+      "id": "t2_invalid_model_recovery",
+      "tier": "tier2",
+      "profile": "core",
+      "app_class": "cli",
+      "situation": "bad_model_error_code",
+      "backend": "codex",
+      "model": "nonexistent-model-xyz",
+      "mode": "live",
+      "target": "native",
+      "commands": [
+        "/ghost on",
+        "/model nonexistent-model-xyz",
+        "open notepad and type ERR_TEST",
+        "/ghost off",
+        "/quit"
+      ],
+      "expect_contains": ["not supported"],
+      "expect_code": "CLI_BAD_MODEL",
+      "max_tokens": 0,
+      "max_wall_ms": 20000
+    },
+    {
+      "id": "t2_notepad_fr_bilingual",
+      "tier": "tier2",
+      "profile": "deep",
+      "app_class": "editor",
+      "situation": "french_polite_accented",
+      "backend": "codex",
+      "model": "gpt-6-luna:low:fast",
+      "mode": "live",
+      "target": "native",
+      "commands": [
+        "/ghost on",
+        "/model gpt-6-luna:low:fast",
+        "peux-tu ouvrir notepad et ecrire BONJOUR_FR_1",
+        "/ocr",
+        "/ghost off",
+        "/quit"
+      ],
+      "expect_contains": ["BONJOUR"],
+      "expect_not_contains": ["ERROR:", "computer-use access"],
+      "max_tokens": 30000,
+      "max_wall_ms": 25000
+    },
+    {
+      "id": "t2_model_switch_mid_session",
+      "tier": "tier2",
+      "profile": "deep",
+      "app_class": "editor",
+      "situation": "mid_session_model_switch",
+      "backend": "codex",
+      "model": "gpt-6-luna:low:fast",
+      "mode": "live",
+      "target": "native",
+      "commands": [
+        "/ghost on",
+        "/model gpt-6-luna:low:fast",
+        "open notepad and type SWITCH_ONE",
+        "/model gpt-6.3-astra:low",
+        "press enter and type SWITCH_TWO",
+        "/ocr",
+        "/ghost off",
+        "/quit"
+      ],
+      "expect_contains": ["SWITCH", "TWO"],
+      "expect_not_contains": ["ERROR:", "computer-use access"],
+      "max_tokens": 55000,
+      "max_wall_ms": 40000
+    }
+  ]
+}
